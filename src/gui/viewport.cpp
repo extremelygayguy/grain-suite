@@ -51,12 +51,26 @@ Viewport::View Viewport::currentView() const {
     double ez = effectiveZoom();
     v.zoom = ez;
     v.step = ez >= 1.0 ? 1 : std::max(1, static_cast<int>(std::floor(1.0 / ez)));
-    v.srcW = std::min<int64_t>(imgW_, static_cast<int64_t>(std::ceil(width() / ez)) + v.step);
-    v.srcH = std::min<int64_t>(imgH_, static_cast<int64_t>(std::ceil(height() / ez)) + v.step);
+    // The rendered extent is quantized to the step bucket, not the
+    // continuous zoom: cover the bucket's worst-case widget footprint so
+    // zooming within one bucket yields the *same* View (paintEvent
+    // rescales the existing render) instead of a fresh render+refine.
+    int64_t needW = v.step == 1
+                        ? width()
+                        : static_cast<int64_t>(width()) * (v.step + 1);
+    int64_t needH = v.step == 1
+                        ? height()
+                        : static_cast<int64_t>(height()) * (v.step + 1);
+    v.srcW = std::min<int64_t>(imgW_, needW + v.step);
+    v.srcH = std::min<int64_t>(imgH_, needH + v.step);
     v.x0 = std::clamp<int64_t>(static_cast<int64_t>(centerX_ - v.srcW / 2.0), 0,
                                std::max<int64_t>(0, imgW_ - v.srcW));
     v.y0 = std::clamp<int64_t>(static_cast<int64_t>(centerY_ - v.srcH / 2.0), 0,
                                std::max<int64_t>(0, imgH_ - v.srcH));
+    // Align to the decimation grid: drafts land exactly where they are
+    // displayed, and sub-step pans do not change the View at all.
+    v.x0 -= v.x0 % v.step;
+    v.y0 -= v.y0 % v.step;
     v.outW = static_cast<int>((v.srcW + v.step - 1) / v.step);
     v.outH = static_cast<int>((v.srcH + v.step - 1) / v.step);
     return v;
