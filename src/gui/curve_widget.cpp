@@ -93,10 +93,10 @@ void CurveWidget::paintEvent(QPaintEvent*) {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
     QRect r = curveRect();
-    p.fillRect(r.adjusted(-4, -4, 4, 4), QColor(28, 28, 31));
+    p.fillRect(r.adjusted(-4, -4, 4, 4), QColor(28, 28, 28));
 
     // Grid.
-    p.setPen(QPen(QColor(55, 55, 60), 1));
+    p.setPen(QPen(QColor(55, 55, 55), 1));
     for (int i = 1; i < 4; ++i) {
         int x = r.left() + i * r.width() / 4;
         int y = r.top() + i * r.height() / 4;
@@ -136,7 +136,7 @@ void CurveWidget::paintEvent(QPaintEvent*) {
     }
 
     // Identity diagonal.
-    p.setPen(QPen(QColor(90, 90, 95), 1, Qt::DashLine));
+    p.setPen(QPen(QColor(90, 90, 90), 1, Qt::DashLine));
     p.drawLine(toWidget({0, 0}), toWidget({1, 1}));
 
     // The curve, sampled through the engine's PCHIP so what you see is

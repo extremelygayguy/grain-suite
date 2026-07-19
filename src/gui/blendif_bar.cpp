@@ -35,7 +35,7 @@ void BlendIfBar::paintEvent(QPaintEvent*) {
     QLinearGradient grad(r.left(), 0, r.right(), 0);
     grad.setColorAt(0, Qt::black);
     grad.setColorAt(1, Qt::white);
-    p.setPen(QPen(QColor(20, 20, 24), 1));
+    p.setPen(QPen(QColor(20, 20, 20), 1));
     p.setBrush(grad);
     p.drawRoundedRect(r, 3, 3);
 
@@ -58,7 +58,7 @@ void BlendIfBar::paintEvent(QPaintEvent*) {
         t.lineTo(x + 5, top + kHandleH);
         t.closeSubpath();
         p.setPen(QPen(QColor(220, 220, 225), 1));
-        p.fillPath(t, dark ? QColor(30, 30, 33) : QColor(235, 235, 240));
+        p.fillPath(t, dark ? QColor(30, 30, 30) : QColor(235, 235, 240));
         p.drawPath(t);
     };
     handle(xb0, true);

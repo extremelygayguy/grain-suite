@@ -19,10 +19,11 @@
             overflow: hidden; padding: 10px; box-sizing: border-box; }
   .center { flex: 1; background: #202024; position: relative; display: flex;
             align-items: center; justify-content: center; }
-  .gbox { border: 1px solid #3a3a40; border-radius: 6px; margin-bottom: 10px;
-          padding: 20px 10px 10px; position: relative; }
-  .gbox > .t { position: absolute; top: -8px; left: 8px; background: #29292d;
-               padding: 0 5px; font-size: 11px; font-weight: 600; color: #b4b4ba; }
+  .gbox { border-bottom: 1px solid #26262a; margin-bottom: 0;
+          padding: 12px 2px 14px; position: relative; }
+  .gbox:last-child { border-bottom: none; }
+  .gbox > .t { display: block; margin-bottom: 10px; font-size: 10.5px; font-weight: 600;
+               text-transform: uppercase; letter-spacing: 0.09em; color: #e8a33d; }
   .srow { display: flex; align-items: center; gap: 6px; margin: 6px 0; font-size: 11px; }
   .srow label { width: 78px; flex: none; color: #c9c9cf; white-space: nowrap;
                 overflow: hidden; text-overflow: ellipsis; }

@@ -148,7 +148,7 @@ void LevelsWidget::paintEvent(QPaintEvent*) {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
     QRect r = histRect();
-    p.fillRect(r.adjusted(-4, -4, 4, 4), QColor(28, 28, 31));
+    p.fillRect(r.adjusted(-4, -4, 4, 4), QColor(28, 28, 28));
 
     // Histogram backdrop.
     if (channel_ == 0) {
@@ -170,7 +170,7 @@ void LevelsWidget::paintEvent(QPaintEvent*) {
     int yTop = r.top() - 8, yBot = r.bottom() + 8;
 
     // Mapping lines input -> output (as in the reference layout).
-    p.setPen(QPen(QColor(150, 150, 155), 1));
+    p.setPen(QPen(QColor(150, 150, 150), 1));
     p.drawLine(QPointF(xb, yBot), QPointF(xob, yTop));
     p.drawLine(QPointF(xw, yBot), QPointF(xow, yTop));
     p.drawLine(QPointF(xm, yBot), QPointF((xob + xow) / 2.0, yTop));

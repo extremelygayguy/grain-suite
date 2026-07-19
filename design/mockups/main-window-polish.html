@@ -22,7 +22,7 @@
   .sect { padding: 12px 0 14px; border-bottom: 1px solid #26262a; }
   .sect:last-child { border-bottom: none; }
   .sect .h { font-size: 10.5px; font-weight: 600; text-transform: uppercase;
-             letter-spacing: 0.09em; color: #7c7c85; margin-bottom: 9px;
+             letter-spacing: 0.09em; color: #e8a33d; margin-bottom: 9px;
              display: flex; align-items: center; }
   .sect .h .disc { margin-left: auto; color: #55555c; font-size: 9px; }
   .srow { display: flex; align-items: center; gap: 8px; margin: 7px 0; font-size: 11.5px; }
@@ -42,12 +42,26 @@
             display: flex; align-items: center; gap: 8px; }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: #58b368;
          box-shadow: 0 0 8px rgba(88,179,104,.7); }
+  .win.no-shadow { box-shadow: none; }
+  .win.no-shadow .viewport-img { box-shadow: none !important; }
+  .settings { position: absolute; right: 14px; top: 50%; transform: translateY(-50%);
+              display: flex; align-items: center; gap: 8px; font-size: 11px; color: #8f8f98;
+              cursor: pointer; user-select: none; }
+  .settings .lbl { white-space: nowrap; }
+  .toggle { width: 30px; height: 17px; border-radius: 9px; background: #34343a;
+            position: relative; transition: background .16s; flex: none; }
+  .toggle b { position: absolute; top: 2px; left: 2px; width: 13px; height: 13px;
+              border-radius: 50%; background: #e7e7ec; transition: left .16s;
+              box-shadow: 0 1px 2px rgba(0,0,0,.5); }
+  .settings.on .toggle { background: #58b368; }
+  .settings.on .toggle b { left: 15px; }
 </style>
 
 <div class="win">
   <div class="titlebar">
     <div class="lights"><span style="background:#ff5f57"></span><span style="background:#febc2e"></span><span style="background:#28c840"></span></div>
     <div class="title">coastline_102MP.raf</div>
+    <div class="settings" id="shadowToggle"><span class="lbl">Drop shadow</span><div class="toggle"><b></b></div></div>
   </div>
   <div class="cols">
     <!-- LEFT -->
@@ -87,7 +101,7 @@
 
     <!-- CENTER -->
     <div class="center">
-      <svg width="620" height="464" viewBox="0 0 620 464" style="border-radius:6px; box-shadow: 0 10px 40px rgba(0,0,0,.5)">
+      <svg class="viewport-img" width="620" height="464" viewBox="0 0 620 464" style="border-radius:6px; box-shadow: 0 10px 40px rgba(0,0,0,.5)">
         <rect width="620" height="464" fill="#3b3f44"/>
         <path d="M0 330 Q155 245 310 297 T620 265 L620 464 0 464 Z" fill="#23262b"/>
         <path d="M0 365 Q200 310 376 349 T620 332 L620 464 0 464 Z" fill="#191b1f"/>
@@ -144,3 +158,11 @@
     </div>
   </div>
 </div>
+<script>
+(function(){
+  var s = document.getElementById('shadowToggle'), win = document.querySelector('.win');
+  function apply(on){ s.classList.toggle('on', on); win.classList.toggle('no-shadow', !on); }
+  var on = true; apply(on);
+  s.addEventListener('click', function(){ on = !on; apply(on); });
+})();
+</script>

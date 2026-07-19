@@ -4,6 +4,7 @@
 
 #include <QApplication>
 #include <QCheckBox>
+#include <QActionGroup>
 #include <QColorDialog>
 #include <QComboBox>
 #include <QDialog>
@@ -231,8 +232,9 @@ MainWindow::MainWindow() {
 
     // The Signal Flow diagram IS the stack: click to select, drag to
     // reorder, click the dot to toggle, right-click / Delete to remove.
-    auto* flowBox = new QGroupBox(
-        QStringLiteral("Signal Flow — drag boxes to reorder"));
+    auto* flowBox = new QGroupBox(QStringLiteral("SIGNAL FLOW"));
+    flowBox->setToolTip(
+        QStringLiteral("Drag boxes to reorder · click the dot to enable/disable"));
     auto* flowLay = new QVBoxLayout(flowBox);
     flow_ = new FlowDiagram;
     flowLay->addWidget(flow_);
@@ -369,6 +371,38 @@ MainWindow::MainWindow() {
                             viewport_->setZoom(2.0);
                             zoomBox_->setCurrentIndex(3); // "200%"
                         });
+    viewMenu->addSeparator();
+    // Neutral grey-card surround steps; values are the design kit's tokens.
+    auto* surroundMenu = viewMenu->addMenu(QStringLiteral("Viewport Background"));
+    auto* surroundGroup = new QActionGroup(surroundMenu);
+    const int savedGrey =
+        QSettings().value(QStringLiteral("viewportGrey"), 46).toInt();
+    const struct { const char* name; int v; } kGreys[] = {
+        {"Black", 0},      {"10% Grey", 26},  {"18% Grey", 46},
+        {"50% Grey", 128}, {"75% Grey", 191}, {"90% Grey", 230},
+        {"White", 255}};
+    for (const auto& g : kGreys) {
+        QAction* act = surroundMenu->addAction(QString::fromLatin1(g.name));
+        act->setCheckable(true);
+        act->setActionGroup(surroundGroup);
+        act->setChecked(g.v == savedGrey);
+        const int v = g.v;
+        connect(act, &QAction::triggered, this, [this, v] {
+            QSettings().setValue(QStringLiteral("viewportGrey"), v);
+            viewport_->setSurround(QColor(v, v, v));
+        });
+    }
+    viewport_->setSurround(QColor(savedGrey, savedGrey, savedGrey));
+
+    auto* shadowAct = viewMenu->addAction(QStringLiteral("Image Drop Shadow"));
+    shadowAct->setCheckable(true);
+    shadowAct->setChecked(
+        QSettings().value(QStringLiteral("viewportShadow"), true).toBool());
+    viewport_->setImageShadow(shadowAct->isChecked());
+    connect(shadowAct, &QAction::toggled, this, [this](bool on) {
+        QSettings().setValue(QStringLiteral("viewportShadow"), on);
+        viewport_->setImageShadow(on);
+    });
 
     // --- settings menu ---
     auto* settingsMenu = menuBar()->addMenu(QStringLiteral("Settings"));
@@ -818,7 +852,7 @@ void MainWindow::rebuildEditor() {
     if (row < 0 || row >= static_cast<int>(layers_.size())) return;
     UiLayer& l = layers_[static_cast<size_t>(row)];
 
-    auto* box = new QGroupBox(QStringLiteral("Layer Settings"));
+    auto* box = new QGroupBox(QStringLiteral("LAYER SETTINGS"));
     auto* form = new QFormLayout(box);
     form->setLabelAlignment(Qt::AlignRight);
 
@@ -1348,7 +1382,8 @@ void MainWindow::rebuildEditor() {
     form->addRow(QStringLiteral("Input"), inputCombo);
 
     // Blend If: tonal gating of this layer's contribution.
-    auto* bifBox = new QGroupBox(QStringLiteral("Blend If (double-click resets)"));
+    auto* bifBox = new QGroupBox(QStringLiteral("BLEND IF"));
+    bifBox->setToolTip(QStringLiteral("Double-click a handle to reset"));
     auto* bifForm = new QFormLayout(bifBox);
     auto addBar = [&](const QString& label, double* vals) {
         auto* bar = new BlendIfBar;
@@ -1445,7 +1480,7 @@ void MainWindow::rebuildBaseEditor() {
         };
     };
 
-    auto* tone = new QGroupBox(QStringLiteral("Tone"));
+    auto* tone = new QGroupBox(QStringLiteral("TONE"));
     auto* tf = new QFormLayout(tone);
     tf->addRow(QStringLiteral("Gamma"),
                sliderRow(0.2, 3, 2, get({"gamma"}, 1.0), 1.0, setp({"gamma"})));
@@ -1459,7 +1494,7 @@ void MainWindow::rebuildBaseEditor() {
     baseLayout_->addWidget(tone);
 
     // Histogram-backed Levels editor (RGB + per-channel tabs).
-    auto* levelsBox = new QGroupBox(QStringLiteral("Levels"));
+    auto* levelsBox = new QGroupBox(QStringLiteral("LEVELS"));
     auto* lvLay = new QVBoxLayout(levelsBox);
     levelsW_ = new LevelsWidget;
     levelsW_->setHistograms(histograms_);
@@ -1512,7 +1547,7 @@ void MainWindow::rebuildBaseEditor() {
     baseLayout_->addWidget(levelsBox);
 
     // Histogram-backed Curve editor (RGB/Luma/R/G/B, draggable points).
-    auto* curveBox = new QGroupBox(QStringLiteral("Curve"));
+    auto* curveBox = new QGroupBox(QStringLiteral("CURVE"));
     auto* cvLay = new QVBoxLayout(curveBox);
     curveW_ = new CurveWidget;
     curveW_->setHistograms(histograms_);
@@ -1546,7 +1581,7 @@ void MainWindow::rebuildBaseEditor() {
     cvLay->addWidget(curveW_);
     baseLayout_->addWidget(curveBox);
 
-    auto* colorBox = new QGroupBox(QStringLiteral("Color"));
+    auto* colorBox = new QGroupBox(QStringLiteral("COLOR"));
     auto* of = new QFormLayout(colorBox);
     of->addRow(QStringLiteral("Temperature"),
                sliderRow(-1, 1, 2, get({"whiteBalance", "temp"}, 0.0), 0.0,
@@ -1560,7 +1595,7 @@ void MainWindow::rebuildBaseEditor() {
                sliderRow(-1, 1, 2, get({"vibrancy"}, 0.0), 0.0, setp({"vibrancy"})));
     baseLayout_->addWidget(colorBox);
 
-    auto* hal = new QGroupBox(QStringLiteral("Halation"));
+    auto* hal = new QGroupBox(QStringLiteral("HALATION"));
     hal->setCheckable(true);
     hal->setChecked(baseJson_.contains("halation") &&
                     baseJson_["halation"].value("enabled", true));

@@ -111,14 +111,14 @@ void FlowDiagram::paintEvent(QPaintEvent*) {
                    bool sel, bool enabled, bool withDot) {
         p.setPen(QPen(sel ? QColor(130, 180, 255) : dim ? edge.darker(180) : edge,
                       sel ? 2.2 : 1.4));
-        p.setBrush(sel ? QColor(46, 50, 62) : QColor(38, 38, 43));
+        p.setBrush(sel ? QColor(58, 58, 58) : QColor(43, 43, 43));
         p.drawRoundedRect(r, 5, 5);
         if (withDot) {
-            p.setPen(QPen(QColor(20, 20, 24), 1));
-            p.setBrush(enabled ? QColor(120, 200, 140) : QColor(80, 80, 86));
+            p.setPen(QPen(QColor(20, 20, 20), 1));
+            p.setBrush(enabled ? QColor(120, 200, 140) : QColor(80, 80, 80));
             p.drawEllipse(QRectF(r.left() + 5, r.center().y() - 5, 10, 10));
         }
-        p.setPen(dim ? QColor(120, 120, 125) : QColor(228, 228, 233));
+        p.setPen(dim ? QColor(120, 120, 120) : QColor(228, 228, 233));
         QFont f = p.font();
         f.setPointSizeF(10.5);
         p.setFont(f);

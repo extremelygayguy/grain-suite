@@ -74,11 +74,24 @@ void Viewport::setOverlay(const QString& text) {
     update();
 }
 
+void Viewport::setSurround(const QColor& c) {
+    if (surround_ == c) return;
+    surround_ = c;
+    update();
+}
+
+void Viewport::setImageShadow(bool on) {
+    if (shadow_ == on) return;
+    shadow_ = on;
+    update();
+}
+
 void Viewport::paintEvent(QPaintEvent*) {
     QPainter p(this);
-    p.fillRect(rect(), QColor(32, 32, 36));
+    p.fillRect(rect(), surround_);
     if (preview_.isNull() || !previewView_.valid()) {
-        p.setPen(QColor(140, 140, 150));
+        p.setPen(surround_.value() > 128 ? QColor(70, 70, 70)
+                                         : QColor(150, 150, 150));
         p.drawText(rect(), Qt::AlignCenter,
                    imgW_ > 0 ? QStringLiteral("Rendering preview…")
                              : QStringLiteral("Drop an image here to begin\n"
@@ -93,6 +106,18 @@ void Viewport::paintEvent(QPaintEvent*) {
     double sy = (v.y0 - (centerY_ - height() / (2.0 * ez))) * ez;
     QRectF target(sx, sy, static_cast<double>(v.outW) * v.step * ez,
                   static_cast<double>(v.outH) * v.step * ez);
+    if (shadow_ && !target.contains(rect())) {
+        // Soft drop shadow: stacked translucent rings, biased downward.
+        p.setPen(Qt::NoPen);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        for (int i = 16; i >= 1; --i) {
+            p.setBrush(QColor(0, 0, 0, 7));
+            p.drawRoundedRect(
+                target.adjusted(-i, -i * 0.5, i, i * 1.5),
+                static_cast<double>(i), static_cast<double>(i));
+        }
+        p.setRenderHint(QPainter::Antialiasing, false);
+    }
     p.setRenderHint(QPainter::SmoothPixmapTransform, ez < 1.0);
     p.drawImage(target, preview_);
 
@@ -104,7 +129,7 @@ void Viewport::paintEvent(QPaintEvent*) {
         QRectF box = QRectF(fm.boundingRect(overlay_)).adjusted(-16, -9, 16, 9);
         box.moveCenter(QPointF(rect().center()));
         p.setPen(Qt::NoPen);
-        p.setBrush(QColor(18, 18, 22, 190));
+        p.setBrush(QColor(18, 18, 18, 190));
         p.drawRoundedRect(box, 9, 9);
         p.setPen(QColor(232, 163, 61)); // amber
         p.drawText(box, Qt::AlignCenter, overlay_);

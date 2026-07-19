@@ -38,6 +38,9 @@ public:
     void setPreview(const QImage& img, const View& v);
     // Centered status overlay (e.g. "Refining preview…"); empty hides it.
     void setOverlay(const QString& text);
+    // Achromatic surround behind the image (grey-card steps) + drop shadow.
+    void setSurround(const QColor& c);
+    void setImageShadow(bool on);
 
 signals:
     void viewChanged();
@@ -57,6 +60,8 @@ private:
     QImage preview_;
     View previewView_;
     QString overlay_;
+    QColor surround_{46, 46, 46}; // 18% grey card
+    bool shadow_ = true;
     bool dragging_ = false;
     QPointF dragStart_;
     double dragCX_ = 0.0, dragCY_ = 0.0;
