@@ -4,9 +4,11 @@
 //  - drag a box up/down to reorder (insertion marker shows the drop),
 //  - click the dot on a box to enable/disable the layer,
 //  - right-click for enable/remove; Delete removes the selection.
-// Drawing: green source rail; chain layers inline on the gray chain; tap
-// layers on amber branches with sum-joins; input:composite layers as blue
-// checkpoints that restart the rail.
+// Drawing (per design/components/flow-diagram.html): one vertical spine
+// with every stage centered on it — green source at the top, salmon output
+// at the foot, grey arrowed segments between. Taps loop out right on amber
+// branches and rejoin at a "+" sum; input:composite stages are blue boxes
+// labelled "· composite"; a Blend If gate is a teal diamond on the spine.
 #pragma once
 #include <QWidget>
 #include <vector>
