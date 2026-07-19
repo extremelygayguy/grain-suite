@@ -499,6 +499,37 @@ void testChainedRouting() {
     CHECK(match);
 }
 
+void testPointillistPrimaries() {
+    // Every mark is a pure RGB-cube corner; on the neutral gradient the
+    // independent channel rolls must produce plenty of truly colored dots.
+    GrainStack stack = loadStackFromJson(R"({"grainLayers": [
+        {"type": "pointillist",
+         "parameters": {"markType": "dot", "sizeMin": 2, "sizeMax": 3,
+                        "spacingMin": 3, "spacingMax": 6,
+                        "colorMode": "primaries",
+                        "background": [1, 1, 1], "seed": 12},
+         "opacity": 1.0, "blendMode": "add"}
+    ]})");
+    MemReader reader(200, 160, 3);
+    MemWriter writer;
+    writer.rowVals = 200 * 3;
+    ColorManager cm({}, 3);
+    PipelineOptions opt;
+    opt.tileSize = 64;
+    applyGrain(reader, writer, stack, cm, opt);
+    int colored = 0;
+    for (size_t pix = 0; pix < writer.data.size() / 3; ++pix) {
+        int ones = 0, zeros = 0;
+        for (int c = 0; c < 3; ++c) {
+            float v = writer.data[pix * 3 + c];
+            if (v > 0.999f) ++ones;
+            else if (v < 0.001f) ++zeros;
+        }
+        if (ones + zeros == 3 && ones >= 1 && ones <= 2) ++colored;
+    }
+    CHECK(colored > 1500); // dot interiors are pure R/G/B/C/M/Y
+}
+
 void testInkPrimaries() {
     // Primaries mode with black ink / white paper and no soft stages must
     // posterize every pixel to an RGB-cube corner (each channel exactly 0
@@ -745,6 +776,7 @@ int main() {
     testPointillistStipple();
     testInkStipple();
     testInkPrimaries();
+    testPointillistPrimaries();
     testChainedRouting();
     testBwMixer();
     testHalationGlow();

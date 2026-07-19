@@ -969,7 +969,11 @@ void MainWindow::rebuildEditor() {
         auto* colorCombo = new QComboBox;
         colorCombo->addItems({QStringLiteral("image"), QStringLiteral("fixed"),
                               QStringLiteral("jitter"),
-                              QStringLiteral("buckets")});
+                              QStringLiteral("buckets"),
+                              QStringLiteral("primaries")});
+        colorCombo->setToolTip(QStringLiteral(
+            "primaries: every mark rolls each RGB channel against the local "
+            "color — pure-corner dots whose mixture repaints the image."));
         colorCombo->setCurrentText(sval("colorMode", "image"));
         connect(colorCombo, &QComboBox::currentTextChanged, this,
                 setStr("colorMode"));

@@ -18,7 +18,12 @@
 namespace grain {
 
 enum class MarkType { Dot, Square, Polygon, Line };
-enum class MarkColorMode { Image, Fixed, Jitter, Buckets };
+// Primaries: each mark's RGB channels roll independently against the
+// image color at the mark's center, so every mark is a pure RGB-cube
+// corner (R/G/B/C/M/Y/black/white) and the local mixture of marks
+// reconstructs the image — the placed-mark analog of the per-channel
+// Hard Mix ("primaries") ink stipple mode.
+enum class MarkColorMode { Image, Fixed, Jitter, Buckets, Primaries };
 
 struct PointillistParams {
     MarkType markType = MarkType::Dot;

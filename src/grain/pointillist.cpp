@@ -99,6 +99,7 @@ MarkColorMode markColorModeFromString(const std::string& s) {
     if (s == "fixed") return MarkColorMode::Fixed;
     if (s == "jitter" || s == "random") return MarkColorMode::Jitter;
     if (s == "buckets") return MarkColorMode::Buckets;
+    if (s == "primaries") return MarkColorMode::Primaries;
     throw std::runtime_error("unknown colorMode: " + s);
 }
 
@@ -232,6 +233,21 @@ void Pointillist::render(const RenderRegion& r, const float* /*lumaEnc*/,
                             color[1] += p_.jitter * 0.25f * jg;
                             color[2] += p_.jitter * 0.25f * jb;
                             for (float& c : color) c = std::clamp(c, 0.0f, 1.0f);
+                        } else if (p_.colorMode == MarkColorMode::Primaries) {
+                            // Per-mark channel dither: independent rolls
+                            // against the local color put every mark on an
+                            // RGB-cube corner. Hash-derived uniforms keyed
+                            // to the mark, not the RNG stream, so other
+                            // draws stay untouched.
+                            uint64_t mh = hashCoords(
+                                p_.seed ^ (static_cast<uint64_t>(k) *
+                                           0x9E3779B97F4A7C15ull),
+                                cx, cy, 500u + static_cast<uint64_t>(phase));
+                            for (int c = 0; c < 3; ++c)
+                                color[c] =
+                                    u01(hashCoords(mh, c, 1)) < color[c]
+                                        ? 1.0f
+                                        : 0.0f;
                         } else if (p_.colorMode == MarkColorMode::Buckets) {
                             // Snap hue to the nearest bucket center and push
                             // saturation up, so a downstream B&W mixer can
