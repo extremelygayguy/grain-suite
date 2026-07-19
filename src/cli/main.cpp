@@ -51,7 +51,7 @@ struct Args {
     float opacityScale = 1.0f;
     int tile = 512;
     int threads = 0;
-    int64_t width = 1024, height = 1024;
+    int64_t width = 0, height = 0; // 0 = command default
 };
 
 Args parseArgs(int argc, char** argv) {
@@ -150,13 +150,15 @@ int cmdApply(const Args& a) {
 
 int cmdPlate(const Args& a) {
     if (a.output.empty()) throw std::runtime_error("plate needs -o");
+    int64_t w = a.width > 0 ? a.width : 1024;
+    int64_t h = a.height > 0 ? a.height : 1024;
     GrainStack stack = loadStack(a);
     WriterOptions wopt;
     wopt.bitDepth = a.bitDepth ? a.bitDepth : 16;
     wopt.dpi = a.dpi;
     wopt.compression = a.compression;
-    auto writer = openWriter(a.output, a.width, a.height, 3, wopt);
-    renderGrainPlate(a.width, a.height, *writer, stack, pipelineOptions(a));
+    auto writer = openWriter(a.output, w, h, 3, wopt);
+    renderGrainPlate(w, h, *writer, stack, pipelineOptions(a));
     writer->finish();
     std::fprintf(stderr, "wrote %s\n", a.output.c_str());
     return 0;
@@ -164,7 +166,10 @@ int cmdPlate(const Args& a) {
 
 int cmdDemo(const Args& a) {
     if (a.output.empty()) throw std::runtime_error("demo needs -o");
-    writeTestChart(a.output, a.width, a.height);
+    // Default: ~101MP with single-pixel resolution targets.
+    int64_t w = a.width > 0 ? a.width : 12000;
+    int64_t h = a.height > 0 ? a.height : 8400;
+    writeTestChart(a.output, w, h);
     std::fprintf(stderr, "wrote test chart %s\n", a.output.c_str());
     return 0;
 }

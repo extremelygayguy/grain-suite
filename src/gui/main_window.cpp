@@ -477,10 +477,12 @@ void MainWindow::maybeOpenDefaultImage() {
     QString dir =
         QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
     QDir().mkpath(dir);
-    QString chart = dir + QStringLiteral("/target_chart.png");
+    QString chart = dir + QStringLiteral("/target_chart_100mp.png");
     if (!QFileInfo::exists(chart)) {
         try {
-            writeTestChart(chart.toStdString(), 1600, 1200);
+            // ~101MP with resolution bar targets down to 1px; generated
+            // once and cached.
+            writeTestChart(chart.toStdString(), 12000, 8400);
         } catch (const std::exception&) {
             return; // no chart, no launch image — not fatal
         }
