@@ -168,6 +168,8 @@ MainWindow::MainWindow() {
                        [this] { addLayer("pointillist"); });
     addMenu->addAction(QStringLiteral("Ink Stipple (thresholded noise)"),
                        this, [this] { addLayer("inkStipple"); });
+    addMenu->addAction(QStringLiteral("Blur (7 algorithms)"), this,
+                       [this] { addLayer("blur"); });
     addMenu->addAction(QStringLiteral("Black && White Mixer (adjustment)"),
                        this, [this] { addLayer("blackWhite"); });
     addBtn->setMenu(addMenu);
@@ -650,6 +652,10 @@ void MainWindow::addLayer(const std::string& type) {
         l.params["lift"] = 0.35;
         l.params["minRadius"] = 1.5;
         l.opacity = 1.0;
+    } else if (type == "blur") {
+        l.params["mode"] = "gaussian";
+        l.params["radius"] = 6;
+        l.opacity = 1.0;
     }
     layers_.push_back(std::move(l));
     refreshLayerList(static_cast<int>(layers_.size()) - 1);
@@ -683,14 +689,15 @@ QString prettyLayerName(const std::string& type) {
         {QStringLiteral("halation"), QStringLiteral("Halation")},
         {QStringLiteral("pointillist"), QStringLiteral("Pointillist / Stipple")},
         {QStringLiteral("blackWhite"), QStringLiteral("B&W Mixer")},
-        {QStringLiteral("inkStipple"), QStringLiteral("Ink Stipple")}};
+        {QStringLiteral("inkStipple"), QStringLiteral("Ink Stipple")},
+        {QStringLiteral("blur"), QStringLiteral("Blur")}};
     return pretty.value(QString::fromStdString(type),
                         QString::fromStdString(type));
 }
 
 bool isTapType(const std::string& type) {
     return type == "halation" || type == "pointillist" ||
-           type == "inkStipple";
+           type == "inkStipple" || type == "blur";
 }
 } // namespace
 
@@ -1105,6 +1112,48 @@ void MainWindow::rebuildEditor() {
             rebuildStack();
         });
         form->addRow(QStringLiteral("Ink over photo"), overpaintInk);
+    } else if (l.type == "blur") {
+        auto svalB = [&l](const char* key, const char* def) {
+            return QString::fromStdString(l.params.value(key, std::string(def)));
+        };
+        auto* modeCombo = new QComboBox;
+        modeCombo->addItems({QStringLiteral("gaussian"), QStringLiteral("bokeh"),
+                             QStringLiteral("motion"), QStringLiteral("spin"),
+                             QStringLiteral("zoom"), QStringLiteral("surface"),
+                             QStringLiteral("kuwahara")});
+        modeCombo->setCurrentText(svalB("mode", "gaussian"));
+        modeCombo->setToolTip(QStringLiteral(
+            "bokeh: lens discs (boost speculars) · spin/zoom: around the "
+            "image center · surface: edge-preserving · kuwahara: painterly "
+            "flat patches"));
+        connect(modeCombo, &QComboBox::currentTextChanged, this,
+                [this, &l](const QString& v) {
+                    l.params["mode"] = v.toStdString();
+                    rebuildStack();
+                    rebuildEditor();
+                });
+        form->addRow(QStringLiteral("Algorithm"), modeCombo);
+        QString bm = svalB("mode", "gaussian");
+        QString radLabel = bm == QStringLiteral("spin")
+                               ? QStringLiteral("Arc (°)")
+                               : bm == QStringLiteral("zoom")
+                                     ? QStringLiteral("Reach (%)")
+                                     : QStringLiteral("Radius (px)");
+        form->addRow(radLabel,
+                     sliderRow(0.5, 64, 1, pval(l.params, "radius", 6), 6,
+                               set("radius")));
+        if (bm == QStringLiteral("motion"))
+            form->addRow(QStringLiteral("Angle (°)"),
+                         sliderRow(0, 180, 0, pval(l.params, "angle", 0), 0,
+                                   set("angle")));
+        if (bm == QStringLiteral("surface"))
+            form->addRow(QStringLiteral("Edge threshold"),
+                         sliderRow(0.01, 1, 2, pval(l.params, "threshold", 0.15),
+                                   0.15, set("threshold")));
+        if (bm == QStringLiteral("bokeh"))
+            form->addRow(QStringLiteral("Highlight boost"),
+                         sliderRow(1, 3, 2, pval(l.params, "highlightBoost", 1),
+                                   1, set("highlightBoost")));
     } else if (l.type == "blackWhite") {
         // Photoshop-style per-hue tonal remapping of everything below this
         // layer. 3 washes a hue to white; -2 crushes it to black.

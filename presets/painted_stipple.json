@@ -1,0 +1,22 @@
+{
+  "name": "Painted stipple (kuwahara -> primaries)",
+  "version": "1.0",
+  "notes": "Kuwahara flattens the image into paint patches; the checkpointed ink stipple then rebuilds those patches from primary-color dots.",
+  "grainLayers": [
+    {
+      "type": "blur",
+      "parameters": {"mode": "kuwahara", "radius": 8},
+      "opacity": 1.0
+    },
+    {
+      "type": "inkStipple",
+      "parameters": {
+        "blurRadius": 2, "lift": 0.3, "minRadius": 1.5,
+        "rippleAmount": 2, "inkMode": "primaries",
+        "ink": [0, 0, 0], "paper": [1, 1, 1], "seed": 77
+      },
+      "opacity": 1.0,
+      "input": "composite"
+    }
+  ]
+}

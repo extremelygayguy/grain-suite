@@ -10,6 +10,7 @@
 #include "grain/crystal.h"
 #include "grain/film_grain.h"
 #include "grain/halation.h"
+#include "grain/blur_layer.h"
 #include "grain/bw_mixer.h"
 #include "grain/ink_stipple.h"
 #include "grain/pointillist.h"
@@ -181,6 +182,17 @@ std::shared_ptr<const GrainModel> makeInkStipple(const json& params) {
     return std::make_shared<InkStipple>(std::move(p));
 }
 
+std::shared_ptr<const GrainModel> makeBlur(const json& params) {
+    BlurLayerParams p;
+    if (params.contains("mode"))
+        p.mode = blurModeFromString(params["mode"].get<std::string>());
+    p.radius = params.value("radius", p.radius);
+    p.angle = params.value("angle", p.angle);
+    if (params.contains("threshold")) p.threshold = pct(params["threshold"]);
+    p.highlightBoost = params.value("highlightBoost", p.highlightBoost);
+    return std::make_shared<BlurLayer>(p);
+}
+
 // Parses the optional "base" object: point ops into stack.pointOps,
 // clarity/halation into hidden layers prepended to the grain stack.
 void parseBase(const json& base, GrainStack& stack) {
@@ -267,6 +279,7 @@ GrainStack loadStackFromJson(const std::string& jsonText) {
             layer.model = makePointillist(params);
         else if (layer.type == "inkStipple")
             layer.model = makeInkStipple(params);
+        else if (layer.type == "blur") layer.model = makeBlur(params);
         else if (layer.type == "blackWhite") {
             BwMixerParams bw;
             bw.reds = params.value("reds", bw.reds);
@@ -280,7 +293,7 @@ GrainStack loadStackFromJson(const std::string& jsonText) {
             throw std::runtime_error(
                 "unknown grain layer type \"" + layer.type +
                 "\" (supported: filmGrain, stochastic, spectral, crystal, "
-                "halation, pointillist, inkStipple, blackWhite)");
+                "halation, pointillist, inkStipple, blur, blackWhite)");
         if (jl.contains("opacity")) layer.opacity = pct(jl["opacity"]);
         // Halation is a glow: screen (lighten-only) is its natural default.
         std::string defaultBlend = layer.type == "halation" ? "screen" : "add";

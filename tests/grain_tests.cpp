@@ -577,6 +577,60 @@ void testInkPrimaries() {
     CHECK(colored > 2000);   // independent channel noise makes real color
 }
 
+void testBlurLayer() {
+    // Blur after an input:composite checkpoint must smooth the stipple
+    // beneath it (mean neighbor-difference drops), and every mode must be
+    // tile-invariant.
+    auto run = [&](const char* js, int tile) {
+        GrainStack stack = loadStackFromJson(js);
+        MemReader reader(200, 160, 3);
+        MemWriter writer;
+        writer.rowVals = 200 * 3;
+        ColorManager cm({}, 3);
+        PipelineOptions opt;
+        opt.tileSize = tile;
+        opt.threads = 2;
+        applyGrain(reader, writer, stack, cm, opt);
+        return writer.data;
+    };
+    auto roughness = [](const std::vector<float>& img) {
+        double sum = 0;
+        int n = 0;
+        for (int y = 40; y < 120; ++y)
+            for (int x = 40; x < 160; ++x, ++n)
+                sum += std::abs(img[(static_cast<size_t>(y) * 200 + x) * 3] -
+                                img[(static_cast<size_t>(y) * 200 + x + 1) * 3]);
+        return sum / n;
+    };
+    const char* stippleOnly = R"({"grainLayers": [
+        {"type": "inkStipple",
+         "parameters": {"blurRadius": 2, "lift": 0.3, "minRadius": 1,
+                        "rippleAmount": 0, "seed": 5}, "opacity": 1.0}]})";
+    const char* stippleBlur = R"({"grainLayers": [
+        {"type": "inkStipple",
+         "parameters": {"blurRadius": 2, "lift": 0.3, "minRadius": 1,
+                        "rippleAmount": 0, "seed": 5}, "opacity": 1.0},
+        {"type": "blur", "parameters": {"mode": "gaussian", "radius": 5},
+         "opacity": 1.0, "input": "composite"}]})";
+    std::vector<float> raw = run(stippleOnly, 64);
+    std::vector<float> blurred = run(stippleBlur, 64);
+    CHECK(roughness(blurred) < roughness(raw) * 0.5);
+    CHECK(blurred == run(stippleBlur, 512)); // invariance through checkpoint
+
+    for (const char* mode : {"bokeh", "motion", "spin", "zoom", "surface",
+                             "kuwahara"}) {
+        char js[512];
+        std::snprintf(js, sizeof(js),
+                      R"({"grainLayers": [{"type": "blur",
+                          "parameters": {"mode": "%s", "radius": 6,
+                                         "angle": 30},
+                          "opacity": 1.0}]})",
+                      mode);
+        std::vector<float> a = run(js, 64);
+        CHECK(a == run(js, 512));
+    }
+}
+
 void testBwMixer() {
     // Pure red at reds weight w -> gray = w exactly (PS decomposition).
     GrainStack stack = loadStackFromJson(R"({"grainLayers": [
@@ -777,6 +831,7 @@ int main() {
     testInkStipple();
     testInkPrimaries();
     testPointillistPrimaries();
+    testBlurLayer();
     testChainedRouting();
     testBwMixer();
     testHalationGlow();
