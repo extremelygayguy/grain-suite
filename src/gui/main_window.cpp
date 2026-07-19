@@ -381,6 +381,7 @@ bool MainWindow::openImagePath(const QString& path) {
                                                    : QStringLiteral(" · ICC")));
     viewport_->setImageSize(info.width, info.height);
     lastReqView_ = Viewport::View{}; // new image: force a fresh render
+    previewCache_.clear();
     addRecentFile(path);
     computeHistograms();
     if (levelsW_) levelsW_->setHistograms(histograms_);
@@ -525,6 +526,7 @@ void MainWindow::rebuildStack() {
     try {
         stack_ = std::make_shared<GrainStack>(loadStackFromJson(stackJson().dump()));
         ++stackRev_;
+        previewCache_.clear();
         updateFlowDiagram();
         schedulePreview();
     } catch (const std::exception& e) {
@@ -1431,6 +1433,27 @@ void MainWindow::rebuildBaseEditor() {
     baseLayout_->addStretch(1);
 }
 
+MainWindow::CachedPreview* MainWindow::cacheFind(const Viewport::View& v,
+                                                 uint64_t rev) {
+    for (CachedPreview& c : previewCache_)
+        if (c.rev == rev && c.view == v) return &c;
+    return nullptr;
+}
+
+void MainWindow::cacheStore(const Viewport::View& v, uint64_t rev,
+                            const QImage& img, bool exact) {
+    if (CachedPreview* hit = cacheFind(v, rev)) {
+        if (exact || !hit->exact) {
+            hit->img = img;
+            hit->exact = hit->exact || exact;
+        }
+        return;
+    }
+    previewCache_.push_back({v, rev, img, exact});
+    while (previewCache_.size() > 8)
+        previewCache_.erase(previewCache_.begin());
+}
+
 void MainWindow::schedulePreview() { debounce_->start(); }
 
 void MainWindow::startRender() {
@@ -1449,16 +1472,39 @@ void MainWindow::startRender() {
     if (v == lastReqView_ && stackRev_ == lastReqStackRev_) return;
     lastReqView_ = v;
     lastReqStackRev_ = stackRev_;
+
+    // Pure navigation back to a view we already rendered: serve it from
+    // the cache — no re-render.
+    if (previewEnabled_) {
+        if (CachedPreview* hit = cacheFind(v, stackRev_)) {
+            viewport_->setPreview(hit->img, v);
+            if (hit->exact) {
+                renderGen_.fetch_add(1); // cancel any in-flight refine
+                setPreviewLight(PreviewLight::Green,
+                                QStringLiteral("pixel-perfect (cached)"));
+                viewport_->setOverlay({});
+                return;
+            }
+            // Cached draft: show instantly, refine in the background.
+            const uint64_t gen2 = renderGen_.fetch_add(1) + 1;
+            setPreviewLight(PreviewLight::Amber,
+                            QStringLiteral("draft (cached) — refining…"));
+            viewport_->setOverlay(QStringLiteral("Refining preview…"));
+            startAccurateRender(v, gen2, stackRev_);
+            return;
+        }
+    }
     rendering_ = true;
 
     auto doc = doc_;
     auto stack = stack_;
     const int ch = doc->info().channels;
     const bool enabled = previewEnabled_;
+    const uint64_t rev = stackRev_;
     const uint64_t gen = renderGen_.fetch_add(1) + 1;
     busyThreads_.fetch_add(1);
 
-    std::thread([this, doc, stack, v, ch, gen, enabled] {
+    std::thread([this, doc, stack, v, ch, gen, rev, enabled] {
         // At reduced zoom the grain is generated on the decimated raster
         // (scaled coordinates), a fast preview approximation; at 100%+ the
         // coordinates are exact and the preview matches export bit-for-bit.
@@ -1485,10 +1531,11 @@ void MainWindow::startRender() {
         QImage img = toQImage(buf, v.outW, v.outH, ch);
         QMetaObject::invokeMethod(
             this,
-            [this, img, v, gen, enabled] {
+            [this, img, v, gen, rev, enabled] {
                 rendering_ = false;
                 if (gen == renderGen_.load()) {
                     viewport_->setPreview(img, v);
+                    if (enabled) cacheStore(v, rev, img, v.step == 1);
                     if (!enabled) {
                         setPreviewLight(
                             PreviewLight::Red,
@@ -1501,7 +1548,7 @@ void MainWindow::startRender() {
                                         QStringLiteral("draft — refining…"));
                         viewport_->setOverlay(
                             QStringLiteral("Refining preview…"));
-                        startAccurateRender(v, gen);
+                        startAccurateRender(v, gen, rev);
                     } else {
                         setPreviewLight(PreviewLight::Green,
                                         QStringLiteral("pixel-perfect"));
@@ -1518,13 +1565,14 @@ void MainWindow::startRender() {
     }).detach();
 }
 
-void MainWindow::startAccurateRender(const Viewport::View& v, uint64_t gen) {
+void MainWindow::startAccurateRender(const Viewport::View& v, uint64_t gen,
+                                    uint64_t rev) {
     auto doc = doc_;
     auto stack = stack_;
     if (!doc || !stack) return;
     busyThreads_.fetch_add(1);
 
-    std::thread([this, doc, stack, v, gen] {
+    std::thread([this, doc, stack, v, gen, rev] {
         const ImageInfo& info = doc->info();
         const int ch = info.channels;
         const int step = v.step;
@@ -1602,7 +1650,8 @@ void MainWindow::startAccurateRender(const Viewport::View& v, uint64_t gen) {
             QImage img = toQImage(out, outW, outH, ch);
             QMetaObject::invokeMethod(
                 this,
-                [this, img, v, gen] {
+                [this, img, v, gen, rev] {
+                    cacheStore(v, rev, img, true);
                     if (gen == renderGen_.load()) {
                         viewport_->setPreview(img, v);
                         viewport_->setOverlay({});

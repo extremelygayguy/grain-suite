@@ -84,7 +84,22 @@ private:
     // Background pass: renders the visible region at full resolution with
     // exact export coordinates, box-downsamples to the viewport, and swaps
     // it in — so zoomed-out previews match export precisely.
-    void startAccurateRender(const Viewport::View& v, uint64_t gen);
+    void startAccurateRender(const Viewport::View& v, uint64_t gen,
+                             uint64_t rev);
+
+    // Navigation cache: delivered previews keyed by exact view + settings
+    // revision, so toggling between views (fit <-> 100%) re-renders
+    // nothing. Invalidated whenever settings change.
+    struct CachedPreview {
+        Viewport::View view;
+        uint64_t rev = 0;
+        QImage img;
+        bool exact = false;
+    };
+    std::vector<CachedPreview> previewCache_;
+    CachedPreview* cacheFind(const Viewport::View& v, uint64_t rev);
+    void cacheStore(const Viewport::View& v, uint64_t rev, const QImage& img,
+                    bool exact);
 
     ImageInfo docInfo() const;
 
