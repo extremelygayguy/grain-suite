@@ -313,6 +313,19 @@ MainWindow::MainWindow() {
                         this, &MainWindow::openImage);
     recentMenu_ = fileMenu->addMenu(QStringLiteral("Open Recent"));
     rebuildRecentMenu();
+    auto* targetMenu = fileMenu->addMenu(QStringLiteral("Open Test Target"));
+    targetMenu->addAction(QStringLiteral("Small (1600 × 1200)"), this, [this] {
+        openTestTarget(1600, 1200, QStringLiteral("target_small.png"));
+    });
+    targetMenu->addAction(QStringLiteral("25 MP (6000 × 4200)"), this, [this] {
+        openTestTarget(6000, 4200, QStringLiteral("target_25mp.png"));
+    });
+    targetMenu->addAction(QStringLiteral("50 MP (8500 × 5950)"), this, [this] {
+        openTestTarget(8500, 5950, QStringLiteral("target_50mp.png"));
+    });
+    targetMenu->addAction(QStringLiteral("100 MP (12000 × 8400)"), this, [this] {
+        openTestTarget(12000, 8400, QStringLiteral("target_chart_100mp.png"));
+    });
     fileMenu->addSeparator();
     fileMenu->addAction(QStringLiteral("Export…"),
                         QKeySequence(QStringLiteral("Ctrl+E")), this,
@@ -471,23 +484,30 @@ void MainWindow::rebuildRecentMenu() {
     }
 }
 
-void MainWindow::maybeOpenDefaultImage() {
-    if (!QSettings().value(QStringLiteral("openTargetOnLaunch"), true).toBool())
-        return;
+void MainWindow::openTestTarget(int64_t w, int64_t h,
+                                const QString& cacheName) {
     QString dir =
         QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
     QDir().mkpath(dir);
-    QString chart = dir + QStringLiteral("/target_chart_100mp.png");
+    QString chart = dir + QStringLiteral("/") + cacheName;
     if (!QFileInfo::exists(chart)) {
+        QApplication::setOverrideCursor(Qt::WaitCursor);
         try {
-            // ~101MP with resolution bar targets down to 1px; generated
-            // once and cached.
-            writeTestChart(chart.toStdString(), 12000, 8400);
+            writeTestChart(chart.toStdString(), w, h);
         } catch (const std::exception&) {
-            return; // no chart, no launch image — not fatal
+            QApplication::restoreOverrideCursor();
+            return;
         }
+        QApplication::restoreOverrideCursor();
     }
     openImagePath(chart);
+}
+
+void MainWindow::maybeOpenDefaultImage() {
+    if (!QSettings().value(QStringLiteral("openTargetOnLaunch"), true).toBool())
+        return;
+    // Fast small chart at launch; bigger targets live in File menu.
+    openTestTarget(1600, 1200, QStringLiteral("target_small.png"));
 }
 
 void MainWindow::computeHistograms() {

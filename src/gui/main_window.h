@@ -38,6 +38,8 @@ public:
     // Called at startup when no file argument was given: opens the standard
     // test chart if the "open target on launch" setting is enabled.
     void maybeOpenDefaultImage();
+    // Generates (once, cached) and opens a test target of the given size.
+    void openTestTarget(int64_t w, int64_t h, const QString& cacheName);
 
 private:
     void addRecentFile(const QString& path);
