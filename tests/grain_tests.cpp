@@ -575,6 +575,38 @@ void testInkPrimaries() {
     CHECK(colored > 2000);   // independent channel noise makes real color
 }
 
+void testBlendIf() {
+    // Underlying ramp restricted to shadows: grain must vanish above the
+    // feather (bit-exact passthrough) and remain below it.
+    const char* js = R"({"grainLayers": [
+        {"type": "filmGrain",
+         "parameters": {"stockProfile": "kodakTriX", "iso": 1600, "seed": 3},
+         "opacity": 1.0,
+         "blendIf": {"underlying": [0, 0, 0.3, 0.5]}}
+    ]})";
+    GrainStack stack = loadStackFromJson(js);
+    CHECK(stack.layers[0].blendIfActive());
+    MemReader reader(200, 160, 3);
+    MemWriter writer;
+    writer.rowVals = 200 * 3;
+    ColorManager cm({}, 3);
+    PipelineOptions opt;
+    opt.tileSize = 64;
+    applyGrain(reader, writer, stack, cm, opt);
+    auto dev = [&](int xlo, int xhi) {
+        double sum = 0;
+        int n = 0;
+        for (int y = 0; y < 160; ++y)
+            for (int x = xlo; x < xhi; ++x, ++n)
+                sum += std::abs(
+                    writer.data[(static_cast<size_t>(y) * 200 + x) * 3] -
+                    static_cast<float>(x) / 199.0f);
+        return sum / n;
+    };
+    CHECK(dev(5, 50) > 0.01);    // shadows: full grain
+    CHECK(dev(120, 195) < 1e-7); // above whiteHi 0.5: bit-exact passthrough
+}
+
 void testSaltPepper() {
     // Impulse density matches the amount, balance splits salt/pepper, and
     // rendering is tile-invariant.
@@ -868,6 +900,7 @@ int main() {
     testPointillistPrimaries();
     testBlurLayer();
     testSaltPepper();
+    testBlendIf();
     testChainedRouting();
     testBwMixer();
     testHalationGlow();

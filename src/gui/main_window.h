@@ -64,6 +64,14 @@ private:
         double shadows = 1.0;    // grain response in shadows
         double highlights = 1.0; // grain response in highlights
         double chGain[3] = {1.0, 1.0, 1.0};
+        double blendIfThis[4] = {0.0, 0.0, 1.0, 1.0};
+        double blendIfUnder[4] = {0.0, 0.0, 1.0, 1.0};
+        bool blendIfDefault() const {
+            return blendIfThis[0] == 0 && blendIfThis[1] == 0 &&
+                   blendIfThis[2] == 1 && blendIfThis[3] == 1 &&
+                   blendIfUnder[0] == 0 && blendIfUnder[1] == 0 &&
+                   blendIfUnder[2] == 1 && blendIfUnder[3] == 1;
+        }
     };
 
     void openImage();

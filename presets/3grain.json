@@ -1,0 +1,76 @@
+{
+  "grainLayers": [
+    {
+      "blendMode": "add",
+      "enabled": true,
+      "input": "composite",
+      "opacity": 1.0,
+      "parameters": {
+        "colorMode": "image",
+        "markType": "dot",
+        "seed": 357249,
+        "spacingMax": 20,
+        "spacingMin": 3,
+        "warpMax": 1.0
+      },
+      "type": "pointillist"
+    },
+    {
+      "blendMode": "add",
+      "enabled": true,
+      "input": "composite",
+      "opacity": 1.0,
+      "parameters": {
+        "mode": "surface",
+        "radius": 64.0,
+        "seed": 386143
+      },
+      "type": "blur"
+    },
+    {
+      "blendMode": "add",
+      "enabled": true,
+      "input": "composite",
+      "opacity": 1.0,
+      "parameters": {
+        "blurRadius": 0.5,
+        "ink": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "inkMode": "fixed",
+        "lift": 0.35,
+        "minRadius": 1.5,
+        "noiseAmount": 0.01,
+        "noiseScale": 4.0,
+        "noiseType": "pink",
+        "paper": [
+          0.9235217571258545,
+          0.95643550157547,
+          1.0
+        ],
+        "rippleAmount": 0.57,
+        "rippleScale": 9.0,
+        "seed": 1353055532,
+        "sharpen": 0.4
+      },
+      "type": "inkStipple"
+    },
+    {
+      "blendMode": "softLight",
+      "enabled": true,
+      "input": "original",
+      "opacity": 1.0,
+      "parameters": {
+        "amount": 0.018,
+        "balance": 0.5,
+        "seed": 840188,
+        "size": 4.0
+      },
+      "type": "saltPepper"
+    }
+  ],
+  "name": "Grain Studio session",
+  "version": "1.0"
+}

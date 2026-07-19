@@ -92,6 +92,8 @@ if(Qt6_FOUND)
     src/gui/curve_widget.h
     src/gui/flow_diagram.cpp
     src/gui/flow_diagram.h
+    src/gui/blendif_bar.cpp
+    src/gui/blendif_bar.h
     src/gui/image_document.cpp
     ${GRAINSTUDIO_ICON}
   )

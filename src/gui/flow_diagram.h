@@ -22,6 +22,7 @@ public:
         Kind kind = Kind::Inline;
         bool checkpoint = false; // input: composite — restarts the rail
         bool enabled = true;
+        bool gated = false; // Blend If active: gate diamond on the output
         int layerIndex = -1; // index into the stack; -1 = decorative row
     };
 

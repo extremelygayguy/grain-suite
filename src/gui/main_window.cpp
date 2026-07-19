@@ -1,5 +1,7 @@
 #include "gui/main_window.h"
 
+#include "gui/blendif_bar.h"
+
 #include <QApplication>
 #include <QCheckBox>
 #include <QColorDialog>
@@ -534,6 +536,14 @@ json MainWindow::stackJson() const {
         if (l.chGain[0] != 1.0 || l.chGain[1] != 1.0 || l.chGain[2] != 1.0)
             jl["channelGains"] = json::array(
                 {l.chGain[0], l.chGain[1], l.chGain[2]});
+        if (!l.blendIfDefault()) {
+            jl["blendIf"]["this"] =
+                json::array({l.blendIfThis[0], l.blendIfThis[1],
+                             l.blendIfThis[2], l.blendIfThis[3]});
+            jl["blendIf"]["underlying"] =
+                json::array({l.blendIfUnder[0], l.blendIfUnder[1],
+                             l.blendIfUnder[2], l.blendIfUnder[3]});
+        }
         arr.push_back(jl);
     }
     root["grainLayers"] = arr;
@@ -612,6 +622,19 @@ bool MainWindow::loadPresetPath(const QString& path) {
                 jl["channelGains"].size() == 3)
                 for (int c = 0; c < 3; ++c)
                     l.chGain[c] = jl["channelGains"][c].get<double>();
+            if (jl.contains("blendIf")) {
+                auto readRamp = [&](const char* key, double* dst) {
+                    if (jl["blendIf"].contains(key) &&
+                        jl["blendIf"][key].is_array() &&
+                        jl["blendIf"][key].size() == 4)
+                        for (int i = 0; i < 4; ++i) {
+                            double v = jl["blendIf"][key][i].get<double>();
+                            dst[i] = v > 1.0 ? v / 255.0 : v;
+                        }
+                };
+                readRamp("this", l.blendIfThis);
+                readRamp("underlying", l.blendIfUnder);
+            }
             next.push_back(std::move(l));
         }
         layers_ = std::move(next);
@@ -734,6 +757,7 @@ void MainWindow::updateFlowDiagram() {
                                          : FlowDiagram::Kind::Inline;
         it.checkpoint = l.input == "composite";
         it.enabled = l.enabled;
+        it.gated = !l.blendIfDefault();
         it.layerIndex = static_cast<int>(i);
         items.push_back(std::move(it));
     }
@@ -1279,6 +1303,24 @@ void MainWindow::rebuildEditor() {
                                    [this] { refreshLayerList(selectedLayer_); });
             });
     form->addRow(QStringLiteral("Input"), inputCombo);
+
+    // Blend If: tonal gating of this layer's contribution.
+    auto* bifBox = new QGroupBox(QStringLiteral("Blend If (double-click resets)"));
+    auto* bifForm = new QFormLayout(bifBox);
+    auto addBar = [&](const QString& label, double* vals) {
+        auto* bar = new BlendIfBar;
+        bar->setValues({static_cast<float>(vals[0]), static_cast<float>(vals[1]),
+                        static_cast<float>(vals[2]), static_cast<float>(vals[3])});
+        connect(bar, &BlendIfBar::valuesChanged, this, [this, bar, vals] {
+            auto v = bar->values();
+            for (int i = 0; i < 4; ++i) vals[i] = v[static_cast<size_t>(i)];
+            rebuildStack();
+        });
+        bifForm->addRow(label, bar);
+    };
+    addBar(QStringLiteral("This layer"), l.blendIfThis);
+    addBar(QStringLiteral("Underlying"), l.blendIfUnder);
+    form->addRow(bifBox);
 
     if (l.type == "halation" ||
         l.type == "blur") { // deterministic: no seed / grain-response rows

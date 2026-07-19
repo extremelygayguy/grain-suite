@@ -31,6 +31,19 @@ struct GrainLayer {
     float highlightGrain = 1.0f;
     // Per-channel grain gains (e.g. blue-layer-heavy stocks).
     float channelGain[3] = {1.0f, 1.0f, 1.0f};
+    // Blend If (Photoshop-style): the layer's contribution is gated by
+    // two tonal ramps with linear feathering — one on the layer's own
+    // result value ("this"), one on the composite beneath ("underlying").
+    // Handles are blackLo, blackHi, whiteLo, whiteHi in 0..1; defaults are
+    // an exact no-op.
+    float blendIfThis[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+    float blendIfUnder[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+    bool blendIfActive() const {
+        return blendIfThis[0] != 0.0f || blendIfThis[1] != 0.0f ||
+               blendIfThis[2] != 1.0f || blendIfThis[3] != 1.0f ||
+               blendIfUnder[0] != 0.0f || blendIfUnder[1] != 0.0f ||
+               blendIfUnder[2] != 1.0f || blendIfUnder[3] != 1.0f;
+    }
     // Signal routing: false = the layer's image context is the ORIGINAL
     // (post-base) image — parallel tap, deltas sum into the chain. true =
     // everything below is materialized first and becomes this layer's

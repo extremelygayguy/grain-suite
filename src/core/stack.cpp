@@ -323,6 +323,17 @@ GrainStack loadStackFromJson(const std::string& jsonText) {
             jl.value("input", tapDefault ? std::string("composite")
                                          : std::string("original")) ==
             "composite";
+        auto readRamp = [&](const char* key, float* dst) {
+            if (jl.contains("blendIf") && jl["blendIf"].contains(key) &&
+                jl["blendIf"][key].is_array() &&
+                jl["blendIf"][key].size() == 4)
+                for (int i = 0; i < 4; ++i) {
+                    float v = jl["blendIf"][key][i].get<float>();
+                    dst[i] = v > 1.0f ? v / 255.0f : v; // accept PS 0-255
+                }
+        };
+        readRamp("this", layer.blendIfThis);
+        readRamp("underlying", layer.blendIfUnder);
         layer.shadowGrain = jl.value("shadows", 1.0f);
         layer.highlightGrain = jl.value("highlights", 1.0f);
         if (jl.contains("channelGains") && jl["channelGains"].is_array() &&

@@ -17,6 +17,16 @@ inline float encodedLuma(const float* px, int channels) {
     return 0.2126f * px[0] + 0.7152f * px[1] + 0.0722f * px[2];
 }
 
+// Photoshop-style Blend If ramp: 0 below blackLo, linear feather to 1 at
+// blackHi, 1 through whiteLo, linear feather to 0 at whiteHi.
+inline float blendIfRamp(const float* r4, float v) {
+    if (v < r4[0]) return 0.0f;
+    if (v < r4[1]) return (v - r4[0]) / std::max(r4[1] - r4[0], 1e-6f);
+    if (v <= r4[2]) return 1.0f;
+    if (v < r4[3]) return (r4[3] - v) / std::max(r4[3] - r4[2], 1e-6f);
+    return 0.0f;
+}
+
 // Applies the grain stack to one band of encoded working-space pixels.
 // Tiles across x are rendered in parallel; grain models are pure functions
 // of global coordinates so tile boundaries are seamless.
@@ -48,6 +58,7 @@ void processBand(float* band, int64_t width, int bandH, int channels,
                     // Adjustment layer: per-pixel transform of the running
                     // composite (color images only), opacity-mixed.
                     if (channels < 3) continue;
+                    const bool gated = layer.blendIfActive();
                     for (int yy = 0; yy < bandH; ++yy) {
                         float* row = band +
                                      (static_cast<int64_t>(yy) * width + x0) * channels;
@@ -55,9 +66,16 @@ void processBand(float* band, int64_t width, int bandH, int channels,
                             float* px = row + static_cast<int64_t>(xx) * channels;
                             float adj[3] = {px[0], px[1], px[2]};
                             layer.adjustment->apply(adj);
+                            float wAll = layer.opacity;
+                            if (gated) {
+                                wAll *= blendIfRamp(layer.blendIfUnder,
+                                                    encodedLuma(px, channels)) *
+                                        blendIfRamp(layer.blendIfThis,
+                                                    encodedLuma(adj, 3));
+                            }
                             for (int c = 0; c < 3; ++c)
                                 px[c] = std::clamp(
-                                    px[c] + (adj[c] - px[c]) * layer.opacity,
+                                    px[c] + (adj[c] - px[c]) * wAll,
                                     0.0f, 1.0f);
                         }
                     }
@@ -101,6 +119,7 @@ void processBand(float* band, int64_t width, int bandH, int channels,
                 const bool channelWeighted = layer.channelGain[0] != 1.0f ||
                                              layer.channelGain[1] != 1.0f ||
                                              layer.channelGain[2] != 1.0f;
+                const bool gated = layer.blendIfActive();
                 for (int yy = 0; yy < bandH; ++yy) {
                     float* row = band + (static_cast<int64_t>(yy) * width + x0) * channels;
                     const float* g = grainBuf.data() + static_cast<size_t>(yy) * tw * 3;
@@ -113,16 +132,43 @@ void processBand(float* band, int64_t width, int bandH, int channels,
                             w = layer.shadowGrain +
                                 (layer.highlightGrain - layer.shadowGrain) * l;
                         }
-                        for (int c = 0; c < colorCh; ++c) {
-                            float gc = channels >= 3
-                                           ? gp[c]
-                                           : (gp[0] + gp[1] + gp[2]) * (1.0f / 3.0f);
-                            if (toneWeighted) gc *= w;
-                            if (channelWeighted && channels >= 3)
-                                gc *= layer.channelGain[c];
-                            float blended = blend(layer.blendMode, px[c], gc);
-                            px[c] = std::clamp(
-                                px[c] + (blended - px[c]) * layer.opacity, 0.0f, 1.0f);
+                        if (!gated) {
+                            for (int c = 0; c < colorCh; ++c) {
+                                float gc = channels >= 3
+                                               ? gp[c]
+                                               : (gp[0] + gp[1] + gp[2]) * (1.0f / 3.0f);
+                                if (toneWeighted) gc *= w;
+                                if (channelWeighted && channels >= 3)
+                                    gc *= layer.channelGain[c];
+                                float blended = blend(layer.blendMode, px[c], gc);
+                                px[c] = std::clamp(
+                                    px[c] + (blended - px[c]) * layer.opacity, 0.0f, 1.0f);
+                            }
+                        } else {
+                            float target[3];
+                            for (int c = 0; c < colorCh; ++c) {
+                                float gc = channels >= 3
+                                               ? gp[c]
+                                               : (gp[0] + gp[1] + gp[2]) * (1.0f / 3.0f);
+                                if (toneWeighted) gc *= w;
+                                if (channelWeighted && channels >= 3)
+                                    gc *= layer.channelGain[c];
+                                target[c] = std::clamp(
+                                    blend(layer.blendMode, px[c], gc), 0.0f,
+                                    1.0f);
+                            }
+                            for (int c = colorCh; c < 3; ++c)
+                                target[c] = target[0];
+                            float wAll =
+                                layer.opacity *
+                                blendIfRamp(layer.blendIfUnder,
+                                            encodedLuma(px, channels)) *
+                                blendIfRamp(layer.blendIfThis,
+                                            encodedLuma(target, 3));
+                            for (int c = 0; c < colorCh; ++c)
+                                px[c] = std::clamp(
+                                    px[c] + (target[c] - px[c]) * wAll, 0.0f,
+                                    1.0f);
                         }
                     }
                 }

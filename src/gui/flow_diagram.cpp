@@ -187,6 +187,21 @@ void FlowDiagram::paintEvent(QPaintEvent*) {
             box(r, it.name, edge, !it.enabled, sel, it.enabled,
                 it.layerIndex >= 0);
         }
+        if (it.gated) {
+            // Blend If gate: diamond on the layer's output.
+            QPointF gpos = it.kind == Kind::Tap && !it.checkpoint
+                               ? QPointF((r.right() + kChainX - 8) / 2.0, cy)
+                               : QPointF(kChainX, cy + kBoxH / 2.0 + 7);
+            QPainterPath d;
+            d.moveTo(gpos + QPointF(0, -5));
+            d.lineTo(gpos + QPointF(5, 0));
+            d.lineTo(gpos + QPointF(0, 5));
+            d.lineTo(gpos + QPointF(-5, 0));
+            d.closeSubpath();
+            p.setPen(QPen(QColor(90, 200, 200), 1.4));
+            p.setBrush(QColor(30, 46, 46));
+            p.drawPath(d);
+        }
         p.setOpacity(1.0);
         prevChainY = it.kind == Kind::Tap && !it.checkpoint ? cy + 6
                                                             : cy + kBoxH / 2.0;
