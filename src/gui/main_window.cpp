@@ -72,8 +72,10 @@ QWidget* sliderRow(double min, double max, int decimals, double value,
     slider->setRange(0, 1000);
     auto* spin = new QDoubleSpinBox;
     spin->setRange(min, max);
-    spin->setDecimals(decimals);
-    spin->setSingleStep(decimals == 0 ? 1.0 : std::pow(0.1, decimals) * 10);
+    int shownDecimals = decimals == 0 ? 0 : std::max(decimals, 2);
+    spin->setDecimals(shownDecimals);
+    // Arrow keys nudge by exactly one unit of the last displayed decimal.
+    spin->setSingleStep(decimals == 0 ? 1.0 : std::pow(0.1, shownDecimals));
     spin->setValue(value);
     auto toSlider = [min, max](double v) {
         return static_cast<int>((v - min) / (max - min) * 1000.0 + 0.5);
@@ -132,7 +134,8 @@ QString prettyLayerName(const std::string& type) {
         {QStringLiteral("pointillist"), QStringLiteral("Pointillist / Stipple")},
         {QStringLiteral("blackWhite"), QStringLiteral("B&W Mixer")},
         {QStringLiteral("inkStipple"), QStringLiteral("Ink Stipple")},
-        {QStringLiteral("blur"), QStringLiteral("Blur")}};
+        {QStringLiteral("blur"), QStringLiteral("Blur")},
+        {QStringLiteral("saltPepper"), QStringLiteral("Salt & Pepper")}};
     return pretty.value(QString::fromStdString(type),
                         QString::fromStdString(type));
 }
@@ -190,6 +193,8 @@ MainWindow::MainWindow() {
                        this, [this] { addLayer("inkStipple"); });
     addMenu->addAction(QStringLiteral("Blur (7 algorithms)"), this,
                        [this] { addLayer("blur"); });
+    addMenu->addAction(QStringLiteral("Salt && Pepper"), this,
+                       [this] { addLayer("saltPepper"); });
     addMenu->addAction(QStringLiteral("Black && White Mixer (adjustment)"),
                        this, [this] { addLayer("blackWhite"); });
     addBtn->setMenu(addMenu);
@@ -679,6 +684,10 @@ void MainWindow::addLayer(const std::string& type) {
         l.params["mode"] = "gaussian";
         l.params["radius"] = 6;
         l.opacity = 1.0;
+    } else if (type == "saltPepper") {
+        l.params["amount"] = 0.03;
+        l.params["balance"] = 0.5;
+        l.opacity = 1.0;
     }
     layers_.push_back(std::move(l));
     refreshLayerList(static_cast<int>(layers_.size()) - 1);
@@ -1118,6 +1127,26 @@ void MainWindow::rebuildEditor() {
             rebuildStack();
         });
         form->addRow(QStringLiteral("Ink over photo"), overpaintInk);
+    } else if (l.type == "saltPepper") {
+        form->addRow(QStringLiteral("Amount"),
+                     sliderRow(0, 0.25, 3, pval(l.params, "amount", 0.03),
+                               0.03, set("amount")));
+        form->addRow(QStringLiteral("Salt / pepper balance"),
+                     sliderRow(0, 1, 2, pval(l.params, "balance", 0.5), 0.5,
+                               set("balance")));
+        form->addRow(QStringLiteral("Speck size (px)"),
+                     sliderRow(1, 4, 0, pval(l.params, "size", 1), 1,
+                               set("size")));
+        auto* colorful = new QCheckBox;
+        colorful->setChecked(l.params.value("colorful", false));
+        colorful->setToolTip(QStringLiteral(
+            "Roll each RGB channel independently: colored corner specks "
+            "instead of black/white."));
+        connect(colorful, &QCheckBox::toggled, this, [this, &l](bool on) {
+            l.params["colorful"] = on;
+            rebuildStack();
+        });
+        form->addRow(QStringLiteral("Colorful"), colorful);
     } else if (l.type == "blur") {
         auto svalB = [&l](const char* key, const char* def) {
             return QString::fromStdString(l.params.value(key, std::string(def)));
@@ -1251,7 +1280,8 @@ void MainWindow::rebuildEditor() {
             });
     form->addRow(QStringLiteral("Input"), inputCombo);
 
-    if (l.type == "halation") { // deterministic optic: no seed control
+    if (l.type == "halation" ||
+        l.type == "blur") { // deterministic: no seed / grain-response rows
         editorLayout_->addWidget(box);
         editorLayout_->addStretch(1);
         return;

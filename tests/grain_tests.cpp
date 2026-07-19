@@ -575,6 +575,40 @@ void testInkPrimaries() {
     CHECK(colored > 2000);   // independent channel noise makes real color
 }
 
+void testSaltPepper() {
+    // Impulse density matches the amount, balance splits salt/pepper, and
+    // rendering is tile-invariant.
+    const char* js = R"({"grainLayers": [
+        {"type": "saltPepper",
+         "parameters": {"amount": 0.05, "balance": 0.7, "seed": 4},
+         "opacity": 1.0}]})";
+    auto run = [&](int tile) {
+        GrainStack stack = loadStackFromJson(js);
+        MemReader reader(200, 160, 3);
+        MemWriter writer;
+        writer.rowVals = 200 * 3;
+        ColorManager cm({}, 3);
+        PipelineOptions opt;
+        opt.tileSize = tile;
+        opt.threads = 2;
+        applyGrain(reader, writer, stack, cm, opt);
+        return writer.data;
+    };
+    std::vector<float> a = run(64);
+    CHECK(a == run(512));
+    int salt = 0, pepper = 0, total = 200 * 160;
+    for (int y = 0; y < 160; ++y)
+        for (int x = 2; x < 198; ++x) { // skip ramp endpoints (0 and 1)
+            float v = a[(static_cast<size_t>(y) * 200 + x) * 3];
+            if (v > 0.999f) ++salt;
+            else if (v < 0.001f) ++pepper;
+        }
+    double saltFrac = static_cast<double>(salt) / total;
+    double pepFrac = static_cast<double>(pepper) / total;
+    CHECK(std::abs(saltFrac - 0.05 * 0.7) < 0.01);
+    CHECK(std::abs(pepFrac - 0.05 * 0.3) < 0.01);
+}
+
 void testBlurLayer() {
     // Blur after an input:composite checkpoint must smooth the stipple
     // beneath it (mean neighbor-difference drops), and every mode must be
@@ -833,6 +867,7 @@ int main() {
     testInkPrimaries();
     testPointillistPrimaries();
     testBlurLayer();
+    testSaltPepper();
     testChainedRouting();
     testBwMixer();
     testHalationGlow();

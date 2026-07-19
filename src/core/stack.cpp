@@ -14,6 +14,7 @@
 #include "grain/bw_mixer.h"
 #include "grain/ink_stipple.h"
 #include "grain/pointillist.h"
+#include "grain/salt_pepper.h"
 #include "grain/spectral.h"
 #include "grain/stochastic.h"
 
@@ -193,6 +194,16 @@ std::shared_ptr<const GrainModel> makeBlur(const json& params) {
     return std::make_shared<BlurLayer>(p);
 }
 
+std::shared_ptr<const GrainModel> makeSaltPepper(const json& params) {
+    SaltPepperParams p;
+    if (params.contains("amount")) p.amount = pct(params["amount"]);
+    if (params.contains("balance")) p.balance = pct(params["balance"]);
+    p.size = params.value("size", p.size);
+    p.colorful = params.value("colorful", p.colorful);
+    p.seed = seedFromJson(params);
+    return std::make_shared<SaltPepper>(p);
+}
+
 // Parses the optional "base" object: point ops into stack.pointOps,
 // clarity/halation into hidden layers prepended to the grain stack.
 void parseBase(const json& base, GrainStack& stack) {
@@ -280,6 +291,8 @@ GrainStack loadStackFromJson(const std::string& jsonText) {
         else if (layer.type == "inkStipple")
             layer.model = makeInkStipple(params);
         else if (layer.type == "blur") layer.model = makeBlur(params);
+        else if (layer.type == "saltPepper")
+            layer.model = makeSaltPepper(params);
         else if (layer.type == "blackWhite") {
             BwMixerParams bw;
             bw.reds = params.value("reds", bw.reds);
@@ -293,7 +306,8 @@ GrainStack loadStackFromJson(const std::string& jsonText) {
             throw std::runtime_error(
                 "unknown grain layer type \"" + layer.type +
                 "\" (supported: filmGrain, stochastic, spectral, crystal, "
-                "halation, pointillist, inkStipple, blur, blackWhite)");
+                "halation, pointillist, inkStipple, blur, saltPepper, "
+                "blackWhite)");
         if (jl.contains("opacity")) layer.opacity = pct(jl["opacity"]);
         // Halation is a glow: screen (lighten-only) is its natural default.
         std::string defaultBlend = layer.type == "halation" ? "screen" : "add";

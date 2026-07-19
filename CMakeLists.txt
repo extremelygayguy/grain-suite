@@ -58,6 +58,7 @@ add_library(graincore STATIC
   src/grain/pointillist.cpp
   src/grain/ink_stipple.cpp
   src/grain/blur_layer.cpp
+  src/grain/salt_pepper.cpp
 )
 target_include_directories(graincore PUBLIC src ${FFTW_INCLUDE_DIR}
   ${LCMS2_INCLUDE_DIR} ${LIBRAW_INCLUDE_DIR})
