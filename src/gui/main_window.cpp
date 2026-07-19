@@ -768,7 +768,8 @@ void MainWindow::rebuildEditor() {
                     l.params.erase("colorSaturation");
                     l.params.erase("amplitude");
                     rebuildStack();
-                    rebuildEditor();
+                    QTimer::singleShot(0, this,
+                                       [this] { rebuildEditor(); });
                 });
         form->addRow(QStringLiteral("Stock"), stock);
         form->addRow(QStringLiteral("ISO"),
@@ -869,7 +870,8 @@ void MainWindow::rebuildEditor() {
             return [this, &l, key](const QString& s) {
                 l.params[key] = s.toStdString();
                 rebuildStack();
-                rebuildEditor(); // mark type changes which rows apply
+                // Deferred: the editor rebuild deletes the emitting combo.
+                QTimer::singleShot(0, this, [this] { rebuildEditor(); });
             };
         };
         auto colorBtn = [this, &l](const char* key, double dr, double dg,
@@ -1029,7 +1031,8 @@ void MainWindow::rebuildEditor() {
                 [this, &l](const QString& s) {
                     l.params["noiseType"] = s.toStdString();
                     rebuildStack();
-                    rebuildEditor();
+                    QTimer::singleShot(0, this,
+                                       [this] { rebuildEditor(); });
                 });
         form->addRow(QStringLiteral("Seed noise"), noiseCombo);
         QString nt = svalNoise("noiseType", "white");
@@ -1068,7 +1071,8 @@ void MainWindow::rebuildEditor() {
                 [this, &l](const QString& s) {
                     l.params["inkMode"] = s.toStdString();
                     rebuildStack();
-                    rebuildEditor();
+                    QTimer::singleShot(0, this,
+                                       [this] { rebuildEditor(); });
                 });
         form->addRow(QStringLiteral("Ink color mode"), inkModeCombo);
         auto inkColorBtn = [this, &l](const char* key, double dr, double dg,
@@ -1130,7 +1134,8 @@ void MainWindow::rebuildEditor() {
                 [this, &l](const QString& v) {
                     l.params["mode"] = v.toStdString();
                     rebuildStack();
-                    rebuildEditor();
+                    QTimer::singleShot(0, this,
+                                       [this] { rebuildEditor(); });
                 });
         form->addRow(QStringLiteral("Algorithm"), modeCombo);
         QString bm = svalB("mode", "gaussian");
@@ -1236,8 +1241,11 @@ void MainWindow::rebuildEditor() {
     connect(inputCombo, &QComboBox::currentIndexChanged, this,
             [this, &l](int idx) {
                 l.input = idx == 1 ? "composite" : "original";
-                refreshLayerList(selectedLayer_);
                 rebuildStack();
+                // Deferred: rebuilding the editor deletes the emitting
+                // combo; doing that inside its own signal is UB.
+                QTimer::singleShot(0, this,
+                                   [this] { refreshLayerList(selectedLayer_); });
             });
     form->addRow(QStringLiteral("Input"), inputCombo);
 
