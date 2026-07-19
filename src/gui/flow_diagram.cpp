@@ -73,6 +73,14 @@ void FlowDiagram::setItems(std::vector<Item> items) {
     update();
 }
 
+void FlowDiagram::setSource(const QString& name, const QString& info) {
+    sourceName_ = name.isEmpty() ? QStringLiteral("source image") : name;
+    sourceInfo_ = info;
+    setMinimumHeight(sizeHint().height());
+    updateGeometry();
+    update();
+}
+
 void FlowDiagram::setSelectedLayer(int layerIndex) {
     selected_ = layerIndex;
     update();
@@ -86,13 +94,13 @@ int FlowDiagram::layerCount() const {
 }
 
 QSize FlowDiagram::sizeHint() const {
-    double y = kTop + kBoxH + kSrcGap;
+    double y = kTop + (sourceInfo_.isEmpty() ? kBoxH : 36) + kSrcGap;
     for (const Item& it : items_) y += kRowH + rowExtra(it);
     return {270, static_cast<int>(y + 16 + kBoxH + 10)};
 }
 
 QRectF FlowDiagram::boxRect(size_t i) const {
-    double top = kTop + kBoxH + kSrcGap;
+    double top = kTop + (sourceInfo_.isEmpty() ? kBoxH : 36) + kSrcGap;
     for (size_t j = 0; j < i && j < items_.size(); ++j)
         top += kRowH + rowExtra(items_[j]);
     const Item& it = items_[i];
@@ -150,10 +158,35 @@ void FlowDiagram::paintEvent(QPaintEvent*) {
                                               static_cast<int>(textR.width())));
     };
 
-    // Source stage, centered on the spine.
-    QRectF src(kSpineX - 60, kTop, 120, kBoxH);
-    box(src, QStringLiteral("source image"), kRailC, false, false, true,
-        false);
+    // Source stage, centered on the spine: file name + vitals when known.
+    double srcH = sourceInfo_.isEmpty() ? kBoxH : 36;
+    QRectF src(kSpineX - 106, kTop, 212, srcH);
+    p.setPen(QPen(kRailC, 1.6));
+    p.setBrush(QColor(43, 43, 43));
+    p.drawRoundedRect(src, 5, 5);
+    {
+        QFont f = p.font();
+        f.setPointSizeF(10.5);
+        p.setFont(f);
+        p.setPen(QColor(228, 228, 233));
+        QRectF nameR = sourceInfo_.isEmpty()
+                           ? src
+                           : QRectF(src.left(), src.top() + 3, src.width(), 15);
+        p.drawText(nameR, Qt::AlignHCenter | Qt::AlignVCenter,
+                   p.fontMetrics().elidedText(
+                       sourceName_, Qt::ElideMiddle,
+                       static_cast<int>(src.width()) - 12));
+        if (!sourceInfo_.isEmpty()) {
+            f.setPointSizeF(8.0);
+            p.setFont(f);
+            p.setPen(QColor(150, 150, 150));
+            p.drawText(QRectF(src.left(), src.top() + 18, src.width(), 14),
+                       Qt::AlignHCenter | Qt::AlignVCenter,
+                       p.fontMetrics().elidedText(
+                           sourceInfo_, Qt::ElideRight,
+                           static_cast<int>(src.width()) - 10));
+        }
+    }
 
     double prevY = src.bottom();
     bool firstSeg = true; // the segment out of the source stays green

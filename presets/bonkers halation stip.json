@@ -1,0 +1,97 @@
+{
+  "base": {
+    "curve": [
+      [
+        0.0,
+        0.0
+      ],
+      [
+        0.2981476814516129,
+        0.19781323014018692
+      ],
+      [
+        0.7118573588709678,
+        0.356180636682243
+      ],
+      [
+        1.0,
+        1.0
+      ]
+    ],
+    "levels": {
+      "gamma": 1.0032030784072345,
+      "inBlack": 0.0,
+      "inWhite": 1.0,
+      "outBlack": 0.0,
+      "outWhite": 1.0
+    }
+  },
+  "grainLayers": [
+    {
+      "blendMode": "screen",
+      "enabled": true,
+      "input": "original",
+      "opacity": 1.0,
+      "parameters": {
+        "radius": 600,
+        "seed": 53189,
+        "strength": 0.6,
+        "threshold": 0.65
+      },
+      "type": "halation"
+    },
+    {
+      "blendMode": "add",
+      "enabled": true,
+      "input": "original",
+      "opacity": 1.0,
+      "parameters": {
+        "blues": -2.0,
+        "seed": 421035
+      },
+      "type": "blackWhite"
+    },
+    {
+      "blendMode": "add",
+      "enabled": true,
+      "input": "composite",
+      "opacity": 1.0,
+      "parameters": {
+        "iso": 400,
+        "seed": 701445,
+        "stockProfile": "kodakPortra400"
+      },
+      "type": "filmGrain"
+    },
+    {
+      "blendIf": {
+        "this": [
+          0.0,
+          0.04872081056237221,
+          1.0,
+          1.0
+        ],
+        "underlying": [
+          0.0,
+          0.0,
+          1.0,
+          1.0
+        ]
+      },
+      "blendMode": "add",
+      "enabled": true,
+      "input": "composite",
+      "opacity": 1.0,
+      "parameters": {
+        "colorMode": "image",
+        "markType": "dot",
+        "seed": 854435230,
+        "spacingMax": 20,
+        "spacingMin": 3
+      },
+      "type": "pointillist"
+    }
+  ],
+  "name": "Grain Studio session",
+  "version": "1.0"
+}

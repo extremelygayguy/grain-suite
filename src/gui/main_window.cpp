@@ -476,6 +476,19 @@ bool MainWindow::openImagePath(const QString& path) {
                              .arg(info.bitDepth)
                              .arg(info.icc.empty() ? QStringLiteral("")
                                                    : QStringLiteral(" · ICC")));
+    if (flow_) {
+        double mp = static_cast<double>(info.width) *
+                    static_cast<double>(info.height) / 1e6;
+        flow_->setSource(
+            QFileInfo(path).fileName(),
+            QStringLiteral("%1 × %2 · %3 MP · %4-bit%5")
+                .arg(info.width)
+                .arg(info.height)
+                .arg(mp, 0, 'f', mp >= 100 ? 0 : 1)
+                .arg(info.bitDepth)
+                .arg(info.icc.empty() ? QStringLiteral("")
+                                      : QStringLiteral(" · ICC")));
+    }
     viewport_->setImageSize(info.width, info.height);
     lastReqView_ = Viewport::View{}; // new image: force a fresh render
     previewCache_.clear();

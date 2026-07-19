@@ -30,6 +30,9 @@ public:
 
     explicit FlowDiagram(QWidget* parent = nullptr);
     void setItems(std::vector<Item> items);
+    // The source stage shows the loaded file: name + vitals ("12000 × 8400
+    // · 100.8 MP · 16-bit"). Empty name reverts to the generic label.
+    void setSource(const QString& name, const QString& info);
     void setSelectedLayer(int layerIndex);
     int selectedLayer() const { return selected_; }
 
@@ -58,6 +61,8 @@ private:
     int layerCount() const;
 
     std::vector<Item> items_;
+    QString sourceName_ = QStringLiteral("source image");
+    QString sourceInfo_;
     int selected_ = -1; // layerIndex
     // drag state
     int dragItem_ = -1;
