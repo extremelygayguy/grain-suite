@@ -24,10 +24,17 @@ namespace grain {
 
 enum class InkColorMode { Fixed, Image, Buckets };
 
+// Seed noise for the Hard-Mix threshold — the genesis of the dots. White is
+// the PS Add Noise look; blue spreads dots evenly (FM-screening character);
+// pink clusters them into organic drifts; value pools them into soft cells.
+enum class StippleNoise { White, Blue, Pink, Value };
+
 struct InkStippleParams {
     float blurRadius = 3.0f;   // px, pre-blur (tutorial: 2-5)
     float lift = 0.35f;        // output-black lift, 0..0.8
-    float noiseAmount = 1.0f;  // uniform noise strength, 0..2
+    StippleNoise noiseType = StippleNoise::White;
+    float noiseScale = 4.0f;   // feature scale for pink/value noise, px
+    float noiseAmount = 1.0f;  // noise strength, 0..2
     float minRadius = 1.5f;    // Minimum-filter dot growth, px 0..6
     float rippleAmount = 2.5f; // displacement, px 0..8
     float rippleScale = 9.0f;  // displacement wavelength, px
@@ -42,6 +49,7 @@ struct InkStippleParams {
 };
 
 InkColorMode inkColorModeFromString(const std::string& s);
+StippleNoise stippleNoiseFromString(const std::string& s);
 
 class InkStipple final : public GrainModel {
 public:

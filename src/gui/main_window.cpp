@@ -530,18 +530,6 @@ void MainWindow::rebuildStack() {
     try {
         stack_ = std::make_shared<GrainStack>(loadStackFromJson(stackJson().dump()));
         ++stackRev_;
-        int replacement = 0;
-        for (const UiLayer& l : layers_)
-            if (l.enabled &&
-                (l.type == "pointillist" || l.type == "inkStipple"))
-                ++replacement;
-        if (replacement >= 2)
-            statusBar()->showMessage(
-                QStringLiteral("Note: multiple stipple layers each re-render "
-                               "from the ORIGINAL image — their inks sum and "
-                               "clip. Usually you want one stipple layer, "
-                               "with grain layers on top."),
-                10000);
         schedulePreview();
     } catch (const std::exception& e) {
         setPreviewLight(PreviewLight::Red,
@@ -994,6 +982,25 @@ void MainWindow::rebuildEditor() {
         form->addRow(QStringLiteral("Shadow lift"),
                      sliderRow(0, 0.8, 2, pval(l.params, "lift", 0.35), 0.35,
                                set("lift")));
+        auto svalNoise = [&l](const char* key, const char* def) {
+            return QString::fromStdString(l.params.value(key, std::string(def)));
+        };
+        auto* noiseCombo = new QComboBox;
+        noiseCombo->addItems({QStringLiteral("white"), QStringLiteral("blue"),
+                              QStringLiteral("pink"), QStringLiteral("value")});
+        noiseCombo->setCurrentText(svalNoise("noiseType", "white"));
+        connect(noiseCombo, &QComboBox::currentTextChanged, this,
+                [this, &l](const QString& s) {
+                    l.params["noiseType"] = s.toStdString();
+                    rebuildStack();
+                    rebuildEditor();
+                });
+        form->addRow(QStringLiteral("Seed noise"), noiseCombo);
+        QString nt = svalNoise("noiseType", "white");
+        if (nt == QStringLiteral("pink") || nt == QStringLiteral("value"))
+            form->addRow(QStringLiteral("Noise scale (px)"),
+                         sliderRow(1, 64, 0, pval(l.params, "noiseScale", 4),
+                                   4, set("noiseScale")));
         form->addRow(QStringLiteral("Noise amount"),
                      sliderRow(0, 2, 2, pval(l.params, "noiseAmount", 1), 1,
                                set("noiseAmount")));

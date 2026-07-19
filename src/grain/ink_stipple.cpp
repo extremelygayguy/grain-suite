@@ -74,10 +74,19 @@ InkColorMode inkColorModeFromString(const std::string& s) {
     throw std::runtime_error("unknown inkMode: " + s);
 }
 
+StippleNoise stippleNoiseFromString(const std::string& s) {
+    if (s == "white") return StippleNoise::White;
+    if (s == "blue") return StippleNoise::Blue;
+    if (s == "pink") return StippleNoise::Pink;
+    if (s == "value" || s == "lattice") return StippleNoise::Value;
+    throw std::runtime_error("unknown noiseType: " + s);
+}
+
 InkStipple::InkStipple(InkStippleParams p) : p_(std::move(p)) {
     p_.blurRadius = std::clamp(p_.blurRadius, 0.5f, 12.0f);
     p_.lift = std::clamp(p_.lift, 0.0f, 0.8f);
     p_.noiseAmount = std::clamp(p_.noiseAmount, 0.0f, 2.0f);
+    p_.noiseScale = std::clamp(p_.noiseScale, 1.0f, 64.0f);
     p_.minRadius = std::clamp(p_.minRadius, 0.0f, 6.0f);
     p_.rippleAmount = std::clamp(p_.rippleAmount, 0.0f, 8.0f);
     p_.rippleScale = std::clamp(p_.rippleScale, 2.0f, 64.0f);
@@ -141,9 +150,39 @@ void InkStipple::render(const RenderRegion& r, const float* lumaEnc,
             blurred[static_cast<size_t>(y) * P + x] = acc;
         }
 
-    // 2-4. Output-black lift, uniform hash noise, Hard Mix threshold.
-    // Ink mask: 1 = ink. P(ink) rises as tone falls; the lift keeps deep
-    // shadows dotted instead of solid.
+    // 2-4. Output-black lift, seed noise, Hard Mix threshold. Ink mask:
+    // 1 = ink. P(ink) rises as tone falls; the lift keeps deep shadows
+    // dotted instead of solid. The noise field chosen here is the genesis
+    // of the dot pattern.
+    auto seedNoise = [&](int64_t gx, int64_t gy) -> float {
+        switch (p_.noiseType) {
+        case StippleNoise::White:
+            return u01(hashCoords(p_.seed, gx, gy, 31)) - 0.5f;
+        case StippleNoise::Blue: {
+            // High-pass of white (center minus neighborhood mean): low
+            // frequencies cancel, dots spread evenly.
+            float c = u01(hashCoords(p_.seed, gx, gy, 31));
+            float nb = 0.0f;
+            for (int dy = -1; dy <= 1; ++dy)
+                for (int dx = -1; dx <= 1; ++dx)
+                    nb += u01(hashCoords(p_.seed, gx + dx, gy + dy, 31));
+            return (c - nb / 9.0f) * 1.35f; // rescale to ~uniform spread
+        }
+        case StippleNoise::Pink: {
+            // Octaves of smooth lattice noise ~ 1/f: dots drift together.
+            float s = p_.noiseScale;
+            float v = latticeNoise(p_.seed, 41, gx / (4.0f * s), gy / (4.0f * s)) +
+                      0.5f * latticeNoise(p_.seed, 42, gx / (2.0f * s), gy / (2.0f * s)) +
+                      0.25f * latticeNoise(p_.seed, 43, gx / s, gy / s);
+            return v * 0.45f;
+        }
+        case StippleNoise::Value:
+            // Single-scale smooth cells: ink pools into soft blotches.
+            return latticeNoise(p_.seed, 44, gx / p_.noiseScale,
+                                gy / p_.noiseScale) * 0.5f;
+        }
+        return 0.0f;
+    };
     std::vector<float> inkMask(static_cast<size_t>(P) * Q);
     for (int y = 0; y < Q; ++y) {
         int64_t gy = r.y0 - m + y;
@@ -151,8 +190,7 @@ void InkStipple::render(const RenderRegion& r, const float* lumaEnc,
             int64_t gx = r.x0 - m + x;
             float tone = p_.lift +
                          blurred[static_cast<size_t>(y) * P + x] * (1.0f - p_.lift);
-            float n = (u01(hashCoords(p_.seed, gx, gy, 31)) - 0.5f) *
-                      p_.noiseAmount;
+            float n = seedNoise(gx, gy) * p_.noiseAmount;
             inkMask[static_cast<size_t>(y) * P + x] =
                 tone + n < 0.5f ? 1.0f : 0.0f;
         }

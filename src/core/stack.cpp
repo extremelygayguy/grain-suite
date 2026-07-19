@@ -158,6 +158,10 @@ std::shared_ptr<const GrainModel> makeInkStipple(const json& params) {
     InkStippleParams p;
     p.blurRadius = params.value("blurRadius", p.blurRadius);
     if (params.contains("lift")) p.lift = pct(params["lift"]);
+    if (params.contains("noiseType"))
+        p.noiseType =
+            stippleNoiseFromString(params["noiseType"].get<std::string>());
+    p.noiseScale = params.value("noiseScale", p.noiseScale);
     if (params.contains("noiseAmount")) p.noiseAmount = pct(params["noiseAmount"]);
     p.minRadius = params.value("minRadius", p.minRadius);
     p.rippleAmount = params.value("rippleAmount", p.rippleAmount);
