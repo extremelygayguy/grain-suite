@@ -88,6 +88,8 @@ if(Qt6_FOUND)
     src/gui/levels_widget.h
     src/gui/curve_widget.cpp
     src/gui/curve_widget.h
+    src/gui/flow_diagram.cpp
+    src/gui/flow_diagram.h
     src/gui/image_document.cpp
     ${GRAINSTUDIO_ICON}
   )

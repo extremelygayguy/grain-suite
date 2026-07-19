@@ -222,6 +222,13 @@ MainWindow::MainWindow() {
     rightLay->addWidget(new QLabel(QStringLiteral("Grain Stack (drag to reorder)")));
     rightLay->addWidget(layerList_);
     rightLay->addLayout(listBtns);
+
+    // Live signal-flow picture of what the engine will do.
+    auto* flowBox = new QGroupBox(QStringLiteral("Signal Flow"));
+    auto* flowLay = new QVBoxLayout(flowBox);
+    flow_ = new FlowDiagram;
+    flowLay->addWidget(flow_);
+    rightLay->addWidget(flowBox);
     rightLay->addWidget(editorHost_, 1);
 
     // Base characteristics: its own panel on the left — develop-style
@@ -531,6 +538,7 @@ void MainWindow::rebuildStack() {
     try {
         stack_ = std::make_shared<GrainStack>(loadStackFromJson(stackJson().dump()));
         ++stackRev_;
+        updateFlowDiagram();
         schedulePreview();
     } catch (const std::exception& e) {
         setPreviewLight(PreviewLight::Red,
@@ -676,9 +684,8 @@ void MainWindow::moveLayer(int delta) {
     rebuildStack();
 }
 
-void MainWindow::refreshLayerList(int selectRow) {
-    QSignalBlocker block(layerList_);
-    layerList_->clear();
+namespace {
+QString prettyLayerName(const std::string& type) {
     static const QMap<QString, QString> pretty = {
         {QStringLiteral("filmGrain"), QStringLiteral("Film Grain")},
         {QStringLiteral("stochastic"), QStringLiteral("Stochastic")},
@@ -688,16 +695,52 @@ void MainWindow::refreshLayerList(int selectRow) {
         {QStringLiteral("pointillist"), QStringLiteral("Pointillist / Stipple")},
         {QStringLiteral("blackWhite"), QStringLiteral("B&W Mixer")},
         {QStringLiteral("inkStipple"), QStringLiteral("Ink Stipple")}};
+    return pretty.value(QString::fromStdString(type),
+                        QString::fromStdString(type));
+}
+
+bool isTapType(const std::string& type) {
+    return type == "halation" || type == "pointillist" ||
+           type == "inkStipple";
+}
+} // namespace
+
+void MainWindow::refreshLayerList(int selectRow) {
+    QSignalBlocker block(layerList_);
+    layerList_->clear();
     for (const UiLayer& l : layers_) {
-        QString name = pretty.value(QString::fromStdString(l.type),
-                                    QString::fromStdString(l.type));
+        QString name = prettyLayerName(l.type);
+        if (l.input == "composite")
+            name += QStringLiteral("   ⟳ checkpoint");
+        else if (isTapType(l.type))
+            name += QStringLiteral("   ⇐ source");
         auto* item = new QListWidgetItem(name);
         item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
         item->setCheckState(l.enabled ? Qt::Checked : Qt::Unchecked);
         layerList_->addItem(item);
     }
     layerList_->setCurrentRow(selectRow);
+    updateFlowDiagram();
     rebuildEditor();
+}
+
+void MainWindow::updateFlowDiagram() {
+    if (!flow_) return;
+    std::vector<FlowDiagram::Item> items;
+    if (!baseJson_.empty())
+        items.push_back({QStringLiteral("base adjustments"),
+                         FlowDiagram::Kind::Inline, false, true});
+    for (const UiLayer& l : layers_) {
+        FlowDiagram::Item it;
+        it.name = prettyLayerName(l.type);
+        it.kind = l.type == "blackWhite" ? FlowDiagram::Kind::Adjustment
+                  : isTapType(l.type)    ? FlowDiagram::Kind::Tap
+                                         : FlowDiagram::Kind::Inline;
+        it.checkpoint = l.input == "composite";
+        it.enabled = l.enabled;
+        items.push_back(std::move(it));
+    }
+    flow_->setItems(std::move(items));
 }
 
 void MainWindow::rebuildEditor() {
@@ -1164,6 +1207,7 @@ void MainWindow::rebuildEditor() {
     connect(inputCombo, &QComboBox::currentIndexChanged, this,
             [this, &l](int idx) {
                 l.input = idx == 1 ? "composite" : "original";
+                refreshLayerList(layerList_->currentRow()); // update glyphs
                 rebuildStack();
             });
     form->addRow(QStringLiteral("Input"), inputCombo);

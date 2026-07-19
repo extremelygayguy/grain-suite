@@ -12,6 +12,7 @@
 
 #include "core/stack.h"
 #include "gui/curve_widget.h"
+#include "gui/flow_diagram.h"
 #include "gui/image_document.h"
 #include "gui/levels_widget.h"
 #include "gui/viewport.h"
@@ -95,6 +96,8 @@ private:
 
     Viewport* viewport_ = nullptr;
     QListWidget* layerList_ = nullptr;
+    FlowDiagram* flow_ = nullptr;
+    void updateFlowDiagram();
     QWidget* editorHost_ = nullptr;
     QVBoxLayout* editorLayout_ = nullptr;
     QVBoxLayout* baseLayout_ = nullptr;
