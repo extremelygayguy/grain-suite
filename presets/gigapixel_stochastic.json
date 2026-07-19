@@ -1,0 +1,32 @@
+{
+  "name": "Stochastic print grain (scale-invariant)",
+  "version": "1.0",
+  "grainLayers": [
+    {
+      "type": "stochastic",
+      "parameters": {
+        "density": 0.45,
+        "discSizeMin": 1,
+        "discSizeMax": 5,
+        "colorNoise": false,
+        "amplitude": 1.2,
+        "seed": 31415
+      },
+      "opacity": 0.8,
+      "blendMode": "add"
+    },
+    {
+      "type": "stochastic",
+      "parameters": {
+        "density": 0.2,
+        "discSizeMin": 4,
+        "discSizeMax": 14,
+        "colorNoise": false,
+        "amplitude": 0.6,
+        "seed": 27182
+      },
+      "opacity": 0.4,
+      "blendMode": "softLight"
+    }
+  ]
+}

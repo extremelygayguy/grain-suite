@@ -1,0 +1,29 @@
+{
+  "name": "CineStill look (halation + film grain)",
+  "version": "1.0",
+  "notes": "Tungsten cine stock without anti-halation backing: red-orange highlight glow over fine color grain.",
+  "grainLayers": [
+    {
+      "type": "halation",
+      "parameters": {
+        "threshold": 0.62,
+        "radius": 700,
+        "strength": 0.8,
+        "tint": [1.0, 0.28, 0.1]
+      },
+      "opacity": 0.9,
+      "blendMode": "screen"
+    },
+    {
+      "type": "filmGrain",
+      "parameters": {
+        "stockProfile": "kodakPortra800",
+        "iso": 800,
+        "colorSaturation": 50,
+        "seed": 8001
+      },
+      "opacity": 0.9,
+      "blendMode": "add"
+    }
+  ]
+}

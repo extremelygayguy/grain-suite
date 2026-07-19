@@ -1,0 +1,111 @@
+cmake_minimum_required(VERSION 3.21)
+project(GrainTextureGenerator VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+if(APPLE)
+  list(APPEND CMAKE_PREFIX_PATH /opt/homebrew /usr/local)
+endif()
+
+find_package(TIFF REQUIRED)
+find_package(PNG REQUIRED)
+find_package(JPEG REQUIRED)
+find_package(nlohmann_json REQUIRED)
+
+# FFTW single precision
+find_path(FFTW_INCLUDE_DIR fftw3.h PATH_SUFFIXES include)
+find_library(FFTWF_LIBRARY fftw3f)
+if(NOT FFTW_INCLUDE_DIR OR NOT FFTWF_LIBRARY)
+  message(FATAL_ERROR "FFTW (single precision, fftw3f) not found")
+endif()
+
+# Little CMS 2
+find_path(LCMS2_INCLUDE_DIR lcms2.h PATH_SUFFIXES include)
+find_library(LCMS2_LIBRARY lcms2)
+if(NOT LCMS2_INCLUDE_DIR OR NOT LCMS2_LIBRARY)
+  message(FATAL_ERROR "Little CMS 2 not found")
+endif()
+
+# LibRaw (camera RAW decoding)
+find_path(LIBRAW_INCLUDE_DIR libraw/libraw.h PATH_SUFFIXES include)
+find_library(LIBRAW_LIBRARY raw)
+if(NOT LIBRAW_INCLUDE_DIR OR NOT LIBRAW_LIBRARY)
+  message(FATAL_ERROR "LibRaw not found")
+endif()
+
+add_library(graincore STATIC
+  src/core/color.cpp
+  src/core/curve.cpp
+  src/core/base_adjust.cpp
+  src/core/stack.cpp
+  src/core/pipeline.cpp
+  src/io/tiff_io.cpp
+  src/io/png_io.cpp
+  src/io/jpeg_io.cpp
+  src/io/raw_io.cpp
+  src/io/image_io.cpp
+  src/io/test_chart.cpp
+  src/grain/film_grain.cpp
+  src/grain/stochastic.cpp
+  src/grain/spectral.cpp
+  src/grain/crystal.cpp
+  src/grain/halation.cpp
+  src/grain/clarity.cpp
+  src/grain/pointillist.cpp
+  src/grain/ink_stipple.cpp
+)
+target_include_directories(graincore PUBLIC src ${FFTW_INCLUDE_DIR}
+  ${LCMS2_INCLUDE_DIR} ${LIBRAW_INCLUDE_DIR})
+target_link_libraries(graincore PUBLIC
+  TIFF::TIFF PNG::PNG JPEG::JPEG nlohmann_json::nlohmann_json
+  ${FFTWF_LIBRARY} ${LCMS2_LIBRARY} ${LIBRAW_LIBRARY}
+)
+target_compile_options(graincore PRIVATE -Wall -Wextra)
+
+add_executable(graingen src/cli/main.cpp)
+target_link_libraries(graingen PRIVATE graincore)
+
+# Icon generator (renders the app icon with the grain engine itself)
+add_executable(make_icon tools/make_icon.cpp)
+target_link_libraries(make_icon PRIVATE graincore)
+
+# GUI (Grain Studio) — built when Qt 6 is available
+find_package(Qt6 COMPONENTS Widgets QUIET)
+if(Qt6_FOUND)
+  set(CMAKE_AUTOMOC ON)
+  set(GRAINSTUDIO_ICON "${CMAKE_CURRENT_SOURCE_DIR}/resources/GrainStudio.icns")
+  add_executable(GrainStudio MACOSX_BUNDLE
+    src/gui/app_main.cpp
+    src/gui/main_window.cpp
+    src/gui/main_window.h
+    src/gui/viewport.cpp
+    src/gui/viewport.h
+    src/gui/levels_widget.cpp
+    src/gui/levels_widget.h
+    src/gui/curve_widget.cpp
+    src/gui/curve_widget.h
+    src/gui/image_document.cpp
+    ${GRAINSTUDIO_ICON}
+  )
+  set_source_files_properties(${GRAINSTUDIO_ICON} PROPERTIES
+    MACOSX_PACKAGE_LOCATION "Resources")
+  set_target_properties(GrainStudio PROPERTIES
+    MACOSX_BUNDLE_BUNDLE_NAME "Grain Studio"
+    MACOSX_BUNDLE_GUI_IDENTIFIER "com.graintexturegenerator.grainstudio"
+    MACOSX_BUNDLE_ICON_FILE "GrainStudio.icns"
+    MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
+    MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}")
+  target_link_libraries(GrainStudio PRIVATE graincore Qt6::Widgets)
+  message(STATUS "Qt6 found — building Grain Studio GUI")
+else()
+  message(STATUS "Qt6 not found — building CLI only")
+endif()
+
+enable_testing()
+add_executable(grain_tests tests/grain_tests.cpp)
+target_link_libraries(grain_tests PRIVATE graincore)
+add_test(NAME grain_tests COMMAND grain_tests)

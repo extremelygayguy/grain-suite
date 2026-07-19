@@ -1,0 +1,37 @@
+{
+  "name": "Bucket stipple + B&W mixer",
+  "version": "1.0",
+  "notes": "The editable version of the Photoshop smart-filter workflow: hue-bucketed color stipple with a per-hue B&W mixer on top. Reds washed bright (drawn-in highlights), yellows crushed dark. Disable or retune the mixer layer freely — nothing is baked.",
+  "grainLayers": [
+    {
+      "type": "pointillist",
+      "parameters": {
+        "markType": "dot",
+        "sizeMin": 2,
+        "sizeMax": 5,
+        "spacingMin": 2.5,
+        "spacingMax": 12,
+        "phases": 2,
+        "colorMode": "buckets",
+        "buckets": 6,
+        "bucketSaturation": 0.65,
+        "background": [0.96, 0.95, 0.92],
+        "seed": 700
+      },
+      "opacity": 1.0,
+      "blendMode": "add"
+    },
+    {
+      "type": "blackWhite",
+      "parameters": {
+        "reds": 2.4,
+        "yellows": -1.2,
+        "greens": 0.4,
+        "cyans": 0.6,
+        "blues": 0.2,
+        "magentas": 0.8
+      },
+      "opacity": 1.0
+    }
+  ]
+}

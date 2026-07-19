@@ -1,0 +1,55 @@
+// Interface implemented by every grain generator.
+//
+// Models render signed, zero-mean grain for an arbitrary region given its
+// global pixel coordinates. All randomness must derive from coordinate
+// hashes of the layer seed so that the field is a pure function of position:
+// any tiling of the image produces bit-identical output (no seams).
+#pragma once
+#include <cstdint>
+
+namespace grain {
+
+struct RenderRegion {
+    int64_t x0 = 0; // global coordinates of the region's top-left pixel
+    int64_t y0 = 0;
+    int width = 0;
+    int height = 0;
+    int64_t imageWidth = 0; // full image dimensions, for size-relative params
+    int64_t imageHeight = 0;
+    // Luma plane layout (see GrainModel::render). For margin models the
+    // plane is padded by lumaMargin pixels on every side.
+    int lumaMargin = 0;
+    int lumaStride = 0; // row stride of lumaEnc; width when margin is 0
+    // Padded RGB context of the input image (3 interleaved floats per
+    // pixel, same margin/stride semantics as lumaEnc): supplied when the
+    // model returns wantsColorContext(). Gray sources replicate their
+    // value across R=G=B. Null otherwise.
+    const float* colorCtx = nullptr;
+};
+
+class GrainModel {
+public:
+    virtual ~GrainModel() = default;
+
+    // Neighborhood models (e.g. halation's highlight blur) return the
+    // padding they need around the region, in region pixels. The pipeline
+    // then supplies edge-clamped luma of the *input image* with that
+    // margin; margin-0 models receive the running composite's luma instead.
+    virtual int lumaMarginFor(int64_t /*imageWidth*/) const { return 0; }
+
+    // Models that sample the input image's *color* (e.g. pointillist marks
+    // picking up paint from the photo) return true; the pipeline then fills
+    // RenderRegion::colorCtx. Only honored for models with a luma margin.
+    virtual bool wantsColorContext() const { return false; }
+
+    // lumaEnc: encoded (display-gamma) luma. Margin 0: width*height values,
+    // stride = width. Margin m: lumaEnc points at the padded plane's top
+    // left, i.e. pixel (x0-m, y0-m); the sample for region pixel (x, y) is
+    // lumaEnc[(y+m)*lumaStride + (x+m)].
+    // out: width*height*3 signed grain values (RGB order). Models writing
+    // monochrome grain replicate across the three channels.
+    virtual void render(const RenderRegion& r, const float* lumaEnc,
+                        float* out) const = 0;
+};
+
+} // namespace grain

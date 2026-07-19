@@ -1,0 +1,25 @@
+{
+  "name": "Ink stipple (Texturelabs-style)",
+  "version": "1.0",
+  "notes": "Thresholded-noise stipple: blur -> shadow lift -> noise -> hard mix -> dot growth -> ripple -> sharpen. Dots clump organically in shadows.",
+  "grainLayers": [
+    {
+      "type": "inkStipple",
+      "parameters": {
+        "blurRadius": 3,
+        "lift": 0.35,
+        "noiseAmount": 1.0,
+        "minRadius": 1.5,
+        "rippleAmount": 2.5,
+        "rippleScale": 9,
+        "sharpen": 0.4,
+        "inkMode": "fixed",
+        "ink": [0.06, 0.05, 0.045],
+        "paper": [0.97, 0.96, 0.93],
+        "seed": 808
+      },
+      "opacity": 1.0,
+      "blendMode": "add"
+    }
+  ]
+}

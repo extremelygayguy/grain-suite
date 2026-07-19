@@ -1,0 +1,25 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(cmake --version)",
+      "Bash(clang++ --version)",
+      "Bash(brew list *)",
+      "Bash(curl -sI --max-time 8 https://formulae.brew.sh)",
+      "Read(//usr/lib/**)",
+      "Bash(xcrun --show-sdk-path)",
+      "Bash(ls \"$\\(xcrun --show-sdk-path \\)/System/Library/Frameworks/\")",
+      "Bash(HOMEBREW_NO_AUTO_UPDATE=1 brew install cmake ninja libtiff libpng little-cms2 nlohmann-json fftw)",
+      "Bash(grep -E '^\\(libtiff|libpng|fftw|little-cms2|nlohmann-json\\)$')",
+      "Bash(/opt/homebrew/bin/cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release)",
+      "Bash(/opt/homebrew/bin/cmake --build build)",
+      "Bash(./grain_tests)",
+      "Bash(/opt/homebrew/bin/cmake --build .)",
+      "Bash(./build/graingen demo *)",
+      "Bash(./build/graingen apply *)",
+      "Read(//private/tmp/**)",
+      "Bash(sips -z 600 800 -s format png chart_portra.png --out portra_small.png)",
+      "Bash(sips -c 400 500 --cropOffset 300 200 chart_portra.png -s format png --out portra_crop.png)",
+      "Bash(/opt/homebrew/bin/tiffinfo chart_trix.tif)"
+    ]
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "name": "Kodak Portra 400",
+  "version": "1.0",
+  "grainLayers": [
+    {
+      "type": "filmGrain",
+      "parameters": {
+        "stockProfile": "kodakPortra400",
+        "iso": 400,
+        "colorSaturation": 45,
+        "seed": 12345
+      },
+      "opacity": 1.0,
+      "blendMode": "add"
+    }
+  ]
+}

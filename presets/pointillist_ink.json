@@ -1,0 +1,23 @@
+{
+  "name": "Pointillist — ink stipple",
+  "version": "1.0",
+  "notes": "Classic pen-and-ink stipple: dark dots on warm paper, denser in the shadows.",
+  "grainLayers": [
+    {
+      "type": "pointillist",
+      "parameters": {
+        "markType": "dot",
+        "sizeMin": 1.2,
+        "sizeMax": 2.6,
+        "spacingMin": 2.5,
+        "spacingMax": 18,
+        "colorMode": "fixed",
+        "markColor": [0.12, 0.09, 0.07],
+        "background": [0.97, 0.95, 0.9],
+        "seed": 500
+      },
+      "opacity": 1.0,
+      "blendMode": "add"
+    }
+  ]
+}

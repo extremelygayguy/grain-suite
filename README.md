@@ -1,0 +1,294 @@
+# Grain Texture Generator
+
+Non-destructive, physically-grounded grain texture generation for fine-art
+printing and web delivery. This repository contains the **Phase 1 core
+engine** from the product specification: an out-of-core tiled rendering
+pipeline, the three core grain models, JSON grain-stack presets, and a CLI.
+
+## Status: Phase 1 (core engine + core grain models)
+
+| Spec item | Status |
+|---|---|
+| Out-of-core tiled rendering pipeline | ✅ streaming bands, O(width × tileSize) memory |
+| Film grain (signal-dependent, tone-modulated, stock profiles) | ✅ |
+| Stochastic grain (Boolean disc model, scale-invariant) | ✅ |
+| Spectral synthesis (white/blue/pink/brown, band-pass, anisotropy) | ✅ |
+| Crystallographic grain (silver-halide simulation, after Aurélien Pierre) | ✅ |
+| Halation (tinted highlight glow, seam-free neighborhood pipeline) | ✅ |
+| Base characteristics (WB, gamma, levels, brightness, contrast, curve, saturation, vibrancy, clarity) | ✅ |
+| Per-layer grain response (shadow/highlight ramp, R/G/B channel gains) | ✅ |
+| Grain stacks with per-layer opacity + blend modes | ✅ |
+| JSON presets (spec schema) | ✅ |
+| TIFF + PNG export, 8/16-bit, ICC pass-through, DPI metadata | ✅ |
+| Camera RAW input (DNG, CR2/CR3, NEF, ARW, RAF, ORF, RW2, … via LibRaw) | ✅ |
+| Pointillist / stipple rendering (dots, polygons, strokes; tone-adaptive) | ✅ |
+| Hue-bucket stipple color + B&W mixer adjustment layer (per-hue remap) | ✅ |
+| Ink stipple (Texturelabs-style thresholded-noise chain) | ✅ |
+| Grain-plate export for external compositing | ✅ |
+| Qt 6 GUI (Grain Studio) with live preview | ✅ |
+| GPU backends, remaining grain models, batch export | Phase 2/3 |
+
+## Building (macOS)
+
+```sh
+brew install cmake ninja libtiff libpng little-cms2 nlohmann-json fftw libraw qt
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build
+```
+
+Qt is only needed for the GUI; without it the build produces the CLI alone.
+
+Windows: the code is portable C++20 with cross-platform dependencies
+(libtiff, libpng, FFTW, LCMS2, nlohmann-json via vcpkg); a CI/vcpkg setup is
+Phase 3 work.
+
+## Grain Studio (GUI)
+
+```sh
+open build/GrainStudio.app            # or pass an image:
+./build/GrainStudio.app/Contents/MacOS/GrainStudio photo.tif
+```
+
+- **Center**: live preview viewport — drag to pan, scroll wheel or the
+  toolbar combo to zoom (Fit / 50% / 100% / 200%). The preview is two-pass:
+  while you scrub controls you see an instant draft (grain approximated on
+  the decimated raster), and the moment you pause, the visible region is
+  re-rendered at *full resolution* with exact export coordinates in the
+  background, box-downsampled, and swapped in (a centered "Refining
+  preview…" badge shows while it runs). A traffic light in the status bar
+  tracks accuracy: **amber** = draft/refining, **green** = pixel-perfect,
+  **red** = preview disabled (Space toggles it; the original image is
+  shown) or a broken stack. Renders are skipped entirely when neither the
+  view nor any setting changed, so dragging a fit-zoomed image around costs
+  nothing. At 100%+ zoom the first pass is already export-exact.
+- **Left — Base Characteristics**: develop adjustments applied before any
+  grain. Tone (gamma, highlight-preserving brightness, contrast, clarity),
+  histogram-backed **Levels** (RGB/Red/Green/Blue tabs; draggable input
+  black/mid/white and output black/white handles over the image histogram),
+  histogram-backed **Curve** (RGB/Luma/Red/Green/Blue tabs; click to add
+  points, drag to shape, double-click to remove; smooth monotone
+  interpolation matching the engine exactly), Color (temperature, tint,
+  saturation, vibrancy), and a Halation group. Every slider has a ↺ reset.
+- **Right — Grain Stack**: add/remove layers, drag (or ↑/↓) to reorder,
+  toggle with the checkbox, and edit every model parameter, opacity, blend
+  mode, shadow/highlight grain response, per-channel R/G/B grain gains, and
+  seed (with randomize). Edits re-render the preview live (debounced,
+  threaded, never blocks the UI).
+- **Menus & shortcuts**: File → Open Recent (last 10 files); View → Zoom
+  to 100% (⌘1), Zoom to Fit & Center (⌘0), Zoom to 200% (⌘2); Open ⌘O,
+  Export ⌘E, Save Preset ⌘S, Space toggles preview.
+- **Stacking note**: pointillist and inkStipple are *replacement-style*
+  layers — each re-renders from the original image, so stacking two sums
+  their inks and clips (the app warns). Use one per look, grain on top.
+- **Settings menu**: "Open test chart at launch" (on by default) —
+  starting the app without a file loads the standard evaluation chart, so
+  there is always something to grade against.
+- **Drag & drop**: drop a TIFF/PNG/JPEG or any camera RAW file (DNG,
+  CR2/CR3, NEF, ARW, RAF, ORF, RW2, …) anywhere on the window to open it;
+  drop a preset .json to load the grain stack. RAW files are developed
+  neutrally via LibRaw — as-shot white balance, sRGB primaries and gamma,
+  16-bit — then graded with Base Characteristics like any other source
+  (expect a several-second decode on large sensors).
+- **Toolbar**: Open Image (⌘O), Load/Save Preset (⌘S) — the same JSON format
+  as the CLI — and Export (⌘E) with bit depth / DPI / compression / grain
+  plate options. Export re-streams from disk through the out-of-core
+  pipeline with a progress bar, so file size is not limited by preview
+  memory (preview itself is capped at 150MP).
+
+## CLI usage
+
+```sh
+# Apply a grain stack to an image (TIFF or PNG in/out)
+./build/graingen apply -i photo.tif -o photo_grain.tif \
+    -p presets/portra400_stochastic.json --bit-depth 16 --dpi 300
+
+# Also export the grain alone over mid-gray (for Photoshop compositing)
+./build/graingen apply -i photo.tif -o out.tif -p presets/trix_pushed.json \
+    --grain-plate grain_plate.tif
+
+# Standalone grain plate at arbitrary dimensions
+./build/graingen plate -o plate.tif -p presets/blue_noise_web.json \
+    --width 4096 --height 4096
+
+# Test chart (tonal ramp + patches) for evaluating grain response
+./build/graingen demo -o chart.png --width 1600 --height 1200
+```
+
+Master intensity: `--opacity-scale 0.5` halves every layer's opacity.
+Reproducibility: every layer has an integer `seed`; identical seeds produce
+bit-identical output, on any machine, at any tile size.
+
+## Architecture
+
+### Seam-free out-of-core rendering
+
+Every grain model is a **pure function of global pixel coordinates and the
+layer seed** (coordinate-hash RNG in `src/core/rng.h`):
+
+- *Film grain*: smooth lattice value-noise sampled at the dye-cloud pitch.
+- *Stochastic*: discs are generated per fixed spatial cell from cell-index
+  hashes; any tile sees exactly the discs that overlap it.
+- *Spectral*: fixed 256-px synthesis blocks at 50% overlap with sqrt-Hann
+  windows (Σw² = 1), each block's phases hashed from its block index.
+
+Consequence: the image can be processed in bands/tiles of any size with **no
+overlap blending and no seams** — the test suite asserts bit-identical output
+across tile sizes 64/128/512. Peak memory is one band
+(`imageWidth × tileSize × channels × 4` bytes), independent of image height;
+a 48MP image processes in ~110MB RSS.
+
+### Color management
+
+Pixels are decoded to 32-bit float. Sources with an embedded ICC profile are
+linearized through Little CMS into a linear-sRGB working space and re-encoded
+to the source profile on export (profile bytes are passed through to the
+output file). Grain compositing itself happens in the *encoded* (display-
+gamma) domain — that is the standard, perceptually uniform domain for grain
+response and for Photoshop-style blend modes; tone modulation reads encoded
+luma. Profile-free sources are treated as sRGB.
+
+### Blend modes
+
+`add` (default; physically additive grain), `overlay`, `softLight` (Pegtop),
+`hardLight`, `screen`, `multiply`. Each mode's grain layer is centered on the
+mode's neutral color, so zero grain is always a no-op.
+
+## Preset schema
+
+```json
+{
+  "name": "Kodak Portra 400 + Stochastic",
+  "grainLayers": [
+    {
+      "type": "filmGrain",
+      "parameters": {"stockProfile": "kodakPortra400", "iso": 400,
+                     "colorSaturation": 75, "seed": 12345},
+      "opacity": 0.8,
+      "blendMode": "overlay"
+    }
+  ]
+}
+```
+
+Layer types and key parameters (sliders specified as 0–100% in the spec
+accept 0–1 or 0–100):
+
+- **filmGrain** — `stockProfile` (kodakPortra400, kodakPortra800,
+  kodakGold200, fujiSuperia400, ilfordHp5, kodakTriX, custom), `iso`
+  (50–6400, push/pull), `grainSize` (µm, 35mm-frame equivalent),
+  `grainSizePx` (direct pixel override), `colorSaturation`, `toneCurve`
+  (array of [x,y] points; default peaks at mid-gray), `amplitude`, `seed`.
+- **stochastic** — `density` (packing fraction), `discSizeMin`/`discSizeMax`
+  (px), `colorNoise` + `colorNoiseAmount`, `amplitude`, `seed`.
+- **spectral** — `spectrumType` (white/blue/pink/brown/custom),
+  `customExponent`, `freqLow`/`freqHigh` (cycles/px), `anisotropy` + `angle`,
+  `amplitudeModulation` (tone-modulated) + `toneCurve`, `amplitude`, `seed`.
+- **crystal** — silver-halide emulsion simulation after Aurélien Pierre's
+  *Stochastic photographic grain synthesis from crystallographic structure
+  simulation* (2023). Polygonal crystals (3–10 vertices, normally
+  distributed around hexagonal habits; log-normal sizes) in `layers`
+  independent emulsion layers; per-pixel development probability follows
+  exposure, and the image is *reconstructed* from developed crystal density
+  rather than having noise added — then print-blended so shadows carry the
+  texture and highlights stay clean. Parameters: `grainSize` (px median
+  circumradius), `variability` (log-normal sigma), `layers`, `filling`
+  (per-layer coverage), `sensitivity` (EV shift of the development map),
+  `amplitude`, `seed`. Engine adaptations for seam-free streaming: crystal
+  geometry hashed per spatial cell, and the original's global mean
+  compensation replaced by exact tone-local normalization (unbiased at
+  every tone, no global pass needed).
+
+- **halation** — highlight glow from light reflecting off the film base
+  (the CineStill look). `threshold` (encoded luma where glow starts),
+  `radius` (µm on a 36mm frame; `radiusPx` override), `strength`, `knee`,
+  `tint` ([r,g,b], default red-orange — the red-sensitive layer sits nearest
+  the base). Deterministic (no seed); default blend mode is `screen`.
+  Halation is the engine's first *neighborhood* model: it requests a padded
+  luma margin and the pipeline streams edge-clamped input-image luma with
+  look-ahead rows, so halos bleed across tile boundaries with output still
+  bit-identical at any tile size.
+
+- **pointillist** — rebuilds the image from discrete art marks with
+  tone-adaptive density (darker = denser, like pen stipple; `invertTone`
+  flips it). `markType` (dot/square/polygon/line), `sizeMin`/`sizeMax`,
+  `vertices`, `angle` + `angleRange`, `warp` (shape distortion / stroke
+  wobble), line `lengthMin`/`lengthMax`/`segments`/`radial`,
+  `spacingMin`/`spacingMax` (density bounds, px), `warpMin`/`warpMax`
+  (each mark draws its own distortion from the range; legacy `warp` sets
+  both), `phases` (stacked
+  passes), `colorMode` (image/fixed/jitter) with `markColor`/`jitter`,
+  `background`, `overpaint` (marks over the photo instead of paper),
+  `seed`. At opacity 1 the layer replaces the photo with the artwork;
+  lower opacity blends back. Marks sample image color through the padded
+  RGB context, so rendering stays tile-invariant. `colorMode: "buckets"`
+  snaps mark hues to discrete buckets (`buckets`, default 6 = R/Y/G/C/B/M;
+  `bucketSaturation` pushes them vivid) — pair with a blackWhite layer for
+  per-hue tonal control.
+- **inkStipple** — thresholded-noise stippling after the Texturelabs
+  smart-filter chain; unlike pointillist's placed marks, dots *emerge* from
+  the signal flow and clump organically in shadows. `blurRadius` (px),
+  `lift` (output-black lift: keeps shadows dotted, not solid), `noiseAmount`
+  (uniform noise before the Hard-Mix threshold), `minRadius` (Minimum-filter
+  dot growth), `rippleAmount`/`rippleScale` (hand-inked distortion),
+  `sharpen`, `inkMode` (fixed/image/buckets with `buckets`/
+  `bucketSaturation`), `ink`/`paper` colors, `overpaint`, `seed`.
+- **blackWhite** — an *adjustment layer* (transforms the composite beneath
+  it, Photoshop B&W-style): `reds`/`yellows`/`greens`/`cyans`/`blues`/
+  `magentas` in −2..3 (PS −200%..300%). Push a hue to 3 to wash it into a
+  drawn-in highlight, to −2 to crush it black. Neutral grays are untouched;
+  `opacity` fades the conversion. Combined with bucket stipple this
+  reproduces the classic "smart-filter stipple + B&W" Photoshop workflow
+  as a ~1KB editable preset (see presets/stipple_bucket_bw.json).
+
+Per layer: `opacity`, `blendMode`, `enabled`, plus grain response controls:
+`shadows`/`highlights` (grain weight ramps between them with luminance,
+both default 1) and `channelGains` (`[r, g, b]` multipliers on the grain,
+e.g. `[0.8, 0.9, 1.4]` for blue-layer-heavy stock behavior).
+
+### Base characteristics
+
+An optional top-level `"base"` object holds develop-style adjustments
+applied to the image *before* any grain layer renders (exact no-op when
+absent). Point ops in order: `whiteBalance` (`temp`/`tint`, linear-light,
+luma-normalized), `gamma`, `levels` (`inBlack`/`inWhite`/`gamma`/`outBlack`/
+`outWhite`, plus optional per-channel `red`/`green`/`blue` sub-objects),
+`brightness` (highlight-preserving: white never clips), `contrast`, `curve`
+(RGB points array; also `curveLuma`, `curveRed`, `curveGreen`, `curveBlue` —
+all smooth monotone PCHIP), `saturation`, `vibrancy` (protects
+already-saturated colors). Neighborhood effects: `clarity`
+(`{amount, radius}` local contrast) and `halation` (same parameters as the
+layer form, plus `enabled`) run as hidden layers ahead of the grain stack.
+
+```json
+"base": {
+  "gamma": 1.1, "contrast": 0.2, "whiteBalance": {"temp": 0.3},
+  "clarity": {"amount": 0.4},
+  "halation": {"threshold": 0.62, "radius": 700, "strength": 0.8}
+}
+```
+
+## Source layout
+
+```
+src/core    rng, color (LCMS2), curves, blend modes, grain stack, pipeline
+src/io      streaming TIFF (libtiff) and PNG (libpng) readers/writers
+src/grain   film_grain, stochastic, spectral, crystal, halation models
+src/cli     graingen command-line tool
+presets/    built-in example grain stacks
+tests/      determinism, tile-invariance, color, blend, channel tests
+```
+
+## Known Phase 1 limitations
+
+- Tiled-TIFF *input* is rejected (strip/scanline TIFFs only); output is
+  strip-based. JPEG is input-only (lossy source warning applies); EXR and
+  JPEG/WebP *output* are not yet implemented.
+- RAW development is intentionally neutral (no highlight recovery, lens
+  corrections, or noise reduction) — it is a grain tool, not a raw
+  developer; develop elsewhere first if you need those, then bring the
+  TIFF.
+- CPU only; Metal/CUDA backends are Phase 3.
+- Gray sources with exotic ICC profiles fall back to the sRGB curve.
+- Halftone, Voronoi, Gabor, sensor-noise, reticulation and custom-LUT models
+  are Phase 2.

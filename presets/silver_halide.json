@@ -1,0 +1,20 @@
+{
+  "name": "Silver halide (crystallographic simulation)",
+  "version": "1.0",
+  "notes": "After Aurélien Pierre's stochastic crystallographic grain synthesis (2023): polygonal crystals, layered emulsion, print-blend shadows.",
+  "grainLayers": [
+    {
+      "type": "crystal",
+      "parameters": {
+        "grainSize": 1.6,
+        "variability": 0.25,
+        "layers": 6,
+        "filling": 0.5,
+        "sensitivity": 0,
+        "seed": 1839
+      },
+      "opacity": 0.7,
+      "blendMode": "add"
+    }
+  ]
+}

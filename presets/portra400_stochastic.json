@@ -1,0 +1,30 @@
+{
+  "name": "Kodak Portra 400 + Stochastic",
+  "version": "1.0",
+  "grainLayers": [
+    {
+      "type": "filmGrain",
+      "parameters": {
+        "stockProfile": "kodakPortra400",
+        "iso": 400,
+        "grainSize": 2.5,
+        "colorSaturation": 75,
+        "seed": 12345
+      },
+      "opacity": 0.8,
+      "blendMode": "overlay"
+    },
+    {
+      "type": "stochastic",
+      "parameters": {
+        "density": 0.4,
+        "discSizeMin": 1,
+        "discSizeMax": 8,
+        "colorNoise": true,
+        "seed": 54321
+      },
+      "opacity": 0.3,
+      "blendMode": "softLight"
+    }
+  ]
+}

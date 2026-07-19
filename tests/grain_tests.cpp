@@ -1,0 +1,646 @@
+// Engine correctness tests. The headline test is tile invariance: rendering
+// with different tile sizes must produce bit-identical output, which proves
+// the out-of-core pipeline is seam-free by construction.
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "core/base_adjust.h"
+#include "core/blend.h"
+#include "core/color.h"
+#include "core/curve.h"
+#include "core/pipeline.h"
+#include "core/rng.h"
+#include "core/stack.h"
+
+using namespace grain;
+
+namespace {
+
+int failures = 0;
+
+#define CHECK(cond)                                                          \
+    do {                                                                     \
+        if (!(cond)) {                                                       \
+            std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);      \
+            ++failures;                                                      \
+        }                                                                    \
+    } while (0)
+
+const char* kPresetJson = R"({
+  "name": "test",
+  "base": {
+    "gamma": 1.2,
+    "contrast": 0.15,
+    "whiteBalance": {"temp": 0.2},
+    "clarity": {"amount": 0.4, "radius": 400}
+  },
+  "grainLayers": [
+    {"type": "filmGrain",
+     "parameters": {"stockProfile": "kodakPortra400", "iso": 800,
+                    "colorSaturation": 60, "seed": 42},
+     "opacity": 0.8, "blendMode": "add"},
+    {"type": "stochastic",
+     "parameters": {"density": 0.4, "discSizeMin": 1, "discSizeMax": 6,
+                    "colorNoise": true, "seed": 7},
+     "opacity": 0.5, "blendMode": "softLight"},
+    {"type": "spectral",
+     "parameters": {"spectrumType": "blue", "freqLow": 0.05, "freqHigh": 0.5,
+                    "anisotropy": 30, "angle": 45, "seed": 9},
+     "opacity": 0.4, "blendMode": "overlay"},
+    {"type": "crystal",
+     "parameters": {"grainSize": 1.6, "layers": 5, "filling": 0.5,
+                    "sensitivity": 0.5, "seed": 11},
+     "opacity": 0.3, "blendMode": "add"},
+    {"type": "halation",
+     "parameters": {"threshold": 0.7, "radiusPx": 12, "strength": 0.8,
+                    "tint": [1.0, 0.3, 0.12]},
+     "opacity": 0.8,
+     "shadows": 1.2, "highlights": 0.9, "channelGains": [1.0, 0.8, 1.1]},
+    {"type": "pointillist",
+     "parameters": {"markType": "dot", "sizeMin": 1, "sizeMax": 2,
+                    "spacingMin": 3, "spacingMax": 14, "colorMode": "buckets",
+                    "overpaint": true, "seed": 21},
+     "opacity": 0.35, "blendMode": "add"},
+    {"type": "inkStipple",
+     "parameters": {"blurRadius": 2, "lift": 0.3, "minRadius": 1,
+                    "rippleAmount": 1.5, "seed": 33},
+     "opacity": 0.25, "blendMode": "add"},
+    {"type": "blackWhite",
+     "parameters": {"reds": 1.2, "yellows": -0.4},
+     "opacity": 0.3}
+  ]
+})";
+
+// Padded RGB context for the MemReader gradient after base point ops.
+std::vector<float> gradientPaddedColor(const GrainStack& stack, int64_t x0,
+                                       int64_t y0, int w, int h, int margin,
+                                       int64_t imgW) {
+    (void)y0;
+    int pw = w + 2 * margin, ph = h + 2 * margin;
+    std::vector<float> px(static_cast<size_t>(pw) * ph * 3);
+    for (int y = 0; y < ph; ++y)
+        for (int x = 0; x < pw; ++x) {
+            int64_t gx = std::clamp<int64_t>(x0 - margin + x, 0, imgW - 1);
+            float v = static_cast<float>(gx) / static_cast<float>(imgW - 1);
+            for (int c = 0; c < 3; ++c)
+                px[(static_cast<size_t>(y) * pw + x) * 3 + c] = v;
+        }
+    stack.pointOps.apply(px.data(), pw * ph, 3);
+    return px;
+}
+
+// Padded input luma for the MemReader gradient (value = x/(w-1) in every
+// channel) after the stack's base point ops, matching the pipeline's
+// edge-clamped plane construction.
+std::vector<float> gradientPaddedLuma(const GrainStack& stack, int64_t x0,
+                                      int64_t y0, int w, int h, int margin,
+                                      int64_t imgW, int64_t imgH) {
+    (void)y0;
+    (void)imgH;
+    int pw = w + 2 * margin, ph = h + 2 * margin;
+    std::vector<float> px(static_cast<size_t>(pw) * ph * 3);
+    for (int y = 0; y < ph; ++y)
+        for (int x = 0; x < pw; ++x) {
+            int64_t gx = std::clamp<int64_t>(x0 - margin + x, 0, imgW - 1);
+            float v = static_cast<float>(gx) / static_cast<float>(imgW - 1);
+            for (int c = 0; c < 3; ++c)
+                px[(static_cast<size_t>(y) * pw + x) * 3 + c] = v;
+        }
+    stack.pointOps.apply(px.data(), pw * ph, 3);
+    std::vector<float> luma(static_cast<size_t>(pw) * ph);
+    for (size_t i = 0; i < luma.size(); ++i)
+        luma[i] = 0.2126f * px[i * 3] + 0.7152f * px[i * 3 + 1] +
+                  0.0722f * px[i * 3 + 2];
+    return luma;
+}
+
+// In-memory reader/writer to exercise the pipeline without touching disk.
+class MemReader final : public ImageReader {
+public:
+    MemReader(int64_t w, int64_t h, int ch) {
+        info_.width = w;
+        info_.height = h;
+        info_.channels = ch;
+        info_.bitDepth = 16;
+        data_.resize(static_cast<size_t>(w) * h * ch);
+        for (int64_t y = 0; y < h; ++y)
+            for (int64_t x = 0; x < w; ++x)
+                for (int c = 0; c < ch; ++c)
+                    data_[(static_cast<size_t>(y) * w + x) * ch + c] =
+                        static_cast<float>(x) / static_cast<float>(w - 1);
+    }
+    const ImageInfo& info() const override { return info_; }
+    void readRows(int count, float* dst) override {
+        size_t n = static_cast<size_t>(count) * info_.width * info_.channels;
+        std::memcpy(dst, data_.data() + pos_, n * sizeof(float));
+        pos_ += n;
+    }
+    void rewind() { pos_ = 0; }
+
+private:
+    ImageInfo info_;
+    std::vector<float> data_;
+    size_t pos_ = 0;
+};
+
+class MemWriter final : public ImageWriter {
+public:
+    std::vector<float> data;
+    void writeRows(int count, const float* src) override {
+        data.insert(data.end(), src, src + static_cast<size_t>(count) * rowVals);
+    }
+    void finish() override {}
+    size_t rowVals = 0;
+};
+
+std::vector<float> runPipeline(int tileSize, uint64_t seedOffset = 0) {
+    GrainStack stack = loadStackFromJson(kPresetJson);
+    (void)seedOffset;
+    MemReader reader(200, 160, 3);
+    MemWriter writer;
+    writer.rowVals = 200 * 3;
+    ColorManager cm({}, 3);
+    PipelineOptions opt;
+    opt.tileSize = tileSize;
+    opt.threads = 2;
+    applyGrain(reader, writer, stack, cm, opt);
+    return writer.data;
+}
+
+void testRngDeterminism() {
+    CHECK(hashCoords(1, 5, -7, 3) == hashCoords(1, 5, -7, 3));
+    CHECK(hashCoords(1, 5, -7, 3) != hashCoords(2, 5, -7, 3));
+    CHECK(hashCoords(1, 5, -7, 3) != hashCoords(1, -7, 5, 3));
+    float u = u01(hashCoords(99, 1, 2));
+    CHECK(u >= 0.0f && u < 1.0f);
+
+    // gaussian sanity: mean ~0, std ~1 over many coordinate hashes
+    double sum = 0, sum2 = 0;
+    const int n = 100000;
+    for (int i = 0; i < n; ++i) {
+        float g = gauss(hashCoords(123, i, i * 31 + 1));
+        sum += g;
+        sum2 += static_cast<double>(g) * g;
+    }
+    double mean = sum / n;
+    double std = std::sqrt(sum2 / n - mean * mean);
+    CHECK(std::abs(mean) < 0.02);
+    CHECK(std::abs(std - 1.0) < 0.03);
+}
+
+void testColorRoundTrip() {
+    for (int i = 0; i <= 1000; ++i) {
+        float v = static_cast<float>(i) / 1000.0f;
+        float rt = linearToSrgb(srgbToLinear(v));
+        CHECK(std::abs(rt - v) < 1e-5f);
+    }
+}
+
+void testCurve() {
+    Curve c = Curve::midtonePeak(0.5f);
+    CHECK(std::abs(c.eval(0.5f) - 1.0f) < 0.05f);
+    CHECK(c.eval(0.0f) < 0.05f);
+    CHECK(c.eval(1.0f) < 0.05f);
+    Curve user({{0.0f, 0.2f}, {1.0f, 0.8f}});
+    CHECK(std::abs(user.eval(0.5f) - 0.5f) < 1e-5f);
+    CHECK(std::abs(user.eval(-1.0f) - 0.2f) < 1e-6f);
+}
+
+void testBlendIdentity() {
+    // Zero grain must be a no-op for every mode.
+    for (BlendMode m : {BlendMode::Add, BlendMode::Overlay, BlendMode::SoftLight,
+                        BlendMode::HardLight, BlendMode::Screen, BlendMode::Multiply}) {
+        for (float b : {0.0f, 0.25f, 0.5f, 0.75f, 1.0f})
+            CHECK(std::abs(blend(m, b, 0.0f) - b) < 1e-5f);
+    }
+}
+
+void testPresetParsing() {
+    GrainStack stack = loadStackFromJson(kPresetJson);
+    // base clarity becomes a hidden layer at the front of the stack
+    CHECK(stack.layers.size() == 9);
+    CHECK(stack.layers[8].adjustment != nullptr); // blackWhite mixer
+    CHECK(stack.layers[8].model == nullptr);
+    CHECK(stack.layers[0].type == "clarity");
+    CHECK(stack.layers[1].type == "filmGrain");
+    CHECK(std::abs(stack.layers[1].opacity - 0.8f) < 1e-6f);
+    CHECK(stack.layers[2].blendMode == BlendMode::SoftLight);
+    CHECK(stack.layers[5].blendMode == BlendMode::Screen); // halation default
+    CHECK(std::abs(stack.layers[5].shadowGrain - 1.2f) < 1e-6f);
+    CHECK(std::abs(stack.layers[5].channelGain[1] - 0.8f) < 1e-6f);
+    CHECK(!stack.pointOps.isIdentity());
+
+    bool threw = false;
+    try {
+        loadStackFromJson(R"({"grainLayers": [{"type": "nope"}]})");
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    CHECK(threw);
+}
+
+void testDeterminismAndTileInvariance() {
+    std::vector<float> a = runPipeline(64);
+    std::vector<float> b = runPipeline(64);
+    CHECK(a == b); // same seed, same output, bit-exact
+
+    // Different tile sizes must not change a single pixel: proves the
+    // streaming pipeline is seam-free.
+    std::vector<float> c = runPipeline(128);
+    std::vector<float> d = runPipeline(512);
+    CHECK(a == c);
+    CHECK(a == d);
+
+    // And the grain actually did something.
+    MemReader clean(200, 160, 3);
+    std::vector<float> orig(static_cast<size_t>(200) * 160 * 3);
+    clean.readRows(160, orig.data());
+    CHECK(a != orig);
+}
+
+void testRegionMatchesPipeline() {
+    // applyGrainToRegion (GUI preview path) must produce exactly the same
+    // pixels as the streaming export pipeline, including for regions taller
+    // than the tile size (regression: scratch-buffer overflow).
+    GrainStack stack = loadStackFromJson(kPresetJson);
+    std::vector<float> full = runPipeline(64);
+
+    const int64_t x0 = 37, y0 = 11;
+    const int w = 90, h = 140; // taller than tileSize below
+    std::vector<float> crop(static_cast<size_t>(w) * h * 3);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+            for (int c = 0; c < 3; ++c)
+                crop[(static_cast<size_t>(y) * w + x) * 3 + c] =
+                    static_cast<float>(x0 + x) / 199.0f; // matches MemReader
+    RenderRegion r{x0, y0, w, h, 200, 160};
+    stack.pointOps.apply(crop.data(), w * h, 3);
+    int margin = stackLumaMargin(stack, 200);
+    std::vector<float> padded =
+        gradientPaddedLuma(stack, x0, y0, w, h, margin, 200, 160);
+    std::vector<float> paddedColor =
+        gradientPaddedColor(stack, x0, y0, w, h, margin, 200);
+    applyGrainToRegion(crop.data(), r, 3, stack, 64, 2,
+                       margin > 0 ? padded.data() : nullptr, margin,
+                       stackWantsColor(stack) ? paddedColor.data() : nullptr);
+
+    bool equal = true;
+    for (int y = 0; y < h && equal; ++y)
+        for (int x = 0; x < w * 3; ++x)
+            if (crop[static_cast<size_t>(y) * w * 3 + x] !=
+                full[(static_cast<size_t>(y0 + y) * 200 + x0) * 3 + x]) {
+                equal = false;
+                break;
+            }
+    CHECK(equal);
+}
+
+void testBasePointOps() {
+    // Defaults are an exact no-op.
+    BasePointOps identity;
+    CHECK(identity.isIdentity());
+    std::vector<float> px = {0.1f, 0.4f, 0.9f, 0.25f, 0.5f, 0.75f};
+    std::vector<float> orig = px;
+    identity.apply(px.data(), 2, 3);
+    CHECK(px == orig);
+
+    // Gamma > 1 lifts midtones, keeps endpoints fixed.
+    BasePointOps g;
+    g.gamma = 2.0f;
+    std::vector<float> tones = {0.0f, 0.5f, 1.0f};
+    g.apply(tones.data(), 3, 1);
+    CHECK(tones[0] == 0.0f);
+    CHECK(tones[1] > 0.6f);
+    CHECK(std::abs(tones[2] - 1.0f) < 1e-6f);
+
+    // Highlight-preserving brightness: white stays exactly white.
+    BasePointOps b;
+    b.brightness = 0.8f;
+    std::vector<float> hi = {0.5f, 1.0f};
+    b.apply(hi.data(), 2, 1);
+    CHECK(hi[0] > 0.5f);
+    CHECK(std::abs(hi[1] - 1.0f) < 1e-6f);
+
+    // Saturation -1 fully desaturates to luma.
+    BasePointOps s;
+    s.saturation = -1.0f;
+    std::vector<float> col = {0.8f, 0.2f, 0.1f};
+    s.apply(col.data(), 1, 3);
+    CHECK(std::abs(col[0] - col[1]) < 1e-5f && std::abs(col[1] - col[2]) < 1e-5f);
+
+    // Levels remap black/white points.
+    BasePointOps lv;
+    lv.levels.inBlack = 0.1f;
+    lv.levels.inWhite = 0.9f;
+    std::vector<float> e = {0.1f, 0.9f};
+    lv.apply(e.data(), 2, 1);
+    CHECK(e[0] < 1e-6f && e[1] > 1.0f - 1e-6f);
+
+    // Per-channel levels touch only their channel.
+    BasePointOps chl;
+    chl.levelsCh[2].inWhite = 0.5f; // blue boost
+    std::vector<float> cpx = {0.4f, 0.4f, 0.4f};
+    chl.apply(cpx.data(), 1, 3);
+    CHECK(cpx[0] == 0.4f && cpx[1] == 0.4f);
+    CHECK(std::abs(cpx[2] - 0.8f) < 1e-5f);
+
+    // Luma curve lifts all channels together (additive shift).
+    BasePointOps lc;
+    lc.curveLuma = Curve({{0.0f, 0.0f}, {0.5f, 0.7f}, {1.0f, 1.0f}});
+    std::vector<float> lpx = {0.5f, 0.5f, 0.5f};
+    lc.apply(lpx.data(), 1, 3);
+    CHECK(lpx[0] > 0.65f && std::abs(lpx[0] - lpx[2]) < 1e-5f);
+
+    // PCHIP smooth curve stays monotone and hits its points.
+    Curve smooth({{0.0f, 0.0f}, {0.25f, 0.15f}, {0.75f, 0.85f}, {1.0f, 1.0f}});
+    CHECK(std::abs(smooth.eval(0.25f) - 0.15f) < 1e-5f);
+    float prev = -1.0f;
+    bool monotone = true;
+    for (int i = 0; i <= 100; ++i) {
+        float v = smooth.eval(static_cast<float>(i) / 100.0f);
+        if (v < prev - 1e-6f) monotone = false;
+        prev = v;
+    }
+    CHECK(monotone);
+}
+
+void testLayerResponseControls() {
+    // shadows=0, highlights=2: grain vanishes on the dark side and is
+    // strong on the bright side. channelGains [0,0,1]: only blue carries it.
+    GrainStack stack = loadStackFromJson(R"({"grainLayers": [
+        {"type": "spectral",
+         "parameters": {"spectrumType": "white", "freqLow": 0.1,
+                        "freqHigh": 0.5, "amplitude": 2.0, "seed": 3},
+         "opacity": 1.0,
+         "shadows": 0.0, "highlights": 2.0, "channelGains": [0, 0, 1]}
+    ]})");
+    MemReader reader(200, 160, 3);
+    MemWriter writer;
+    writer.rowVals = 200 * 3;
+    ColorManager cm({}, 3);
+    PipelineOptions opt;
+    opt.tileSize = 64;
+    applyGrain(reader, writer, stack, cm, opt);
+
+    auto dev = [&](int xlo, int xhi, int c) {
+        double sum = 0;
+        int n = 0;
+        for (int y = 0; y < 160; ++y)
+            for (int x = xlo; x < xhi; ++x, ++n)
+                sum += std::abs(
+                    writer.data[(static_cast<size_t>(y) * 200 + x) * 3 + c] -
+                    static_cast<float>(x) / 199.0f);
+        return sum / n;
+    };
+    // Tone ramp: shadow grain far weaker than highlight grain.
+    CHECK(dev(0, 20, 2) < dev(150, 190, 2) / 5.0);
+    CHECK(dev(150, 190, 2) > 0.01);  // bright side, blue: strong grain
+    CHECK(dev(150, 190, 0) < 1e-6);  // red gain 0: bit-exact untouched
+    CHECK(dev(150, 190, 1) < 1e-6);  // green gain 0: bit-exact untouched
+}
+
+void testInkStipple() {
+    // Thresholded-noise stipple on the gradient: heavy ink coverage on the
+    // dark side, mostly paper on the bright side, organic mid transition.
+    GrainStack stack = loadStackFromJson(R"({"grainLayers": [
+        {"type": "inkStipple",
+         "parameters": {"blurRadius": 2, "lift": 0.3, "noiseAmount": 1.0,
+                        "minRadius": 1.5, "rippleAmount": 2, "seed": 5},
+         "opacity": 1.0, "blendMode": "add"}
+    ]})");
+    MemReader reader(200, 160, 3);
+    MemWriter writer;
+    writer.rowVals = 200 * 3;
+    ColorManager cm({}, 3);
+    PipelineOptions opt;
+    opt.tileSize = 64;
+    applyGrain(reader, writer, stack, cm, opt);
+
+    auto meanRegion = [&](int xlo, int xhi) {
+        double sum = 0;
+        int n = 0;
+        for (int y = 20; y < 140; ++y)
+            for (int x = xlo; x < xhi; ++x, ++n)
+                sum += writer.data[(static_cast<size_t>(y) * 200 + x) * 3];
+        return sum / n;
+    };
+    double dark = meanRegion(5, 45);
+    double bright = meanRegion(155, 195);
+    CHECK(dark < 0.45);           // dense merged ink
+    CHECK(bright - dark > 0.3);   // strong tone-driven density gradient
+}
+
+void testBwMixer() {
+    // Pure red at reds weight w -> gray = w exactly (PS decomposition).
+    GrainStack stack = loadStackFromJson(R"({"grainLayers": [
+        {"type": "blackWhite",
+         "parameters": {"reds": 0.9, "yellows": 0.1, "blues": 0.0}}
+    ]})");
+    const PixelAdjustment* bw = stack.layers[0].adjustment.get();
+    float red[3] = {1.0f, 0.0f, 0.0f};
+    bw->apply(red);
+    CHECK(std::abs(red[0] - 0.9f) < 1e-5f && red[0] == red[1] && red[1] == red[2]);
+    // Pure yellow -> yellows weight.
+    float yellow[3] = {1.0f, 1.0f, 0.0f};
+    bw->apply(yellow);
+    CHECK(std::abs(yellow[0] - 0.1f) < 1e-5f);
+    // Pure blue with blues 0 -> black.
+    float blue[3] = {0.0f, 0.0f, 1.0f};
+    bw->apply(blue);
+    CHECK(blue[0] < 1e-5f);
+    // Neutral gray is untouched by any weights.
+    float gray[3] = {0.42f, 0.42f, 0.42f};
+    bw->apply(gray);
+    CHECK(std::abs(gray[0] - 0.42f) < 1e-5f);
+}
+
+void testPointillistStipple() {
+    // Ink stipple on the gradient: dark side should be densely covered by
+    // near-black dots, bright side mostly paper. Full replacement (add,
+    // opacity 1) means output far from the original gradient everywhere.
+    GrainStack stack = loadStackFromJson(R"({"grainLayers": [
+        {"type": "pointillist",
+         "parameters": {"markType": "dot", "sizeMin": 1.5, "sizeMax": 2.5,
+                        "spacingMin": 2.5, "spacingMax": 16,
+                        "colorMode": "fixed", "markColor": [0.1, 0.1, 0.1],
+                        "background": [0.95, 0.95, 0.95], "seed": 77},
+         "opacity": 1.0, "blendMode": "add"}
+    ]})");
+    MemReader reader(200, 160, 3);
+    MemWriter writer;
+    writer.rowVals = 200 * 3;
+    ColorManager cm({}, 3);
+    PipelineOptions opt;
+    opt.tileSize = 64;
+    applyGrain(reader, writer, stack, cm, opt);
+
+    auto meanRegion = [&](int xlo, int xhi) {
+        double sum = 0;
+        int n = 0;
+        for (int y = 20; y < 140; ++y)
+            for (int x = xlo; x < xhi; ++x, ++n)
+                sum += writer.data[(static_cast<size_t>(y) * 200 + x) * 3];
+        return sum / n;
+    };
+    double dark = meanRegion(5, 45);    // dense ink -> low mean
+    double bright = meanRegion(155, 195); // sparse -> mostly paper
+    CHECK(dark < 0.55);
+    CHECK(bright > 0.75);
+    CHECK(bright - dark > 0.2); // tone-adaptive density is working
+}
+
+void testHalationGlow() {
+    // Halation alone on the gradient: pixels just below the threshold edge
+    // must be lifted by the glow bleeding from the bright side, and the
+    // dark far side must stay untouched.
+    GrainStack stack = loadStackFromJson(R"({"grainLayers": [
+        {"type": "halation",
+         "parameters": {"threshold": 0.7, "radiusPx": 12, "strength": 1.0}}
+    ]})");
+    MemReader reader(200, 160, 3);
+    MemWriter writer;
+    writer.rowVals = 200 * 3;
+    ColorManager cm({}, 3);
+    PipelineOptions opt;
+    opt.tileSize = 64;
+    applyGrain(reader, writer, stack, cm, opt);
+
+    auto at = [&](int x, int c) {
+        return writer.data[(static_cast<size_t>(80) * 200 + x) * 3 + c];
+    };
+    auto orig = [&](int x) { return static_cast<float>(x) / 199.0f; };
+    // x=145: inside the glow zone — red is lifted by the halo.
+    CHECK(at(145, 0) > orig(145) + 0.005f);
+    // x=136: just below the threshold edge — glow bleeds leftward.
+    CHECK(at(136, 0) > orig(136) + 0.001f);
+    // Tint: red lifted more than blue.
+    CHECK(at(145, 0) - orig(145) > at(145, 2) - orig(145));
+    // Far dark side: no glow reaches x=20.
+    CHECK(std::abs(at(20, 0) - orig(20)) < 1e-4f);
+}
+
+void testRawReaderOnWorkerThread() {
+    // Regression: RawReader must be constructible on a std::thread with the
+    // default 512KB macOS stack (LibRaw state used to live on the stack and
+    // blew the guard page during GUI export). The error path constructs the
+    // full decoder, which is what matters here.
+    std::thread([] {
+        bool threw = false;
+        try {
+            openReader("/nonexistent/file.dng");
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }).join();
+}
+
+void testGrayAndAlphaChannels() {
+    GrainStack stack = loadStackFromJson(kPresetJson);
+    ColorManager cm({}, 1);
+    // Grayscale: must run and produce grain.
+    {
+        MemReader reader(100, 80, 1);
+        MemWriter writer;
+        writer.rowVals = 100;
+        PipelineOptions opt;
+        opt.tileSize = 64;
+        applyGrain(reader, writer, stack, cm, opt);
+        CHECK(writer.data.size() == 100u * 80u);
+        double dev = 0;
+        for (size_t i = 0; i < writer.data.size(); ++i) {
+            float x = static_cast<float>(i % 100) / 99.0f;
+            dev += std::abs(writer.data[i] - x);
+        }
+        CHECK(dev / static_cast<double>(writer.data.size()) > 1e-4);
+    }
+    // RGBA: alpha must pass through bit-exact.
+    {
+        MemReader reader(100, 80, 4);
+        MemWriter writer;
+        writer.rowVals = 100 * 4;
+        ColorManager cm4({}, 4);
+        PipelineOptions opt;
+        opt.tileSize = 64;
+        applyGrain(reader, writer, stack, cm4, opt);
+        bool alphaIntact = true;
+        for (size_t p = 0; p < writer.data.size() / 4; ++p) {
+            float expected = static_cast<float>(p % 100) / 99.0f;
+            if (writer.data[p * 4 + 3] != expected) alphaIntact = false;
+        }
+        CHECK(alphaIntact);
+    }
+}
+
+void testGrainPlateStats() {
+    // A plate over mid-gray should stay centered near 0.5 with modest
+    // spread. Uses grain-only layers: replacement-style layers (pointillist,
+    // inkStipple) legitimately re-render the plate and are excluded.
+    GrainStack stack = loadStackFromJson(R"({
+      "grainLayers": [
+        {"type": "filmGrain",
+         "parameters": {"stockProfile": "kodakPortra400", "iso": 800,
+                        "colorSaturation": 60, "seed": 42},
+         "opacity": 0.8, "blendMode": "add"},
+        {"type": "stochastic",
+         "parameters": {"density": 0.4, "discSizeMin": 1, "discSizeMax": 6,
+                        "colorNoise": true, "seed": 7},
+         "opacity": 0.5, "blendMode": "softLight"},
+        {"type": "spectral",
+         "parameters": {"spectrumType": "blue", "freqLow": 0.05,
+                        "freqHigh": 0.5, "seed": 9},
+         "opacity": 0.4, "blendMode": "overlay"},
+        {"type": "crystal",
+         "parameters": {"grainSize": 1.6, "layers": 5, "filling": 0.5,
+                        "sensitivity": 0.5, "seed": 11},
+         "opacity": 0.3, "blendMode": "add"},
+        {"type": "halation",
+         "parameters": {"threshold": 0.7, "radiusPx": 12, "strength": 0.8},
+         "opacity": 0.8}
+      ]})");
+    MemWriter writer;
+    writer.rowVals = 256 * 3;
+    PipelineOptions opt;
+    opt.tileSize = 128;
+    renderGrainPlate(256, 256, writer, stack, opt);
+    double sum = 0, sum2 = 0;
+    for (float v : writer.data) {
+        sum += v;
+        sum2 += static_cast<double>(v) * v;
+    }
+    double mean = sum / static_cast<double>(writer.data.size());
+    double std = std::sqrt(sum2 / static_cast<double>(writer.data.size()) - mean * mean);
+    CHECK(std::abs(mean - 0.5) < 0.01);
+    CHECK(std > 0.005 && std < 0.15);
+}
+
+} // namespace
+
+int main() {
+    testRngDeterminism();
+    testColorRoundTrip();
+    testCurve();
+    testBlendIdentity();
+    testPresetParsing();
+    testDeterminismAndTileInvariance();
+    testRegionMatchesPipeline();
+    testBasePointOps();
+    testLayerResponseControls();
+    testPointillistStipple();
+    testInkStipple();
+    testBwMixer();
+    testHalationGlow();
+    testRawReaderOnWorkerThread();
+    testGrayAndAlphaChannels();
+    testGrainPlateStats();
+    if (failures == 0) {
+        std::printf("all tests passed\n");
+        return 0;
+    }
+    std::printf("%d check(s) failed\n", failures);
+    return 1;
+}

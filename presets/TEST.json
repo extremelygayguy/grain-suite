@@ -1,0 +1,17 @@
+{
+  "grainLayers": [
+    {
+      "blendMode": "add",
+      "enabled": true,
+      "opacity": 1.0,
+      "parameters": {
+        "iso": 400,
+        "seed": 585931,
+        "stockProfile": "kodakTriX"
+      },
+      "type": "filmGrain"
+    }
+  ],
+  "name": "Grain Studio session",
+  "version": "1.0"
+}

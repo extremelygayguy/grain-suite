@@ -1,0 +1,24 @@
+{
+  "name": "Pointillist — painterly color",
+  "version": "1.0",
+  "notes": "Seurat-style color pointillism: image-colored dots with jitter over canvas, two phases.",
+  "grainLayers": [
+    {
+      "type": "pointillist",
+      "parameters": {
+        "markType": "dot",
+        "sizeMin": 3,
+        "sizeMax": 7,
+        "spacingMin": 3,
+        "spacingMax": 9,
+        "phases": 2,
+        "colorMode": "jitter",
+        "jitter": 0.35,
+        "background": [0.93, 0.91, 0.86],
+        "seed": 600
+      },
+      "opacity": 1.0,
+      "blendMode": "add"
+    }
+  ]
+}

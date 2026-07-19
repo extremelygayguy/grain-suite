@@ -1,0 +1,127 @@
+// Grain Studio main window: viewport (center), grain stack + layer controls
+// (right), toolbar with presets/zoom/export, status bar with progress.
+#pragma once
+#include <QMainWindow>
+#include <atomic>
+#include <memory>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include <array>
+
+#include "core/stack.h"
+#include "gui/curve_widget.h"
+#include "gui/image_document.h"
+#include "gui/levels_widget.h"
+#include "gui/viewport.h"
+
+class QComboBox;
+class QFormLayout;
+class QLabel;
+class QListWidget;
+class QMenu;
+class QProgressBar;
+class QTimer;
+class QVBoxLayout;
+
+namespace grain {
+
+class MainWindow : public QMainWindow {
+    Q_OBJECT
+public:
+    MainWindow();
+    ~MainWindow() override;
+
+    bool openImagePath(const QString& path);
+    bool loadPresetPath(const QString& path);
+    // Called at startup when no file argument was given: opens the standard
+    // test chart if the "open target on launch" setting is enabled.
+    void maybeOpenDefaultImage();
+
+private:
+    void addRecentFile(const QString& path);
+    void rebuildRecentMenu();
+    QMenu* recentMenu_ = nullptr;
+
+public:
+
+protected:
+    void dragEnterEvent(QDragEnterEvent* e) override;
+    void dropEvent(QDropEvent* e) override;
+
+private:
+    // The GUI's source of truth is preset-shaped JSON per layer; the engine
+    // stack is rebuilt from it on every change, so save/load presets and the
+    // CLI behave identically.
+    struct UiLayer {
+        std::string type;
+        nlohmann::json params;
+        double opacity = 1.0;
+        std::string blendMode = "add";
+        bool enabled = true;
+        double shadows = 1.0;    // grain response in shadows
+        double highlights = 1.0; // grain response in highlights
+        double chGain[3] = {1.0, 1.0, 1.0};
+    };
+
+    void openImage();
+    void loadPreset();
+    void savePreset();
+    void exportImage();
+    void addLayer(const std::string& type);
+    void removeLayer();
+    void moveLayer(int delta);
+    void refreshLayerList(int selectRow);
+    void rebuildEditor();
+    void rebuildBaseEditor();
+    void rebuildStack();
+    nlohmann::json stackJson() const;
+
+    void schedulePreview();
+    void startRender();
+    // Background pass: renders the visible region at full resolution with
+    // exact export coordinates, box-downsamples to the viewport, and swaps
+    // it in — so zoomed-out previews match export precisely.
+    void startAccurateRender(const Viewport::View& v, uint64_t gen);
+
+    ImageInfo docInfo() const;
+
+    std::shared_ptr<ImageDocument> doc_;
+    std::vector<UiLayer> layers_;
+    nlohmann::json baseJson_ = nlohmann::json::object();
+    std::shared_ptr<const GrainStack> stack_;
+
+    Viewport* viewport_ = nullptr;
+    QListWidget* layerList_ = nullptr;
+    QWidget* editorHost_ = nullptr;
+    QVBoxLayout* editorLayout_ = nullptr;
+    QVBoxLayout* baseLayout_ = nullptr;
+    LevelsWidget* levelsW_ = nullptr;
+    CurveWidget* curveW_ = nullptr;
+    std::array<std::vector<float>, 4> histograms_;
+
+    void computeHistograms();
+    QComboBox* zoomBox_ = nullptr;
+    QLabel* statusInfo_ = nullptr;
+    QLabel* previewState_ = nullptr;
+    QProgressBar* progress_ = nullptr;
+    QTimer* debounce_ = nullptr;
+
+    std::atomic<uint64_t> renderGen_{0};
+    bool rendering_ = false;
+    bool renderPending_ = false;
+    bool previewEnabled_ = true;
+    // Revision counters: a render only starts when the requested view or
+    // the stack actually changed since the last request.
+    uint64_t stackRev_ = 1;
+    uint64_t lastReqStackRev_ = 0;
+    Viewport::View lastReqView_;
+
+    enum class PreviewLight { Amber, Green, Red };
+    void setPreviewLight(PreviewLight light, const QString& text);
+    std::atomic<bool> exporting_{false};
+    std::atomic<int> busyThreads_{0};
+};
+
+} // namespace grain

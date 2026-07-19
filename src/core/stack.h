@@ -1,0 +1,53 @@
+// Grain stack: ordered list of grain layers, loadable from JSON presets.
+#pragma once
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "core/base_adjust.h"
+#include "core/blend.h"
+#include "grain/grain_model.h"
+
+namespace grain {
+
+// Adjustment layers transform the running composite per pixel (encoded
+// RGB in place) instead of generating grain — e.g. the Black & White
+// mixer. A GrainLayer carries either a model or an adjustment.
+struct PixelAdjustment {
+    virtual ~PixelAdjustment() = default;
+    virtual void apply(float* rgb) const = 0;
+};
+
+struct GrainLayer {
+    std::string type;
+    std::shared_ptr<const GrainModel> model;
+    std::shared_ptr<const PixelAdjustment> adjustment;
+    float opacity = 1.0f;
+    BlendMode blendMode = BlendMode::Add;
+    bool enabled = true;
+    // Grain response: weight = shadows + (highlights - shadows) * luma,
+    // applied to the layer's output at composite time. Both 1 = uniform.
+    float shadowGrain = 1.0f;
+    float highlightGrain = 1.0f;
+    // Per-channel grain gains (e.g. blue-layer-heavy stocks).
+    float channelGain[3] = {1.0f, 1.0f, 1.0f};
+};
+
+struct GrainStack {
+    std::string name;
+    // Base characteristics: point ops applied to the image before any layer
+    // renders. Neighborhood base effects (clarity, halation) are parsed
+    // into hidden layers at the front of `layers`.
+    BasePointOps pointOps;
+    std::vector<GrainLayer> layers;
+};
+
+// Parses the preset JSON schema:
+// { "name": ..., "grainLayers": [ { "type": "filmGrain"|"stochastic"|
+//   "spectral", "parameters": {...}, "opacity": 0..1, "blendMode": ...,
+//   "enabled": true } ] }
+// Throws std::runtime_error with a descriptive message on invalid input.
+GrainStack loadStackFromJson(const std::string& jsonText);
+GrainStack loadStackFromFile(const std::string& path);
+
+} // namespace grain

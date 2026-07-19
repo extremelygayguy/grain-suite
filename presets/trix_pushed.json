@@ -1,0 +1,30 @@
+{
+  "name": "Tri-X pushed to 1600",
+  "version": "1.0",
+  "grainLayers": [
+    {
+      "type": "filmGrain",
+      "parameters": {
+        "stockProfile": "kodakTriX",
+        "iso": 1600,
+        "colorSaturation": 0,
+        "seed": 4001
+      },
+      "opacity": 1.0,
+      "blendMode": "add"
+    },
+    {
+      "type": "spectral",
+      "parameters": {
+        "spectrumType": "pink",
+        "freqLow": 0.01,
+        "freqHigh": 0.12,
+        "amplitude": 0.5,
+        "amplitudeModulation": true,
+        "seed": 4002
+      },
+      "opacity": 0.25,
+      "blendMode": "softLight"
+    }
+  ]
+}
