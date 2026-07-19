@@ -7,6 +7,7 @@
 #include <QColorDialog>
 #include <QComboBox>
 #include <QDialog>
+#include <QDesktopServices>
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QDoubleSpinBox>
@@ -150,6 +151,26 @@ bool isTapType(const std::string& type) {
 } // namespace
 
 namespace {
+// Open a file in the OS default application (portable).
+void openInDefaultApp(const QString& path) {
+    QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+}
+
+// Reveal a file in Finder / Explorer / a file manager.
+void revealInFileManager(const QString& path) {
+#if defined(Q_OS_MAC)
+    QProcess::startDetached(QStringLiteral("open"),
+                            {QStringLiteral("-R"), path});
+#elif defined(Q_OS_WIN)
+    QProcess::startDetached(
+        QStringLiteral("explorer"),
+        {QStringLiteral("/select,") + QDir::toNativeSeparators(path)});
+#else
+    QDesktopServices::openUrl(
+        QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
+#endif
+}
+
 QString droppedFile(const QMimeData* mime) {
     if (!mime->hasUrls()) return {};
     for (const QUrl& url : mime->urls()) {
@@ -1959,8 +1980,7 @@ void MainWindow::exportImage() {
                         QStringLiteral("Exported %1").arg(path), 10000);
                     if (openWhenDone) {
                         // Straight into the default app; no modal needed.
-                        QProcess::startDetached(QStringLiteral("open"),
-                                                {path});
+                        openInDefaultApp(path);
                     } else {
                         QMessageBox done(QMessageBox::Information,
                                          QStringLiteral("Export complete"),
@@ -1972,12 +1992,9 @@ void MainWindow::exportImage() {
                             QStringLiteral("Open"), QMessageBox::ActionRole);
                         done.exec();
                         if (done.clickedButton() == reveal)
-                            QProcess::startDetached(
-                                QStringLiteral("open"),
-                                {QStringLiteral("-R"), path});
+                            revealInFileManager(path);
                         else if (done.clickedButton() == openBtn)
-                            QProcess::startDetached(QStringLiteral("open"),
-                                                    {path});
+                            openInDefaultApp(path);
                     }
                 } else {
                     QMessageBox::warning(this, QStringLiteral("Export failed"), err);

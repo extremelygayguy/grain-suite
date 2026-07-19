@@ -1,0 +1,18 @@
+{
+  "name": "grain-texture-generator",
+  "version-string": "0.1.0",
+  "dependencies": [
+    "tiff",
+    "libpng",
+    "libjpeg-turbo",
+    "libraw",
+    "fftw3",
+    "lcms",
+    "nlohmann-json",
+    {
+      "name": "qtbase",
+      "default-features": false,
+      "features": ["gui", "widgets", "png", "jpeg", "thread"]
+    }
+  ]
+}

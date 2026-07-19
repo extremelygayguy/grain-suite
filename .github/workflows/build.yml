@@ -1,0 +1,51 @@
+# Dormant until this repo lands on GitHub: then every push builds
+# self-contained Windows and macOS apps as downloadable artifacts.
+name: build
+on: [push, workflow_dispatch]
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: lukka/run-vcpkg@v11
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          "-DCMAKE_TOOLCHAIN_FILE=${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake"
+      - name: Build
+        run: cmake --build build --config Release
+      - name: Test
+        run: build\Release\grain_tests.exe
+      - name: Deploy Qt
+        run: |
+          mkdir dist
+          copy build\Release\GrainStudio.exe dist\
+          vcpkg\installed\x64-windows\tools\Qt6\bin\windeployqt.exe dist\GrainStudio.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GrainStudio-windows-x64
+          path: dist/
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deps
+        run: brew install ninja libtiff libpng little-cms2 nlohmann-json fftw libraw qt jpeg-turbo
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build
+      - name: Test
+        run: ./build/grain_tests
+      - name: Deploy
+        run: |
+          cp -R build/GrainStudio.app dist.app
+          $(brew --prefix qt)/bin/macdeployqt dist.app || true
+          rm -f dist.app/Contents/PlugIns/imageformats/libqsvg.dylib dist.app/Contents/PlugIns/imageformats/libqpdf.dylib
+          codesign --force --deep --sign - dist.app
+          ditto -c -k --keepParent dist.app GrainStudio-macos.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GrainStudio-macos-arm64
+          path: GrainStudio-macos.zip

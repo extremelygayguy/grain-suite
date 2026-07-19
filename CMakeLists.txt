@@ -79,8 +79,15 @@ target_link_libraries(make_icon PRIVATE graincore)
 find_package(Qt6 COMPONENTS Widgets QUIET)
 if(Qt6_FOUND)
   set(CMAKE_AUTOMOC ON)
-  set(GRAINSTUDIO_ICON "${CMAKE_CURRENT_SOURCE_DIR}/resources/GrainStudio.icns")
-  add_executable(GrainStudio MACOSX_BUNDLE
+  if(APPLE)
+    set(GRAINSTUDIO_ICON "${CMAKE_CURRENT_SOURCE_DIR}/resources/GrainStudio.icns")
+  elseif(WIN32)
+    # Windows icon via a generated resource script.
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/GrainStudio.rc"
+         "IDI_ICON1 ICON \"${CMAKE_CURRENT_SOURCE_DIR}/resources/GrainStudio.ico\"\n")
+    set(GRAINSTUDIO_ICON "${CMAKE_CURRENT_BINARY_DIR}/GrainStudio.rc")
+  endif()
+  add_executable(GrainStudio MACOSX_BUNDLE WIN32
     src/gui/app_main.cpp
     src/gui/main_window.cpp
     src/gui/main_window.h
@@ -97,8 +104,10 @@ if(Qt6_FOUND)
     src/gui/image_document.cpp
     ${GRAINSTUDIO_ICON}
   )
-  set_source_files_properties(${GRAINSTUDIO_ICON} PROPERTIES
-    MACOSX_PACKAGE_LOCATION "Resources")
+  if(APPLE)
+    set_source_files_properties(${GRAINSTUDIO_ICON} PROPERTIES
+      MACOSX_PACKAGE_LOCATION "Resources")
+  endif()
   set_target_properties(GrainStudio PROPERTIES
     MACOSX_BUNDLE_BUNDLE_NAME "Grain Studio"
     MACOSX_BUNDLE_GUI_IDENTIFIER "com.graintexturegenerator.grainstudio"
