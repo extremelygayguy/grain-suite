@@ -60,6 +60,7 @@ private:
         double opacity = 1.0;
         std::string blendMode = "add";
         bool enabled = true;
+        std::string input = "original"; // or "composite": serial routing
         double shadows = 1.0;    // grain response in shadows
         double highlights = 1.0; // grain response in highlights
         double chGain[3] = {1.0, 1.0, 1.0};

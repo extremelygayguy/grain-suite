@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <numeric>
 #include <thread>
 #include <vector>
 
@@ -182,9 +183,210 @@ bool stackWantsColor(const GrainStack& stack) {
     return false;
 }
 
+std::vector<GrainStack> splitIntoPasses(const GrainStack& stack) {
+    std::vector<GrainStack> passes;
+    GrainStack current;
+    current.name = stack.name;
+    current.pointOps = stack.pointOps;
+    for (const GrainLayer& layer : stack.layers) {
+        if (layer.fromComposite && layer.enabled && !current.layers.empty()) {
+            passes.push_back(std::move(current));
+            current = GrainStack{};       // later passes: no point ops
+            current.name = stack.name;
+        }
+        current.layers.push_back(layer);
+    }
+    passes.push_back(std::move(current));
+    return passes;
+}
+
+int stackTotalGrow(const GrainStack& stack, int64_t imageWidth) {
+    int total = 0;
+    for (const GrainStack& pass : splitIntoPasses(stack))
+        total += stackLumaMargin(pass, imageWidth);
+    return total;
+}
+
+void renderStackOnCrop(float* pixels, const RenderRegion& coreRegion,
+                       int channels, const GrainStack& stack, int tileSize,
+                       int threads) {
+    std::vector<GrainStack> passes = splitIntoPasses(stack);
+    std::vector<int> margins;
+    margins.reserve(passes.size());
+    for (const GrainStack& pass : passes)
+        margins.push_back(stackLumaMargin(pass, coreRegion.imageWidth));
+
+    const int totalGrow = std::accumulate(margins.begin(), margins.end(), 0);
+    const int bufW = coreRegion.width + 2 * totalGrow;
+
+    // Suffix margins: pass i renders the core grown by the margins of every
+    // LATER pass, so each subsequent pass finds real context around its own
+    // extent.
+    std::vector<int> suffix(passes.size(), 0);
+    for (int i = static_cast<int>(passes.size()) - 2; i >= 0; --i)
+        suffix[static_cast<size_t>(i)] =
+            suffix[static_cast<size_t>(i) + 1] + margins[static_cast<size_t>(i) + 1];
+
+    std::vector<float> tmp, lumaPlane, colorPlane;
+    for (size_t i = 0; i < passes.size(); ++i) {
+        int grow = suffix[i];
+        RenderRegion ext = coreRegion;
+        ext.x0 -= grow;
+        ext.y0 -= grow;
+        ext.width += 2 * grow;
+        ext.height += 2 * grow;
+        int m = margins[i];
+        // Buffer offset of this extent (buffer origin = core - totalGrow).
+        int off = totalGrow - grow;
+
+        const float* lumaPtr = nullptr;
+        const float* colorPtr = nullptr;
+        if (m > 0) {
+            int pw = ext.width + 2 * m, ph = ext.height + 2 * m;
+            lumaPlane.resize(static_cast<size_t>(pw) * ph);
+            bool wantColor = stackWantsColor(passes[i]);
+            if (wantColor) colorPlane.resize(lumaPlane.size() * 3);
+            for (int y = 0; y < ph; ++y) {
+                const float* src =
+                    pixels + ((static_cast<size_t>(off - m + y)) * bufW +
+                              static_cast<size_t>(off - m)) * channels;
+                for (int x = 0; x < pw; ++x) {
+                    const float* px = src + static_cast<size_t>(x) * channels;
+                    lumaPlane[static_cast<size_t>(y) * pw + x] =
+                        encodedLuma(px, channels);
+                    if (wantColor) {
+                        float* o = colorPlane.data() +
+                                   (static_cast<size_t>(y) * pw + x) * 3;
+                        o[0] = px[0];
+                        o[1] = channels >= 3 ? px[1] : px[0];
+                        o[2] = channels >= 3 ? px[2] : px[0];
+                    }
+                }
+            }
+            lumaPtr = lumaPlane.data();
+            if (wantColor) colorPtr = colorPlane.data();
+        }
+
+        // Contiguous copy of the extent, render, copy back.
+        tmp.resize(static_cast<size_t>(ext.width) * ext.height * channels);
+        for (int y = 0; y < ext.height; ++y)
+            std::copy_n(pixels + ((static_cast<size_t>(off + y)) * bufW +
+                                  static_cast<size_t>(off)) * channels,
+                        static_cast<size_t>(ext.width) * channels,
+                        tmp.data() + static_cast<size_t>(y) * ext.width * channels);
+        applyGrainToRegion(tmp.data(), ext, channels, passes[i], tileSize,
+                           threads, lumaPtr, m, colorPtr);
+        // Non-final passes: quantize to 16-bit with the exact same
+        // arithmetic as the streaming pipeline's intermediate stores
+        // (floor(x*65535+0.5) then multiply by the reciprocal), so the
+        // preview matches export bit-for-bit.
+        if (i + 1 < passes.size())
+            for (float& vpx : tmp)
+                vpx = std::floor(std::clamp(vpx, 0.0f, 1.0f) * 65535.0f +
+                                 0.5f) *
+                      (1.0f / 65535.0f);
+        for (int y = 0; y < ext.height; ++y)
+            std::copy_n(tmp.data() + static_cast<size_t>(y) * ext.width * channels,
+                        static_cast<size_t>(ext.width) * channels,
+                        pixels + ((static_cast<size_t>(off + y)) * bufW +
+                                  static_cast<size_t>(off)) * channels);
+    }
+}
+
+namespace {
+
+// In-memory intermediate store for multi-pass rendering (encoded working
+// domain, uint16). Bounded by one frame; RAW/scan sources are sensor-sized.
+struct MemStore {
+    int64_t width = 0, height = 0;
+    int channels = 0;
+    std::vector<uint16_t> px;
+};
+
+class MemStoreWriter final : public ImageWriter {
+public:
+    explicit MemStoreWriter(MemStore& s) : s_(s) {}
+    void writeRows(int count, const float* src) override {
+        size_t n = static_cast<size_t>(count) * s_.width * s_.channels;
+        for (size_t i = 0; i < n; ++i)
+            s_.px[pos_ + i] = static_cast<uint16_t>(
+                std::clamp(src[i], 0.0f, 1.0f) * 65535.0f + 0.5f);
+        pos_ += n;
+    }
+    void finish() override {}
+
+private:
+    MemStore& s_;
+    size_t pos_ = 0;
+};
+
+class MemStoreReader final : public ImageReader {
+public:
+    explicit MemStoreReader(const MemStore& s) : s_(s) {
+        info_.width = s.width;
+        info_.height = s.height;
+        info_.channels = s.channels;
+        info_.bitDepth = 16;
+    }
+    const ImageInfo& info() const override { return info_; }
+    void readRows(int count, float* dst) override {
+        size_t n = static_cast<size_t>(count) * s_.width * s_.channels;
+        for (size_t i = 0; i < n; ++i)
+            dst[i] = s_.px[pos_ + i] * (1.0f / 65535.0f);
+        pos_ += n;
+    }
+
+private:
+    const MemStore& s_;
+    ImageInfo info_;
+    size_t pos_ = 0;
+};
+
+void applyGrainPass(ImageReader& reader, ImageWriter& writer,
+                    const GrainStack& stack, const ColorManager& cmIn,
+                    const ColorManager& cmOut, const PipelineOptions& opt);
+
+} // namespace
+
 void applyGrain(ImageReader& reader, ImageWriter& writer,
                 const GrainStack& stack, const ColorManager& cm,
                 const PipelineOptions& opt) {
+    std::vector<GrainStack> passes = splitIntoPasses(stack);
+    if (passes.size() == 1) {
+        applyGrainPass(reader, writer, stack, cm, cm, opt);
+        return;
+    }
+    // Chain passes through in-memory stores; ICC transforms only touch the
+    // real input (first read) and the real output (last write).
+    const ImageInfo& info = reader.info();
+    ColorManager identity({}, info.channels);
+    MemStore a, b;
+    for (size_t i = 0; i < passes.size(); ++i) {
+        bool first = i == 0, last = i + 1 == passes.size();
+        MemStore& dst = (i % 2 == 0) ? a : b;
+        MemStore& src = (i % 2 == 0) ? b : a;
+        std::unique_ptr<MemStoreReader> midReader;
+        if (!first) midReader = std::make_unique<MemStoreReader>(src);
+        std::unique_ptr<MemStoreWriter> midWriter;
+        if (!last) {
+            dst.width = info.width;
+            dst.height = info.height;
+            dst.channels = info.channels;
+            dst.px.resize(static_cast<size_t>(info.width) * info.height *
+                          info.channels);
+            midWriter = std::make_unique<MemStoreWriter>(dst);
+        }
+        applyGrainPass(first ? reader : *midReader,
+                       last ? writer : *midWriter, passes[i],
+                       first ? cm : identity, last ? cm : identity, opt);
+    }
+}
+
+namespace {
+
+void applyGrainPass(ImageReader& reader, ImageWriter& writer,
+                    const GrainStack& stack, const ColorManager& cmIn,
+                    const ColorManager& cmOut, const PipelineOptions& opt) {
     const ImageInfo& info = reader.info();
     const int64_t width = info.width, height = info.height;
     const int ch = info.channels;
@@ -197,11 +399,11 @@ void applyGrain(ImageReader& reader, ImageWriter& writer,
         for (int64_t y0 = 0; y0 < height; y0 += tileSize) {
             int bh = static_cast<int>(std::min<int64_t>(tileSize, height - y0));
             reader.readRows(bh, band.data());
-            toWorking(cm, band.data(), static_cast<int>(width * bh), ch);
+            toWorking(cmIn, band.data(), static_cast<int>(width * bh), ch);
             stack.pointOps.apply(band.data(), static_cast<int>(width * bh), ch);
             processBand(band.data(), width, bh, ch, 0, y0, width, height,
                         stack, tileSize, opt.threads);
-            fromWorking(cm, band.data(), static_cast<int>(width * bh), ch);
+            fromWorking(cmOut, band.data(), static_cast<int>(width * bh), ch);
             writer.writeRows(bh, band.data());
             if (opt.progress) opt.progress(std::min(y0 + tileSize, height), height);
         }
@@ -223,7 +425,7 @@ void applyGrain(ImageReader& reader, ImageWriter& writer,
         size_t old = window.size();
         window.resize(old + add * rowVals);
         reader.readRows(static_cast<int>(add), window.data() + old);
-        toWorking(cm, window.data() + old,
+        toWorking(cmIn, window.data() + old,
                   static_cast<int>(add * width), ch);
         // Base point ops run before any layer (including neighborhood
         // layers, whose padded luma is built from these adjusted rows).
@@ -279,7 +481,7 @@ void applyGrain(ImageReader& reader, ImageWriter& writer,
         processBand(band.data(), width, bh, ch, 0, y0, width, height, stack,
                     tileSize, opt.threads, lumaPlane.data(), m,
                     wantColor ? colorPlane.data() : nullptr);
-        fromWorking(cm, band.data(), static_cast<int>(width * bh), ch);
+        fromWorking(cmOut, band.data(), static_cast<int>(width * bh), ch);
         writer.writeRows(bh, band.data());
 
         // Next band needs rows from y1 - m onward.
@@ -293,6 +495,8 @@ void applyGrain(ImageReader& reader, ImageWriter& writer,
         if (opt.progress) opt.progress(y1, height);
     }
 }
+
+} // namespace
 
 void applyGrainToRegion(float* pixels, const RenderRegion& region,
                         int channels, const GrainStack& stack, int tileSize,

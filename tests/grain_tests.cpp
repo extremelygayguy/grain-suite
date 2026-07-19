@@ -434,6 +434,71 @@ void testInkStipple() {
     CHECK(bright - dark > 0.3);   // strong tone-driven density gradient
 }
 
+void testChainedRouting() {
+    // Pointillist with input:"composite" stipples the ink stipple's OUTPUT
+    // (serial), not the original (parallel). The multi-pass pipeline must
+    // stay bit-identical across tile sizes, the crop renderer must match
+    // the streaming pipeline, and serial must differ from parallel.
+    const char* chained = R"({"grainLayers": [
+        {"type": "inkStipple",
+         "parameters": {"blurRadius": 2, "lift": 0.3, "minRadius": 1,
+                        "rippleAmount": 1.5, "seed": 5},
+         "opacity": 1.0},
+        {"type": "pointillist",
+         "parameters": {"markType": "dot", "sizeMin": 2, "sizeMax": 4,
+                        "spacingMin": 4, "spacingMax": 12,
+                        "colorMode": "image", "overpaint": true, "seed": 6},
+         "opacity": 1.0, "input": "composite"}
+    ]})";
+    auto run = [&](const char* js, int tile) {
+        GrainStack stack = loadStackFromJson(js);
+        MemReader reader(200, 160, 3);
+        MemWriter writer;
+        writer.rowVals = 200 * 3;
+        ColorManager cm({}, 3);
+        PipelineOptions opt;
+        opt.tileSize = tile;
+        opt.threads = 2;
+        applyGrain(reader, writer, stack, cm, opt);
+        return writer.data;
+    };
+    std::vector<float> a = run(chained, 64);
+    std::vector<float> b = run(chained, 512);
+    CHECK(a == b); // multi-pass streaming is tile-invariant
+
+    // Parallel version (same layers, no input override) must differ.
+    std::string parallel = chained;
+    auto pos = parallel.find(", \"input\": \"composite\"");
+    parallel.erase(pos, std::string(", \"input\": \"composite\"").size());
+    CHECK(run(parallel.c_str(), 64) != a);
+
+    // Crop renderer (GUI path) matches the streaming pipeline on the core.
+    GrainStack stack = loadStackFromJson(chained);
+    int grow = stackTotalGrow(stack, 200);
+    const int64_t cx0 = 40, cy0 = 30;
+    const int cw = 80, chh = 70;
+    int bw = cw + 2 * grow, bh = chh + 2 * grow;
+    std::vector<float> big(static_cast<size_t>(bw) * bh * 3);
+    for (int y = 0; y < bh; ++y)
+        for (int x = 0; x < bw; ++x) {
+            int64_t gx = std::clamp<int64_t>(cx0 - grow + x, 0, 199);
+            for (int c = 0; c < 3; ++c)
+                big[(static_cast<size_t>(y) * bw + x) * 3 + c] =
+                    static_cast<float>(gx) / 199.0f;
+        }
+    RenderRegion core{cx0, cy0, cw, chh, 200, 160};
+    renderStackOnCrop(big.data(), core, 3, stack, 64, 2);
+    bool match = true;
+    for (int y = 0; y < chh && match; ++y)
+        for (int x = 0; x < cw * 3; ++x)
+            if (big[(static_cast<size_t>(grow + y) * bw + grow) * 3 + x] !=
+                a[(static_cast<size_t>(cy0 + y) * 200 + cx0) * 3 + x]) {
+                match = false;
+                break;
+            }
+    CHECK(match);
+}
+
 void testBwMixer() {
     // Pure red at reds weight w -> gray = w exactly (PS decomposition).
     GrainStack stack = loadStackFromJson(R"({"grainLayers": [
@@ -632,6 +697,7 @@ int main() {
     testLayerResponseControls();
     testPointillistStipple();
     testInkStipple();
+    testChainedRouting();
     testBwMixer();
     testHalationGlow();
     testRawReaderOnWorkerThread();

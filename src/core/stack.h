@@ -31,6 +31,11 @@ struct GrainLayer {
     float highlightGrain = 1.0f;
     // Per-channel grain gains (e.g. blue-layer-heavy stocks).
     float channelGain[3] = {1.0f, 1.0f, 1.0f};
+    // Signal routing: false = the layer's image context is the ORIGINAL
+    // (post-base) image — parallel tap, deltas sum into the chain. true =
+    // everything below is materialized first and becomes this layer's
+    // input — serial chaining (stipple the stipple).
+    bool fromComposite = false;
 };
 
 struct GrainStack {

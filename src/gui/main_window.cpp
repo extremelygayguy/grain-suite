@@ -506,6 +506,7 @@ json MainWindow::stackJson() const {
         jl["opacity"] = l.opacity;
         jl["blendMode"] = l.blendMode;
         jl["enabled"] = l.enabled;
+        if (l.input != "original") jl["input"] = l.input;
         if (l.shadows != 1.0) jl["shadows"] = l.shadows;
         if (l.highlights != 1.0) jl["highlights"] = l.highlights;
         if (l.chGain[0] != 1.0 || l.chGain[1] != 1.0 || l.chGain[2] != 1.0)
@@ -578,6 +579,7 @@ bool MainWindow::loadPresetPath(const QString& path) {
                                    l.type == "halation" ? std::string("screen")
                                                         : std::string("add"));
             l.enabled = jl.value("enabled", true);
+            l.input = jl.value("input", std::string("original"));
             l.shadows = jl.value("shadows", 1.0);
             l.highlights = jl.value("highlights", 1.0);
             if (jl.contains("channelGains") && jl["channelGains"].is_array() &&
@@ -1149,6 +1151,23 @@ void MainWindow::rebuildEditor() {
             });
     form->addRow(QStringLiteral("Blend mode"), blendCombo);
 
+    // Signal routing: what this layer's image context is.
+    auto* inputCombo = new QComboBox;
+    inputCombo->addItem(QStringLiteral("original image"));
+    inputCombo->addItem(QStringLiteral("composite below"));
+    inputCombo->setCurrentIndex(l.input == "composite" ? 1 : 0);
+    inputCombo->setToolTip(QStringLiteral(
+        "original image: parallel tap — this layer renders from the source "
+        "photo and its result sums into the chain.\ncomposite below: serial "
+        "— everything beneath is rendered first and becomes this layer's "
+        "input (stipple the stipple)."));
+    connect(inputCombo, &QComboBox::currentIndexChanged, this,
+            [this, &l](int idx) {
+                l.input = idx == 1 ? "composite" : "original";
+                rebuildStack();
+            });
+    form->addRow(QStringLiteral("Input"), inputCombo);
+
     if (l.type == "halation") { // deterministic optic: no seed control
         editorLayout_->addWidget(box);
         editorLayout_->addStretch(1);
@@ -1418,51 +1437,29 @@ void MainWindow::startRender() {
     busyThreads_.fetch_add(1);
 
     std::thread([this, doc, stack, v, ch, gen, enabled] {
-        std::vector<float> buf(static_cast<size_t>(v.outW) * v.outH * ch);
-        doc->crop(v.x0, v.y0, v.outW, v.outH, v.step, buf.data());
-        // Base characteristics run before any layer (applyGrain does the
-        // same internally on export).
-        if (enabled)
-            stack->pointOps.apply(buf.data(), v.outW * v.outH, ch);
         // At reduced zoom the grain is generated on the decimated raster
         // (scaled coordinates), a fast preview approximation; at 100%+ the
         // coordinates are exact and the preview matches export bit-for-bit.
-        RenderRegion region{v.x0 / v.step, v.y0 / v.step, v.outW, v.outH,
-                            std::max<int64_t>(1, doc->info().width / v.step),
-                            std::max<int64_t>(1, doc->info().height / v.step)};
-
-        // Neighborhood layers (halation) need edge-clamped input luma
-        // around the region; crop it at the same decimation.
-        int margin = enabled ? stackLumaMargin(*stack, region.imageWidth) : 0;
-        std::vector<float> paddedLuma, paddedColor;
-        if (margin > 0) {
-            int pw = v.outW + 2 * margin, ph = v.outH + 2 * margin;
-            std::vector<float> padPx(static_cast<size_t>(pw) * ph * ch);
-            doc->crop(v.x0 - static_cast<int64_t>(margin) * v.step,
-                      v.y0 - static_cast<int64_t>(margin) * v.step, pw, ph,
-                      v.step, padPx.data());
-            stack->pointOps.apply(padPx.data(), pw * ph, ch);
-            paddedLuma.resize(static_cast<size_t>(pw) * ph);
-            bool wantColor = stackWantsColor(*stack);
-            if (wantColor) paddedColor.resize(paddedLuma.size() * 3);
-            for (size_t i = 0; i < paddedLuma.size(); ++i) {
-                const float* px = padPx.data() + i * ch;
-                paddedLuma[i] = ch < 3 ? px[0]
-                                       : 0.2126f * px[0] + 0.7152f * px[1] +
-                                             0.0722f * px[2];
-                if (wantColor) {
-                    paddedColor[i * 3 + 0] = px[0];
-                    paddedColor[i * 3 + 1] = ch >= 3 ? px[1] : px[0];
-                    paddedColor[i * 3 + 2] = ch >= 3 ? px[2] : px[0];
-                }
-            }
+        // renderStackOnCrop handles context margins and multi-pass routing.
+        RenderRegion core{v.x0 / v.step, v.y0 / v.step, v.outW, v.outH,
+                          std::max<int64_t>(1, doc->info().width / v.step),
+                          std::max<int64_t>(1, doc->info().height / v.step)};
+        int grow = enabled ? stackTotalGrow(*stack, core.imageWidth) : 0;
+        int bw = v.outW + 2 * grow, bh = v.outH + 2 * grow;
+        std::vector<float> big(static_cast<size_t>(bw) * bh * ch);
+        doc->crop(v.x0 - static_cast<int64_t>(grow) * v.step,
+                  v.y0 - static_cast<int64_t>(grow) * v.step, bw, bh, v.step,
+                  big.data());
+        if (enabled) {
+            stack->pointOps.apply(big.data(), bw * bh, ch);
+            renderStackOnCrop(big.data(), core, ch, *stack, 256, 0);
         }
-        if (enabled)
-            applyGrainToRegion(buf.data(), region, ch, *stack, 256, 0,
-                               margin > 0 ? paddedLuma.data() : nullptr,
-                               margin,
-                               paddedColor.empty() ? nullptr
-                                                   : paddedColor.data());
+        std::vector<float> buf(static_cast<size_t>(v.outW) * v.outH * ch);
+        for (int y = 0; y < v.outH; ++y)
+            std::copy_n(big.data() + ((static_cast<size_t>(grow) + y) * bw +
+                                      static_cast<size_t>(grow)) * ch,
+                        static_cast<size_t>(v.outW) * ch,
+                        buf.data() + static_cast<size_t>(y) * v.outW * ch);
         QImage img = toQImage(buf, v.outW, v.outH, ch);
         QMetaObject::invokeMethod(
             this,
@@ -1513,14 +1510,13 @@ void MainWindow::startAccurateRender(const Viewport::View& v, uint64_t gen) {
         // Full-resolution extent backing the viewport (clamped at edges).
         const int64_t fw = std::min<int64_t>(static_cast<int64_t>(outW) * step,
                                              info.width - v.x0);
-        const int margin = stackLumaMargin(*stack, info.width);
+        const int grow = stackTotalGrow(*stack, info.width);
 
         std::vector<float> out(static_cast<size_t>(outW) * outH * ch, 0.0f);
         // Full-res rows per slab: bounded memory, multiple of `step` so box
         // averaging never straddles slabs.
         const int outRowsPerSlab = std::max(1, 256 / step);
-        std::vector<float> slab;
-        std::vector<float> padPx, paddedLuma, paddedColorBuf;
+        std::vector<float> big, slab;
         bool aborted = false;
 
         for (int oy0 = 0; oy0 < outH && !aborted; oy0 += outRowsPerSlab) {
@@ -1534,39 +1530,20 @@ void MainWindow::startAccurateRender(const Viewport::View& v, uint64_t gen) {
                 static_cast<int64_t>(oRows) * step, info.height - ys));
             if (sh <= 0) break;
 
+            // Grown crop -> full multi-pass render -> central slab.
+            int bw2 = static_cast<int>(fw) + 2 * grow, bh2 = sh + 2 * grow;
+            big.resize(static_cast<size_t>(bw2) * bh2 * ch);
+            doc->crop(v.x0 - grow, ys - grow, bw2, bh2, 1, big.data());
+            stack->pointOps.apply(big.data(), bw2 * bh2, ch);
+            RenderRegion core{v.x0, ys, static_cast<int>(fw), sh, info.width,
+                              info.height};
+            renderStackOnCrop(big.data(), core, ch, *stack, 256, 0);
             slab.resize(static_cast<size_t>(fw) * sh * ch);
-            doc->crop(v.x0, ys, static_cast<int>(fw), sh, 1, slab.data());
-            stack->pointOps.apply(slab.data(), static_cast<int>(fw) * sh, ch);
-
-            const float* lumaPtr = nullptr;
-            const float* colorPtr = nullptr;
-            if (margin > 0) {
-                int pw = static_cast<int>(fw) + 2 * margin;
-                int ph = sh + 2 * margin;
-                padPx.resize(static_cast<size_t>(pw) * ph * ch);
-                doc->crop(v.x0 - margin, ys - margin, pw, ph, 1, padPx.data());
-                stack->pointOps.apply(padPx.data(), pw * ph, ch);
-                paddedLuma.resize(static_cast<size_t>(pw) * ph);
-                bool wantColor = stackWantsColor(*stack);
-                if (wantColor) paddedColorBuf.resize(paddedLuma.size() * 3);
-                for (size_t i = 0; i < paddedLuma.size(); ++i) {
-                    const float* px = padPx.data() + i * ch;
-                    paddedLuma[i] = ch < 3 ? px[0]
-                                           : 0.2126f * px[0] + 0.7152f * px[1] +
-                                                 0.0722f * px[2];
-                    if (wantColor) {
-                        paddedColorBuf[i * 3 + 0] = px[0];
-                        paddedColorBuf[i * 3 + 1] = ch >= 3 ? px[1] : px[0];
-                        paddedColorBuf[i * 3 + 2] = ch >= 3 ? px[2] : px[0];
-                    }
-                }
-                lumaPtr = paddedLuma.data();
-                if (wantColor) colorPtr = paddedColorBuf.data();
-            }
-            RenderRegion region{v.x0, ys, static_cast<int>(fw), sh,
-                                info.width, info.height};
-            applyGrainToRegion(slab.data(), region, ch, *stack, 256, 0,
-                               lumaPtr, margin, colorPtr);
+            for (int y = 0; y < sh; ++y)
+                std::copy_n(big.data() + ((static_cast<size_t>(grow) + y) * bw2 +
+                                          static_cast<size_t>(grow)) * ch,
+                            static_cast<size_t>(fw) * ch,
+                            slab.data() + static_cast<size_t>(y) * fw * ch);
 
             // Box-average each step x step block down to viewport pixels —
             // exactly what the export looks like at this magnification.

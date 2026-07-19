@@ -36,6 +36,25 @@ int stackLumaMargin(const GrainStack& stack, int64_t imageWidth);
 // True when any enabled layer's model samples input color (colorCtx).
 bool stackWantsColor(const GrainStack& stack);
 
+// Splits the stack into render passes at layers marked fromComposite: each
+// such layer (and everything after, until the next split) sees the
+// materialized composite of all earlier passes as its input image. Base
+// point ops stay on the first pass only.
+std::vector<GrainStack> splitIntoPasses(const GrainStack& stack);
+
+// Total context growth for rendering the whole (possibly multi-pass) stack
+// on an in-memory crop: the sum of each pass's luma margin.
+int stackTotalGrow(const GrainStack& stack, int64_t imageWidth);
+
+// Renders the full stack over an in-memory crop. `pixels` covers
+// coreRegion grown by stackTotalGrow() on every side (edge-clamped crop of
+// the point-op-adjusted original, interleaved `channels` floats). On
+// return the buffer's central coreRegion holds the final composite.
+// Handles single- and multi-pass stacks; used by the GUI preview.
+void renderStackOnCrop(float* pixels, const RenderRegion& coreRegion,
+                       int channels, const GrainStack& stack,
+                       int tileSize = 256, int threads = 0);
+
 // Applies the stack in place to an in-memory region of encoded
 // working-space pixels (interleaved `channels` floats). Region coordinates
 // are global, so the result is bit-identical to what file export produces

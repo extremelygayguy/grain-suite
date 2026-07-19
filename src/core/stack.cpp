@@ -289,6 +289,8 @@ GrainStack loadStackFromJson(const std::string& jsonText) {
         std::string defaultBlend = layer.type == "halation" ? "screen" : "add";
         layer.blendMode = blendModeFromString(jl.value("blendMode", defaultBlend));
         layer.enabled = jl.value("enabled", true);
+        layer.fromComposite =
+            jl.value("input", std::string("original")) == "composite";
         layer.shadowGrain = jl.value("shadows", 1.0f);
         layer.highlightGrain = jl.value("highlights", 1.0f);
         if (jl.contains("channelGains") && jl["channelGains"].is_array() &&
