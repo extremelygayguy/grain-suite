@@ -1,0 +1,70 @@
+<!-- @dsCard group="Controls" -->
+<style>
+  body { margin: 0; padding: 20px; background: #141416; color: #e4e4e9;
+         font: 12px -apple-system, "SF Pro Text", "Segoe UI", sans-serif; }
+  h2 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em;
+       color: #969ba8; margin: 20px 0 10px; font-weight: 600; }
+  .panel { background: #1c1c1f; border: 1px solid #2c2c31; border-radius: 8px;
+           padding: 12px 14px; max-width: 340px; }
+  .srow { display: flex; align-items: center; gap: 8px; margin: 7px 0; }
+  .srow label { width: 96px; flex: none; color: #c9c9cf; }
+  .track { flex: 1; height: 4px; border-radius: 2px; background: #37373c;
+           position: relative; }
+  .track .fill { position: absolute; left: 0; top: 0; bottom: 0;
+                 background: #6f7480; border-radius: 2px; }
+  .track .knob { position: absolute; top: 50%; width: 14px; height: 14px;
+                 border-radius: 50%; background: #d5d5da; transform: translate(-50%,-50%);
+                 box-shadow: 0 1px 2px rgba(0,0,0,.5); }
+  .spin { width: 52px; flex: none; background: #26262b; border: 1px solid #37373c;
+          border-radius: 4px; padding: 3px 6px; text-align: right;
+          font: 11px "SF Mono", Menlo, monospace; color: #e4e4e9; }
+  .reset { flex: none; width: 20px; height: 20px; border-radius: 4px; border: none;
+           background: transparent; color: #78787d; font-size: 13px; cursor: pointer; }
+  .reset:hover { background: #26262b; color: #e4e4e9; }
+  select, .btn { background: #26262b; color: #e4e4e9; border: 1px solid #37373c;
+                 border-radius: 5px; padding: 4px 10px; font-size: 12px; }
+  .btn.primary { background: #2e4632; border-color: #3c5c42; color: #b6dcbe; }
+  .chk { display: inline-flex; align-items: center; gap: 7px; margin-right: 18px; }
+  .chk .box { width: 14px; height: 14px; border-radius: 3px; border: 1px solid #4a4a50;
+              background: #26262b; }
+  .chk .box.on { background: #4a6fa5; border-color: #5b83bd; position: relative; }
+  .chk .box.on::after { content: "✓"; position: absolute; inset: 0; color: #fff;
+                        font-size: 10px; line-height: 14px; text-align: center; }
+  .swatch { width: 34px; height: 20px; border-radius: 4px; border: 1px solid #4a4a50;
+            display: inline-block; vertical-align: middle; }
+</style>
+
+<h2>Slider row — label · track · 2-decimal spin · ↺ reset</h2>
+<div class="panel">
+  <div class="srow"><label>ISO</label>
+    <div class="track"><div class="fill" style="width:22%"></div><div class="knob" style="left:22%"></div></div>
+    <span class="spin">400</span><button class="reset">↺</button></div>
+  <div class="srow"><label>Grain size (µm)</label>
+    <div class="track"><div class="fill" style="width:45%"></div><div class="knob" style="left:45%"></div></div>
+    <span class="spin">12.50</span><button class="reset">↺</button></div>
+  <div class="srow"><label>Amplitude</label>
+    <div class="track"><div class="fill" style="width:33%"></div><div class="knob" style="left:33%"></div></div>
+    <span class="spin">1.00</span><button class="reset">↺</button></div>
+  <div class="srow"><label>Shadow grain</label>
+    <div class="track"><div class="fill" style="width:80%"></div><div class="knob" style="left:80%"></div></div>
+    <span class="spin">0.80</span><button class="reset">↺</button></div>
+</div>
+
+<h2>Dropdowns, buttons, checks, color well</h2>
+<div class="panel" style="display:flex; flex-wrap:wrap; gap:10px; align-items:center">
+  <select><option>crystal</option></select>
+  <select><option>input: composite</option></select>
+  <button class="btn">+ Add Layer</button>
+  <button class="btn primary">Export…</button>
+  <span class="chk"><span class="box on"></span>R</span>
+  <span class="chk"><span class="box on"></span>G</span>
+  <span class="chk"><span class="box"></span>B</span>
+  <span class="swatch" style="background:#d8b06a"></span>
+</div>
+
+<h2>Preview status — traffic light</h2>
+<div class="panel" style="display:flex; flex-direction:column; gap:8px; font-size:11px">
+  <div><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#58b368;margin-right:8px"></span>Preview: pixel-perfect · 100%</div>
+  <div><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#e8a33d;margin-right:8px"></span>Refining preview…</div>
+  <div><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#e05252;margin-right:8px"></span>Preview disabled — layer uses unsupported zoom</div>
+</div>

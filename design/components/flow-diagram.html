@@ -1,0 +1,70 @@
+<!-- @dsCard group="Signal Flow" -->
+<style>
+  body { margin: 0; padding: 20px; background: #141416; color: #e4e4e9;
+         font: 12px -apple-system, "SF Pro Text", "Segoe UI", sans-serif; }
+  h2 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em;
+       color: #969ba8; margin: 0 0 10px; font-weight: 600; }
+  .note { font-size: 11px; color: #78787d; margin-top: 10px; max-width: 380px; }
+</style>
+<h2>Signal Flow — the diagram IS the stack</h2>
+<svg width="400" height="430" viewBox="0 0 400 430" font-family="-apple-system,'SF Pro Text',sans-serif">
+  <defs>
+    <g id="dot-on"><circle r="4.5" fill="#78c88c" stroke="#141418" stroke-width="1"/></g>
+    <g id="dot-off"><circle r="4.5" fill="#505056" stroke="#141418" stroke-width="1"/></g>
+  </defs>
+  <!-- source -->
+  <line x1="200" y1="34" x2="200" y2="62" stroke="#78af82" stroke-width="2"/>
+  <rect x="140" y="10" width="120" height="24" rx="5" fill="#26262b" stroke="#78af82" stroke-width="1.6"/>
+  <text x="200" y="26" fill="#e4e4e9" font-size="11.5" text-anchor="middle">source image</text>
+
+  <!-- inline layer (selected) -->
+  <rect x="130" y="62" width="140" height="26" rx="5" fill="#2e323e" stroke="#82b4ff" stroke-width="2"/>
+  <use href="#dot-on" x="143" y="75"/>
+  <text x="207" y="79" fill="#e4e4e9" font-size="11.5" text-anchor="middle">crystal grain</text>
+  <line x1="200" y1="88" x2="200" y2="122" stroke="#969ba8" stroke-width="2"/>
+
+  <!-- tap branch: halation -->
+  <path d="M200 100 C 250 100 260 108 300 112" stroke="#dca55a" stroke-width="1.8" fill="none"/>
+  <rect x="280" y="102" width="96" height="24" rx="5" fill="#26262b" stroke="#dca55a" stroke-width="1.6"/>
+  <use href="#dot-on" x="292" y="114"/>
+  <text x="334" y="118" fill="#e4e4e9" font-size="11" text-anchor="middle">halation</text>
+  <path d="M328 126 C 328 148 240 152 204 154" stroke="#dca55a" stroke-width="1.8" fill="none"/>
+  <circle cx="200" cy="155" r="6" fill="none" stroke="#dca55a" stroke-width="1.6"/>
+  <text x="200" y="159" fill="#dca55a" font-size="9" text-anchor="middle">+</text>
+
+  <!-- disabled inline layer -->
+  <line x1="200" y1="161" x2="200" y2="182" stroke="#969ba8" stroke-width="2"/>
+  <rect x="130" y="182" width="140" height="26" rx="5" fill="#26262b" stroke="#4c4c52" stroke-width="1.6"/>
+  <use href="#dot-off" x="143" y="195"/>
+  <text x="207" y="199" fill="#78787d" font-size="11.5" text-anchor="middle">spectral grain</text>
+  <line x1="200" y1="208" x2="200" y2="238" stroke="#969ba8" stroke-width="2"/>
+
+  <!-- checkpoint: input composite -->
+  <rect x="120" y="238" width="160" height="26" rx="5" fill="#26262b" stroke="#78a0eb" stroke-width="2"/>
+  <use href="#dot-on" x="133" y="251"/>
+  <text x="207" y="255" fill="#e4e4e9" font-size="11.5" text-anchor="middle">ink stipple · composite</text>
+
+  <!-- blend-if gate diamond on output -->
+  <line x1="200" y1="264" x2="200" y2="292" stroke="#969ba8" stroke-width="2"/>
+  <g transform="translate(200,292)">
+    <rect x="-7" y="-7" width="14" height="14" transform="rotate(45)" fill="#1e2e2e" stroke="#5ac8c8" stroke-width="1.4"/>
+  </g>
+  <text x="216" y="296" fill="#5ac8c8" font-size="9.5">blend if</text>
+  <line x1="200" y1="299" x2="200" y2="330" stroke="#969ba8" stroke-width="2"/>
+
+  <!-- adjustment layer -->
+  <rect x="130" y="330" width="140" height="26" rx="5" fill="#26262b" stroke="#be8cc8" stroke-width="1.6"/>
+  <use href="#dot-on" x="143" y="343"/>
+  <text x="207" y="347" fill="#e4e4e9" font-size="11.5" text-anchor="middle">b&amp;w mixer</text>
+  <line x1="200" y1="356" x2="200" y2="384" stroke="#969ba8" stroke-width="2"/>
+
+  <!-- output -->
+  <rect x="152" y="384" width="96" height="24" rx="5" fill="#26262b" stroke="#c8826e" stroke-width="1.6"/>
+  <text x="200" y="400" fill="#e4e4e9" font-size="11.5" text-anchor="middle">output</text>
+
+  <!-- drag insertion marker -->
+  <line x1="120" y1="222" x2="280" y2="222" stroke="#82b4ff" stroke-width="2.4" stroke-dasharray="4 3"/>
+</svg>
+<div class="note">Click box → select (settings open below) · drag → reorder with insertion
+marker · dot → enable toggle · diamond → Blend If gate active · amber branch →
+tap layer summed back · blue checkpoint → input: composite restarts the rail.</div>

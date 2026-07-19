@@ -1,0 +1,61 @@
+<!-- @dsCard group="Tone Tools" -->
+<style>
+  body { margin: 0; padding: 20px; background: #141416; color: #e4e4e9;
+         font: 12px -apple-system, "SF Pro Text", "Segoe UI", sans-serif; }
+  h2 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em;
+       color: #969ba8; margin: 20px 0 10px; font-weight: 600; }
+  .tabs { display: flex; gap: 4px; margin-bottom: 6px; }
+  .tab { padding: 3px 12px; border-radius: 4px; font-size: 11px; color: #9a9aa0;
+         background: #202024; border: 1px solid #2c2c31; }
+  .tab.on { color: #e4e4e9; background: #2e323e; border-color: #4a4a52; }
+  .tab.r { color: #eb5a50; } .tab.g { color: #6ed26e; } .tab.b { color: #6e8cf5; }
+</style>
+
+<h2>Levels — histogram well, tri handles, output squares</h2>
+<div class="tabs"><span class="tab on">RGB</span><span class="tab r">R</span><span class="tab g">G</span><span class="tab b">B</span></div>
+<svg width="360" height="150" viewBox="0 0 360 150">
+  <rect x="0" y="0" width="360" height="118" fill="#1c1c1f"/>
+  <g stroke="#37373c" stroke-width="1">
+    <line x1="90" y1="0" x2="90" y2="118"/><line x1="180" y1="0" x2="180" y2="118"/><line x1="270" y1="0" x2="270" y2="118"/>
+  </g>
+  <path d="M0 118 L20 108 40 78 60 44 80 30 100 40 120 60 140 72 160 64 180 52 200 58 220 74 240 88 260 96 280 88 300 74 320 92 340 108 360 116 360 118 Z"
+        fill="#aaaaaf" opacity="0.55"/>
+  <path d="M0 118 L20 108 40 78 60 44 80 30 100 40 120 60 140 72 160 64 180 52 200 58 220 74 240 88 260 96 280 88 300 74 320 92 340 108 360 116"
+        fill="none" stroke="#c9c9cf" stroke-width="1"/>
+  <!-- input handles -->
+  <path d="M28 120 l7 12 -14 0 Z" fill="#141414" stroke="#e6e6eb" stroke-width="1"/>
+  <path d="M180 120 l7 12 -14 0 Z" fill="#78787d" stroke="#e6e6eb" stroke-width="1"/>
+  <path d="M332 120 l7 12 -14 0 Z" fill="#f5f5f5" stroke="#e6e6eb" stroke-width="1"/>
+  <!-- output squares -->
+  <rect x="6" y="138" width="10" height="10" fill="#141414" stroke="#e6e6eb"/>
+  <rect x="344" y="138" width="10" height="10" fill="#f5f5f5" stroke="#e6e6eb"/>
+</svg>
+
+<h2>Curve — PCHIP with histogram backdrop</h2>
+<div class="tabs"><span class="tab on">Luma</span><span class="tab">RGB</span><span class="tab r">R</span><span class="tab g">G</span><span class="tab b">B</span></div>
+<svg width="360" height="200" viewBox="0 0 360 200">
+  <rect width="360" height="200" fill="#1c1c1f"/>
+  <g stroke="#37373c" stroke-width="1">
+    <line x1="90" y1="0" x2="90" y2="200"/><line x1="180" y1="0" x2="180" y2="200"/><line x1="270" y1="0" x2="270" y2="200"/>
+    <line x1="0" y1="50" x2="360" y2="50"/><line x1="0" y1="100" x2="360" y2="100"/><line x1="0" y1="150" x2="360" y2="150"/>
+  </g>
+  <path d="M0 200 L30 180 60 130 90 90 120 105 150 125 180 110 210 120 240 145 270 160 300 150 330 175 360 195 360 200 Z" fill="#aaaaaf" opacity="0.28"/>
+  <line x1="0" y1="200" x2="360" y2="0" stroke="#5a5a5f" stroke-dasharray="4 4"/>
+  <path d="M0 200 C 60 190 90 168 140 128 S 300 40 360 0" fill="none" stroke="#e8e8ed" stroke-width="1.6"/>
+  <circle cx="0" cy="200" r="4" fill="#232326" stroke="#f0f0f5"/>
+  <circle cx="140" cy="128" r="4" fill="#f0f0f5" stroke="#f0f0f5"/>
+  <circle cx="360" cy="0" r="4" fill="#232326" stroke="#f0f0f5"/>
+</svg>
+
+<h2>Blend If — gradient strip, split handles, double-click resets</h2>
+<svg width="360" height="70" viewBox="0 0 360 70">
+  <text x="0" y="12" fill="#9a9aa0" font-size="11" font-family="-apple-system,sans-serif">This layer</text>
+  <defs><linearGradient id="bw"><stop offset="0" stop-color="#000"/><stop offset="1" stop-color="#fff"/></linearGradient></defs>
+  <rect x="0" y="18" width="360" height="14" fill="url(#bw)" stroke="#37373c"/>
+  <line x1="58" y1="18" x2="58" y2="32" stroke="#78c88c" stroke-width="2"/>
+  <line x1="84" y1="18" x2="84" y2="32" stroke="#78c88c" stroke-width="2" opacity="0.45"/>
+  <path d="M58 34 l5 8 -10 0 Z" fill="#1e1e21" stroke="#dcdce1"/>
+  <path d="M84 34 l5 8 -10 0 Z" fill="#eaeaef" stroke="#dcdce1"/>
+  <path d="M312 34 l5 8 -10 0 Z" fill="#eaeaef" stroke="#dcdce1"/>
+  <text x="0" y="62" fill="#78787d" font-size="10" font-family="-apple-system,sans-serif">Split feather pair 58 / 84 — linear ramp between</text>
+</svg>
