@@ -22,7 +22,13 @@
 
 namespace grain {
 
-enum class InkColorMode { Fixed, Image, Buckets };
+// Primaries runs the entire chain per RGB channel with independent noise —
+// the true mechanism behind the Photoshop stack's colored stipples:
+// Hard Mix thresholds each channel to 0/1, so every dot lands on a corner
+// of the RGB cube (R/G/B/C/M/Y/black/white) and the local dot mixture
+// reconstructs the image color, dither-style. Per-channel dot growth gives
+// the fringed secondary/tertiary edges.
+enum class InkColorMode { Fixed, Image, Primaries };
 
 // Seed noise for the Hard-Mix threshold — the genesis of the dots. White is
 // the PS Add Noise look; blue spreads dots evenly (FM-screening character);
@@ -40,8 +46,6 @@ struct InkStippleParams {
     float rippleScale = 9.0f;  // displacement wavelength, px
     float sharpen = 0.4f;      // unsharp amount, 0..2
     InkColorMode inkMode = InkColorMode::Fixed;
-    int buckets = 6;               // Buckets ink mode
-    float bucketSaturation = 0.5f;
     float ink[3] = {0.06f, 0.05f, 0.045f};
     float paper[3] = {0.97f, 0.96f, 0.93f};
     bool overpaint = false; // ink over the photo instead of paper
@@ -60,6 +64,7 @@ public:
                 float* out) const override;
 
 private:
+    void renderPrimaries(const RenderRegion& r, float* out) const;
     InkStippleParams p_;
 };
 

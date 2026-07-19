@@ -1,6 +1,7 @@
 #include "grain/ink_stipple.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <stdexcept>
 #include <vector>
@@ -70,7 +71,8 @@ void hsvToRgbLocal(const float* hsv, float* rgb) {
 InkColorMode inkColorModeFromString(const std::string& s) {
     if (s == "fixed") return InkColorMode::Fixed;
     if (s == "image") return InkColorMode::Image;
-    if (s == "buckets") return InkColorMode::Buckets;
+    if (s == "primaries") return InkColorMode::Primaries;
+    if (s == "buckets") return InkColorMode::Primaries; // legacy alias
     throw std::runtime_error("unknown inkMode: " + s);
 }
 
@@ -91,8 +93,6 @@ InkStipple::InkStipple(InkStippleParams p) : p_(std::move(p)) {
     p_.rippleAmount = std::clamp(p_.rippleAmount, 0.0f, 8.0f);
     p_.rippleScale = std::clamp(p_.rippleScale, 2.0f, 64.0f);
     p_.sharpen = std::clamp(p_.sharpen, 0.0f, 2.0f);
-    p_.buckets = std::clamp(p_.buckets, 3, 12);
-    p_.bucketSaturation = std::clamp(p_.bucketSaturation, 0.0f, 1.0f);
 }
 
 int InkStipple::lumaMarginFor(int64_t /*imageWidth*/) const {
@@ -111,6 +111,10 @@ void InkStipple::render(const RenderRegion& r, const float* lumaEnc,
     const float* ctx = r.colorCtx;
     if (!ctx || m <= 0) {
         std::fill(out, out + static_cast<size_t>(w) * h * 3, 0.0f);
+        return;
+    }
+    if (p_.inkMode == InkColorMode::Primaries) {
+        renderPrimaries(r, out);
         return;
     }
     const int P = w + 2 * m, Q = h + 2 * m; // padded plane dims
@@ -278,23 +282,202 @@ void InkStipple::render(const RenderRegion& r, const float* lumaEnc,
             const float* img = ctx + ((static_cast<size_t>(y) + m) * stride +
                                       static_cast<size_t>(x) + m) * 3;
             float ink[3] = {p_.ink[0], p_.ink[1], p_.ink[2]};
-            if (p_.inkMode != InkColorMode::Fixed) {
+            if (p_.inkMode == InkColorMode::Image) {
                 ink[0] = img[0];
                 ink[1] = img[1];
                 ink[2] = img[2];
-                if (p_.inkMode == InkColorMode::Buckets) {
-                    float hsv[3];
-                    rgbToHsvLocal(ink, hsv);
-                    float nb2 = static_cast<float>(p_.buckets);
-                    hsv[0] = std::fmod(std::floor(hsv[0] * nb2 + 0.5f) / nb2, 1.0f);
-                    hsv[1] = hsv[1] + (1.0f - hsv[1]) * p_.bucketSaturation;
-                    hsvToRgbLocal(hsv, ink);
-                }
             }
             size_t o = (static_cast<size_t>(y) * w + x) * 3;
             for (int c = 0; c < 3; ++c) {
                 float paper = p_.overpaint ? img[c] : p_.paper[c];
                 float canvas = paper + (ink[c] - paper) * v;
+                out[o + c] = canvas - img[c];
+            }
+        }
+    }
+}
+
+// Primaries: the full chain runs once per RGB channel with independent
+// noise. Per-channel Hard Mix posterizes every pixel to an RGB-cube corner
+// (R/G/B/C/M/Y/black/white); per-channel Minimum growth overlaps the three
+// dot fields, fringing edges with secondaries — the local mixture of pure
+// colors reconstructs the image, dither-style.
+void InkStipple::renderPrimaries(const RenderRegion& r, float* out) const {
+    const int w = r.width, h = r.height;
+    const int m = r.lumaMargin;
+    const int stride = r.lumaStride;
+    const float* ctx = r.colorCtx;
+    const int P = w + 2 * m, Q = h + 2 * m;
+
+    float sigma = p_.blurRadius * 0.5f;
+    int K = std::max(1, static_cast<int>(std::ceil(3.0f * sigma)));
+    std::vector<float> kernel(static_cast<size_t>(K) + 1);
+    float ksum = 0.0f;
+    for (int i = 0; i <= K; ++i) {
+        kernel[static_cast<size_t>(i)] =
+            std::exp(-0.5f * i * i / (sigma * sigma));
+        ksum += kernel[static_cast<size_t>(i)] * (i == 0 ? 1.0f : 2.0f);
+    }
+    for (float& k : kernel) k /= ksum;
+
+    auto seedNoiseCh = [&](int64_t gx, int64_t gy, int c) -> float {
+        uint64_t s0 = 131 + static_cast<uint64_t>(c); // independent streams
+        switch (p_.noiseType) {
+        case StippleNoise::White:
+            return u01(hashCoords(p_.seed, gx, gy, s0)) - 0.5f;
+        case StippleNoise::Blue: {
+            float cv = u01(hashCoords(p_.seed, gx, gy, s0));
+            float nb = 0.0f;
+            for (int dy = -1; dy <= 1; ++dy)
+                for (int dx = -1; dx <= 1; ++dx)
+                    nb += u01(hashCoords(p_.seed, gx + dx, gy + dy, s0));
+            return (cv - nb / 9.0f) * 1.35f;
+        }
+        case StippleNoise::Pink: {
+            float sc = p_.noiseScale;
+            uint64_t b = 400 + static_cast<uint64_t>(c) * 10;
+            float v = latticeNoise(p_.seed, b + 1, gx / (4.0f * sc), gy / (4.0f * sc)) +
+                      0.5f * latticeNoise(p_.seed, b + 2, gx / (2.0f * sc), gy / (2.0f * sc)) +
+                      0.25f * latticeNoise(p_.seed, b + 3, gx / sc, gy / sc);
+            return v * 0.45f;
+        }
+        case StippleNoise::Value:
+            return latticeNoise(p_.seed, 440 + static_cast<uint64_t>(c),
+                                gx / p_.noiseScale, gy / p_.noiseScale) * 0.5f;
+        }
+        return 0.0f;
+    };
+
+    std::vector<float> hpass(static_cast<size_t>(P) * Q);
+    std::vector<float> blurred(static_cast<size_t>(P) * Q);
+    std::vector<float> inkMask(static_cast<size_t>(P) * Q);
+    std::array<std::vector<float>, 3> grown;
+    int mr = static_cast<int>(std::ceil(p_.minRadius));
+
+    for (int c = 0; c < 3; ++c) {
+        // blur channel c
+        for (int y = 0; y < Q; ++y) {
+            const float* crow = ctx + static_cast<size_t>(y) * stride * 3;
+            float* hrow = hpass.data() + static_cast<size_t>(y) * P;
+            for (int x = 0; x < P; ++x) {
+                float acc = kernel[0] * crow[static_cast<size_t>(x) * 3 + c];
+                for (int i = 1; i <= K; ++i)
+                    acc += kernel[static_cast<size_t>(i)] *
+                           (crow[static_cast<size_t>(std::max(x - i, 0)) * 3 + c] +
+                            crow[static_cast<size_t>(std::min(x + i, P - 1)) * 3 + c]);
+                hrow[x] = acc;
+            }
+        }
+        for (int y = 0; y < Q; ++y)
+            for (int x = 0; x < P; ++x) {
+                float acc = kernel[0] * hpass[static_cast<size_t>(y) * P + x];
+                for (int i = 1; i <= K; ++i)
+                    acc += kernel[static_cast<size_t>(i)] *
+                           (hpass[static_cast<size_t>(std::max(y - i, 0)) * P + x] +
+                            hpass[static_cast<size_t>(std::min(y + i, Q - 1)) * P + x]);
+                blurred[static_cast<size_t>(y) * P + x] = acc;
+            }
+        // lift + independent noise + threshold
+        for (int y = 0; y < Q; ++y) {
+            int64_t gy = r.y0 - m + y;
+            for (int x = 0; x < P; ++x) {
+                int64_t gx = r.x0 - m + x;
+                float tone = p_.lift +
+                             blurred[static_cast<size_t>(y) * P + x] *
+                                 (1.0f - p_.lift);
+                float n = seedNoiseCh(gx, gy, c) * p_.noiseAmount;
+                inkMask[static_cast<size_t>(y) * P + x] =
+                    tone + n < 0.5f ? 1.0f : 0.0f;
+            }
+        }
+        // per-channel dot growth
+        grown[static_cast<size_t>(c)] = inkMask;
+        if (mr > 0) {
+            std::vector<float>& g = grown[static_cast<size_t>(c)];
+            for (int y = 0; y < Q; ++y)
+                for (int x = 0; x < P; ++x) {
+                    float best = 0.0f;
+                    for (int dy = -mr; dy <= mr && best < 1.0f; ++dy) {
+                        int yy = std::clamp(y + dy, 0, Q - 1);
+                        for (int dx = -mr; dx <= mr; ++dx) {
+                            if (static_cast<float>(dx * dx + dy * dy) >
+                                p_.minRadius * p_.minRadius)
+                                continue;
+                            int xx = std::clamp(x + dx, 0, P - 1);
+                            if (inkMask[static_cast<size_t>(yy) * P + xx] > 0.5f) {
+                                best = 1.0f;
+                                break;
+                            }
+                        }
+                    }
+                    g[static_cast<size_t>(y) * P + x] = best;
+                }
+        }
+    }
+
+    // Shared ripple displacement (the composite is displaced as one), then
+    // per-channel sharpen and corner compositing.
+    std::array<std::vector<float>, 3> rippled;
+    for (auto& v : rippled)
+        v.resize(static_cast<size_t>(w + 2) * (h + 2));
+    auto sampleGrown = [&](const std::vector<float>& g, double gxp,
+                           double gyp) {
+        double gi = std::floor(gxp), gj = std::floor(gyp);
+        float tx = static_cast<float>(gxp - gi);
+        float ty = static_cast<float>(gyp - gj);
+        int x0i = std::clamp(
+            static_cast<int>(gi - static_cast<double>(r.x0 - m)), 0, P - 1);
+        int y0i = std::clamp(
+            static_cast<int>(gj - static_cast<double>(r.y0 - m)), 0, Q - 1);
+        int x1i = std::min(x0i + 1, P - 1), y1i = std::min(y0i + 1, Q - 1);
+        float a = g[static_cast<size_t>(y0i) * P + x0i];
+        float b = g[static_cast<size_t>(y0i) * P + x1i];
+        float cc = g[static_cast<size_t>(y1i) * P + x0i];
+        float d = g[static_cast<size_t>(y1i) * P + x1i];
+        return (a + (b - a) * tx) +
+               ((cc + (d - cc) * tx) - (a + (b - a) * tx)) * ty;
+    };
+    for (int y = -1; y <= h; ++y) {
+        int64_t gy = r.y0 + y;
+        for (int x = -1; x <= w; ++x) {
+            int64_t gx = r.x0 + x;
+            float dx = 0.0f, dy = 0.0f;
+            if (p_.rippleAmount > 0.0f) {
+                dx = p_.rippleAmount *
+                     latticeNoise(p_.seed, 71, gx / p_.rippleScale,
+                                  gy / p_.rippleScale);
+                dy = p_.rippleAmount *
+                     latticeNoise(p_.seed, 72, gx / p_.rippleScale,
+                                  gy / p_.rippleScale);
+            }
+            for (int c = 0; c < 3; ++c)
+                rippled[static_cast<size_t>(c)]
+                       [static_cast<size_t>(y + 1) * (w + 2) + (x + 1)] =
+                    sampleGrown(grown[static_cast<size_t>(c)],
+                                static_cast<double>(gx) + dx,
+                                static_cast<double>(gy) + dy);
+        }
+    }
+
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const float* img = ctx + ((static_cast<size_t>(y) + m) * stride +
+                                      static_cast<size_t>(x) + m) * 3;
+            size_t o = (static_cast<size_t>(y) * w + x) * 3;
+            for (int c = 0; c < 3; ++c) {
+                const std::vector<float>& rp = rippled[static_cast<size_t>(c)];
+                float v = rp[static_cast<size_t>(y + 1) * (w + 2) + (x + 1)];
+                if (p_.sharpen > 0.0f) {
+                    float nb = 0.0f;
+                    for (int dy = -1; dy <= 1; ++dy)
+                        for (int dx = -1; dx <= 1; ++dx)
+                            nb += rp[static_cast<size_t>(y + 1 + dy) * (w + 2) +
+                                     (x + 1 + dx)];
+                    nb /= 9.0f;
+                    v = std::clamp(v + p_.sharpen * (v - nb), 0.0f, 1.0f);
+                }
+                float paper = p_.overpaint ? img[c] : p_.paper[c];
+                float canvas = paper + (p_.ink[c] - paper) * v;
                 out[o + c] = canvas - img[c];
             }
         }

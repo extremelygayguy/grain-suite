@@ -499,6 +499,53 @@ void testChainedRouting() {
     CHECK(match);
 }
 
+void testInkPrimaries() {
+    // Primaries mode with black ink / white paper and no soft stages must
+    // posterize every pixel to an RGB-cube corner (each channel exactly 0
+    // or 1) — the Photoshop non-mono-noise + Hard Mix mechanism. The
+    // neutral gradient must still yield plenty of pure COLOR corners
+    // (channels split by independent noise), and tiling must not matter.
+    const char* js = R"({"grainLayers": [
+        {"type": "inkStipple",
+         "parameters": {"blurRadius": 1, "lift": 0.2, "minRadius": 0,
+                        "rippleAmount": 0, "sharpen": 0,
+                        "inkMode": "primaries",
+                        "ink": [0, 0, 0], "paper": [1, 1, 1], "seed": 9},
+         "opacity": 1.0, "blendMode": "add"}
+    ]})";
+    auto run = [&](int tile) {
+        GrainStack stack = loadStackFromJson(js);
+        MemReader reader(200, 160, 3);
+        MemWriter writer;
+        writer.rowVals = 200 * 3;
+        ColorManager cm({}, 3);
+        PipelineOptions opt;
+        opt.tileSize = tile;
+        opt.threads = 2;
+        applyGrain(reader, writer, stack, cm, opt);
+        return writer.data;
+    };
+    std::vector<float> a = run(64);
+    CHECK(a == run(512)); // tile-invariant
+
+    int offCorner = 0, colored = 0;
+    for (int y = 0; y < 160; ++y)
+        for (int x = 0; x < 200; ++x) {
+            float px[3];
+            int ones = 0;
+            bool corner = true;
+            for (int c = 0; c < 3; ++c) {
+                px[c] = a[(static_cast<size_t>(y) * 200 + x) * 3 + c];
+                if (px[c] > 0.999f) ++ones;
+                else if (px[c] >= 0.001f) corner = false;
+            }
+            if (!corner) ++offCorner;
+            else if (ones == 1 || ones == 2) ++colored; // R/G/B/C/M/Y
+        }
+    CHECK(offCorner == 0);   // every pixel is a cube corner
+    CHECK(colored > 2000);   // independent channel noise makes real color
+}
+
 void testBwMixer() {
     // Pure red at reds weight w -> gray = w exactly (PS decomposition).
     GrainStack stack = loadStackFromJson(R"({"grainLayers": [
@@ -697,6 +744,7 @@ int main() {
     testLayerResponseControls();
     testPointillistStipple();
     testInkStipple();
+    testInkPrimaries();
     testChainedRouting();
     testBwMixer();
     testHalationGlow();

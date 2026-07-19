@@ -169,9 +169,6 @@ std::shared_ptr<const GrainModel> makeInkStipple(const json& params) {
     p.sharpen = params.value("sharpen", p.sharpen);
     if (params.contains("inkMode"))
         p.inkMode = inkColorModeFromString(params["inkMode"].get<std::string>());
-    p.buckets = params.value("buckets", p.buckets);
-    if (params.contains("bucketSaturation"))
-        p.bucketSaturation = pct(params["bucketSaturation"]);
     auto readRgb = [&](const char* key, float* dst) {
         if (params.contains(key) && params[key].is_array() &&
             params[key].size() == 3)

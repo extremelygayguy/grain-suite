@@ -1,0 +1,25 @@
+{
+  "name": "Primary-color stipple (per-channel Hard Mix)",
+  "version": "1.0",
+  "notes": "The true Photoshop mechanism: independent RGB noise + per-channel Hard Mix posterizes every dot to a pure RGB-cube color; the dot mixture reconstructs the image. Pair with a blackWhite layer to wash or crush individual hues.",
+  "grainLayers": [
+    {
+      "type": "inkStipple",
+      "parameters": {
+        "blurRadius": 3,
+        "lift": 0.3,
+        "noiseAmount": 1.0,
+        "minRadius": 1.5,
+        "rippleAmount": 2.5,
+        "rippleScale": 9,
+        "sharpen": 0.4,
+        "inkMode": "primaries",
+        "ink": [0, 0, 0],
+        "paper": [1, 1, 1],
+        "seed": 909
+      },
+      "opacity": 1.0,
+      "blendMode": "add"
+    }
+  ]
+}

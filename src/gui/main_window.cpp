@@ -1046,7 +1046,12 @@ void MainWindow::rebuildEditor() {
         };
         auto* inkModeCombo = new QComboBox;
         inkModeCombo->addItems({QStringLiteral("fixed"), QStringLiteral("image"),
-                                QStringLiteral("buckets")});
+                                QStringLiteral("primaries")});
+        inkModeCombo->setToolTip(QStringLiteral(
+            "primaries: per-channel Hard Mix — every dot lands on a pure "
+            "RGB-cube color (R/G/B/C/M/Y/black/white) and the dot mixture "
+            "reconstructs the image, like the Photoshop stack with "
+            "non-monochromatic noise."));
         inkModeCombo->setCurrentText(svalInk("inkMode", "fixed"));
         connect(inkModeCombo, &QComboBox::currentTextChanged, this,
                 [this, &l](const QString& s) {
@@ -1055,15 +1060,6 @@ void MainWindow::rebuildEditor() {
                     rebuildEditor();
                 });
         form->addRow(QStringLiteral("Ink color mode"), inkModeCombo);
-        if (svalInk("inkMode", "fixed") == QStringLiteral("buckets")) {
-            form->addRow(QStringLiteral("Hue buckets"),
-                         sliderRow(3, 12, 0, pval(l.params, "buckets", 6), 6,
-                                   set("buckets")));
-            form->addRow(QStringLiteral("Bucket saturation"),
-                         sliderRow(0, 1, 2,
-                                   pval(l.params, "bucketSaturation", 0.5),
-                                   0.5, set("bucketSaturation")));
-        }
         auto inkColorBtn = [this, &l](const char* key, double dr, double dg,
                                       double db) {
             auto* btn = new QPushButton;
