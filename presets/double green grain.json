@@ -1,0 +1,49 @@
+{
+  "grainLayers": [
+    {
+      "blendMode": "overlay",
+      "enabled": true,
+      "opacity": 0.73,
+      "parameters": {
+        "amplitude": 3.0,
+        "colorSaturation": 0.61,
+        "iso": 6400.0,
+        "seed": 201776,
+        "stockProfile": "kodakPortra400"
+      },
+      "type": "filmGrain"
+    },
+    {
+      "blendMode": "original image",
+      "enabled": false,
+      "opacity": 1.0,
+      "parameters": {
+        "density": 0.95,
+        "discSizeMax": 8.0,
+        "discSizeMin": 1.0,
+        "seed": 859368
+      },
+      "type": "stochastic"
+    },
+    {
+      "blendMode": "add",
+      "channelGains": [
+        0.0,
+        1.61,
+        1.5
+      ],
+      "enabled": true,
+      "highlights": 0.0,
+      "opacity": 0.7,
+      "parameters": {
+        "filling": 0.5,
+        "grainSize": 2.1,
+        "layers": 6,
+        "seed": 823413
+      },
+      "type": "crystal"
+    }
+  ],
+  "name": "Grain Studio session",
+  "version": "1.0"
+}

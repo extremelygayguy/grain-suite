@@ -1681,8 +1681,13 @@ void MainWindow::exportImage() {
     auto* form = new QFormLayout(&dlg);
 
     QFileInfo src(doc_->path());
-    QString defaultPath =
-        src.dir().filePath(src.completeBaseName() + QStringLiteral("_grain.tif"));
+    // Default to the directory of the previous export when there is one.
+    QString lastDir = QSettings().value(QStringLiteral("lastExportDir")).toString();
+    QDir defaultDir = (!lastDir.isEmpty() && QDir(lastDir).exists())
+                          ? QDir(lastDir)
+                          : src.dir();
+    QString defaultPath = defaultDir.filePath(src.completeBaseName() +
+                                              QStringLiteral("_grain.tif"));
     auto* pathEdit = new QLineEdit(defaultPath);
     pathEdit->setMinimumWidth(380);
     auto* browse = new QPushButton(QStringLiteral("Browse…"));
@@ -1708,10 +1713,15 @@ void MainWindow::exportImage() {
     auto* comp = new QComboBox;
     comp->addItems({QStringLiteral("zip"), QStringLiteral("lzw"), QStringLiteral("none")});
     auto* plate = new QCheckBox(QStringLiteral("Also export grain plate"));
+    auto* openAfter = new QCheckBox(
+        QStringLiteral("Open in default app when done"));
+    openAfter->setChecked(
+        QSettings().value(QStringLiteral("openAfterExport"), true).toBool());
     form->addRow(QStringLiteral("Bit depth"), depth);
     form->addRow(QStringLiteral("DPI"), dpi);
     form->addRow(QStringLiteral("TIFF compression"), comp);
     form->addRow(plate);
+    form->addRow(openAfter);
     auto* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
     connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
@@ -1721,6 +1731,11 @@ void MainWindow::exportImage() {
     QString path = pathEdit->text().trimmed();
     if (path.isEmpty()) return;
     if (QFileInfo(path).suffix().isEmpty()) path += QStringLiteral(".tif");
+    QSettings().setValue(QStringLiteral("lastExportDir"),
+                         QFileInfo(path).absolutePath());
+    QSettings().setValue(QStringLiteral("openAfterExport"),
+                         openAfter->isChecked());
+    const bool openWhenDone = openAfter->isChecked();
     if (QFileInfo::exists(path) &&
         QMessageBox::question(this, QStringLiteral("Export"),
                               QStringLiteral("%1 already exists. Overwrite?")
@@ -1743,7 +1758,7 @@ void MainWindow::exportImage() {
     auto stack = stack_;
     auto doc = doc_;
     busyThreads_.fetch_add(1);
-    std::thread([this, doc, stack, path, wopt, wantPlate] {
+    std::thread([this, doc, stack, path, wopt, wantPlate, openWhenDone] {
         QString err;
         try {
             // Re-stream from disk through the out-of-core pipeline: exports
@@ -1778,22 +1793,34 @@ void MainWindow::exportImage() {
         }
         QMetaObject::invokeMethod(
             this,
-            [this, err, path] {
+            [this, err, path, openWhenDone] {
                 exporting_.store(false);
                 progress_->setVisible(false);
                 if (err.isEmpty()) {
                     statusBar()->showMessage(
                         QStringLiteral("Exported %1").arg(path), 10000);
-                    QMessageBox done(QMessageBox::Information,
-                                     QStringLiteral("Export complete"), path,
-                                     QMessageBox::Ok, this);
-                    auto* reveal = done.addButton(
-                        QStringLiteral("Show in Finder"),
-                        QMessageBox::ActionRole);
-                    done.exec();
-                    if (done.clickedButton() == reveal)
+                    if (openWhenDone) {
+                        // Straight into the default app; no modal needed.
                         QProcess::startDetached(QStringLiteral("open"),
-                                                {QStringLiteral("-R"), path});
+                                                {path});
+                    } else {
+                        QMessageBox done(QMessageBox::Information,
+                                         QStringLiteral("Export complete"),
+                                         path, QMessageBox::Ok, this);
+                        auto* reveal = done.addButton(
+                            QStringLiteral("Show in Finder"),
+                            QMessageBox::ActionRole);
+                        auto* openBtn = done.addButton(
+                            QStringLiteral("Open"), QMessageBox::ActionRole);
+                        done.exec();
+                        if (done.clickedButton() == reveal)
+                            QProcess::startDetached(
+                                QStringLiteral("open"),
+                                {QStringLiteral("-R"), path});
+                        else if (done.clickedButton() == openBtn)
+                            QProcess::startDetached(QStringLiteral("open"),
+                                                    {path});
+                    }
                 } else {
                     QMessageBox::warning(this, QStringLiteral("Export failed"), err);
                 }
