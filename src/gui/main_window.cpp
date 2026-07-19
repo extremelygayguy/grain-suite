@@ -1742,13 +1742,27 @@ void MainWindow::startRender() {
         }
         // Navigation while a current-revision preview is on screen: the
         // paint remap keeps showing it at the new zoom/pan, so skip the
-        // draft pass and overlay entirely; refine in the background.
+        // draft pass and overlay entirely; refine in the background. Only
+        // valid when that preview actually covers the new view — zooming
+        // out past its extent must draft first to fill the frame.
         if (shownRev_ == stackRev_ && viewport_->hasPreview()) {
-            const uint64_t gen2 = renderGen_.fetch_add(1) + 1;
-            setPreviewLight(PreviewLight::Amber,
-                            QStringLiteral("refining view…"));
-            startAccurateRender(v, gen2, stackRev_);
-            return;
+            const Viewport::View& pv = viewport_->previewView();
+            const int64_t ix = std::min(v.x0 + v.srcW, pv.x0 + pv.srcW) -
+                               std::max(v.x0, pv.x0);
+            const int64_t iy = std::min(v.y0 + v.srcH, pv.y0 + pv.srcH) -
+                               std::max(v.y0, pv.y0);
+            const double inter = ix > 0 && iy > 0
+                                     ? static_cast<double>(ix) *
+                                           static_cast<double>(iy)
+                                     : 0.0;
+            if (inter >= 0.92 * static_cast<double>(v.srcW) *
+                             static_cast<double>(v.srcH)) {
+                const uint64_t gen2 = renderGen_.fetch_add(1) + 1;
+                setPreviewLight(PreviewLight::Amber,
+                                QStringLiteral("refining view…"));
+                startAccurateRender(v, gen2, stackRev_);
+                return;
+            }
         }
     }
     rendering_ = true;

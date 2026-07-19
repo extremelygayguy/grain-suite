@@ -37,6 +37,7 @@ public:
     View currentView() const;
     void setPreview(const QImage& img, const View& v);
     bool hasPreview() const { return !preview_.isNull(); }
+    const View& previewView() const { return previewView_; }
     // Centered status overlay (e.g. "Refining preview…"); empty hides it.
     void setOverlay(const QString& text);
     // Achromatic surround behind the image (grey-card steps) + drop shadow.
