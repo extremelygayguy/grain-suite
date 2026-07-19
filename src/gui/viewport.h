@@ -36,6 +36,7 @@ public:
     double effectiveZoom() const;
     View currentView() const;
     void setPreview(const QImage& img, const View& v);
+    bool hasPreview() const { return !preview_.isNull(); }
     // Centered status overlay (e.g. "Refining preview…"); empty hides it.
     void setOverlay(const QString& text);
     // Achromatic surround behind the image (grey-card steps) + drop shadow.

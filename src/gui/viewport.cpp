@@ -50,27 +50,42 @@ Viewport::View Viewport::currentView() const {
     if (imgW_ <= 0 || imgH_ <= 0 || width() <= 0) return v;
     double ez = effectiveZoom();
     v.zoom = ez;
-    v.step = ez >= 1.0 ? 1 : std::max(1, static_cast<int>(std::floor(1.0 / ez)));
-    // The rendered extent is quantized to the step bucket, not the
-    // continuous zoom: cover the bucket's worst-case widget footprint so
-    // zooming within one bucket yields the *same* View (paintEvent
-    // rescales the existing render) instead of a fresh render+refine.
-    int64_t needW = v.step == 1
-                        ? width()
-                        : static_cast<int64_t>(width()) * (v.step + 1);
-    int64_t needH = v.step == 1
-                        ? height()
-                        : static_cast<int64_t>(height()) * (v.step + 1);
-    v.srcW = std::min<int64_t>(imgW_, needW + v.step);
-    v.srcH = std::min<int64_t>(imgH_, needH + v.step);
+    // Power-of-two decimation buckets: each covers a 2x zoom range, so a
+    // wheel gesture rarely changes the bucket. paintEvent rescales the
+    // existing render for display anywhere inside the bucket.
+    if (ez >= 1.0) {
+        v.step = 1;
+    } else {
+        int raw = std::max(1, static_cast<int>(std::floor(1.0 / ez)));
+        int s = 1;
+        while (s * 2 <= raw) s *= 2;
+        v.step = s;
+    }
+    // Bucket-quantized extent (worst case the widget can need inside this
+    // bucket) plus pan slack: the origin snaps to a coarse grid and the
+    // extent is padded by two grid cells, so pans smaller than a grid cell
+    // yield the *identical* View — no render at all.
+    int64_t gridX = std::max<int64_t>(v.step,
+                                      static_cast<int64_t>(width() / 6) * v.step);
+    int64_t gridY = std::max<int64_t>(v.step,
+                                      static_cast<int64_t>(height() / 6) * v.step);
+    int64_t needW = ez >= 1.0 ? width()
+                              : 2LL * width() * v.step;
+    int64_t needH = ez >= 1.0 ? height()
+                              : 2LL * height() * v.step;
+    v.srcW = std::min<int64_t>(imgW_, needW + 2 * gridX);
+    v.srcH = std::min<int64_t>(imgH_, needH + 2 * gridY);
+    const int64_t maxX0 = std::max<int64_t>(0, imgW_ - v.srcW);
+    const int64_t maxY0 = std::max<int64_t>(0, imgH_ - v.srcH);
     v.x0 = std::clamp<int64_t>(static_cast<int64_t>(centerX_ - v.srcW / 2.0), 0,
-                               std::max<int64_t>(0, imgW_ - v.srcW));
+                               maxX0);
     v.y0 = std::clamp<int64_t>(static_cast<int64_t>(centerY_ - v.srcH / 2.0), 0,
-                               std::max<int64_t>(0, imgH_ - v.srcH));
-    // Align to the decimation grid: drafts land exactly where they are
-    // displayed, and sub-step pans do not change the View at all.
-    v.x0 -= v.x0 % v.step;
-    v.y0 -= v.y0 % v.step;
+                               maxY0);
+    // Snap the origin: coarse grid in the interior (grid is a step
+    // multiple, so decimation rasters stay display-exact); at the image
+    // edges only step-align, or the snap would uncover the edge itself.
+    v.x0 -= (v.x0 > 0 && v.x0 < maxX0) ? v.x0 % gridX : v.x0 % v.step;
+    v.y0 -= (v.y0 > 0 && v.y0 < maxY0) ? v.y0 % gridY : v.y0 % v.step;
     v.outW = static_cast<int>((v.srcW + v.step - 1) / v.step);
     v.outH = static_cast<int>((v.srcH + v.step - 1) / v.step);
     return v;

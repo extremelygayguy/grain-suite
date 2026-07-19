@@ -143,6 +143,7 @@ private:
     // Revision counters: a render only starts when the requested view or
     // the stack actually changed since the last request.
     uint64_t stackRev_ = 1;
+    uint64_t shownRev_ = 0; // stack revision of the preview on screen
     uint64_t lastReqStackRev_ = 0;
     Viewport::View lastReqView_;
 

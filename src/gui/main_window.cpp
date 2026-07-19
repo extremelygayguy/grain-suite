@@ -4,6 +4,9 @@
 
 #include <QApplication>
 #include <QCheckBox>
+#include <cstdio>
+#include <cstdlib>
+
 #include <QActionGroup>
 #include <QColorDialog>
 #include <QComboBox>
@@ -1660,6 +1663,21 @@ void MainWindow::rebuildBaseEditor() {
     baseLayout_->addStretch(1);
 }
 
+namespace {
+// Render telemetry for perf verification: set GRAIN_RENDER_LOG to a file
+// path and every draft/refine the app performs is appended to it.
+void renderLog(const char* what, const Viewport::View& v) {
+    static const char* path = std::getenv("GRAIN_RENDER_LOG");
+    if (!path) return;
+    if (FILE* f = std::fopen(path, "a")) {
+        std::fprintf(f, "%s x0=%lld y0=%lld step=%d out=%dx%d\n", what,
+                     static_cast<long long>(v.x0), static_cast<long long>(v.y0),
+                     v.step, v.outW, v.outH);
+        std::fclose(f);
+    }
+}
+} // namespace
+
 MainWindow::CachedPreview* MainWindow::cacheFind(const Viewport::View& v,
                                                  uint64_t rev) {
     for (CachedPreview& c : previewCache_)
@@ -1705,18 +1723,30 @@ void MainWindow::startRender() {
     if (previewEnabled_) {
         if (CachedPreview* hit = cacheFind(v, stackRev_)) {
             viewport_->setPreview(hit->img, v);
+            shownRev_ = stackRev_;
             if (hit->exact) {
-                renderGen_.fetch_add(1); // cancel any in-flight refine
+                // Deliberately leave any in-flight refine running: it can
+                // no longer steal the display (view-gated below) but its
+                // result still banks into the cache for the next visit.
                 setPreviewLight(PreviewLight::Green,
                                 QStringLiteral("pixel-perfect (cached)"));
                 viewport_->setOverlay({});
                 return;
             }
-            // Cached draft: show instantly, refine in the background.
+            // Cached draft: show instantly, refine quietly.
             const uint64_t gen2 = renderGen_.fetch_add(1) + 1;
             setPreviewLight(PreviewLight::Amber,
                             QStringLiteral("draft (cached) — refining…"));
-            viewport_->setOverlay(QStringLiteral("Refining preview…"));
+            startAccurateRender(v, gen2, stackRev_);
+            return;
+        }
+        // Navigation while a current-revision preview is on screen: the
+        // paint remap keeps showing it at the new zoom/pan, so skip the
+        // draft pass and overlay entirely; refine in the background.
+        if (shownRev_ == stackRev_ && viewport_->hasPreview()) {
+            const uint64_t gen2 = renderGen_.fetch_add(1) + 1;
+            setPreviewLight(PreviewLight::Amber,
+                            QStringLiteral("refining view…"));
             startAccurateRender(v, gen2, stackRev_);
             return;
         }
@@ -1731,6 +1761,7 @@ void MainWindow::startRender() {
     const uint64_t gen = renderGen_.fetch_add(1) + 1;
     busyThreads_.fetch_add(1);
 
+    renderLog("draft", v);
     std::thread([this, doc, stack, v, ch, gen, rev, enabled] {
         // At reduced zoom the grain is generated on the decimated raster
         // (scaled coordinates), a fast preview approximation; at 100%+ the
@@ -1762,6 +1793,7 @@ void MainWindow::startRender() {
                 rendering_ = false;
                 if (gen == renderGen_.load()) {
                     viewport_->setPreview(img, v);
+                    if (enabled) shownRev_ = rev;
                     if (enabled) cacheStore(v, rev, img, v.step == 1);
                     if (!enabled) {
                         setPreviewLight(
@@ -1770,11 +1802,10 @@ void MainWindow::startRender() {
                                            "(Space to enable)"));
                         viewport_->setOverlay({});
                     } else if (v.step > 1) {
-                        // Draft shown; refine to export-exact in background.
+                        // Draft shown; refine to export-exact quietly.
                         setPreviewLight(PreviewLight::Amber,
                                         QStringLiteral("draft — refining…"));
-                        viewport_->setOverlay(
-                            QStringLiteral("Refining preview…"));
+                        viewport_->setOverlay({});
                         startAccurateRender(v, gen, rev);
                     } else {
                         setPreviewLight(PreviewLight::Green,
@@ -1797,6 +1828,7 @@ void MainWindow::startAccurateRender(const Viewport::View& v, uint64_t gen,
     auto doc = doc_;
     auto stack = stack_;
     if (!doc || !stack) return;
+    renderLog("refine", v);
     busyThreads_.fetch_add(1);
 
     std::thread([this, doc, stack, v, gen, rev] {
@@ -1879,8 +1911,13 @@ void MainWindow::startAccurateRender(const Viewport::View& v, uint64_t gen,
                 this,
                 [this, img, v, gen, rev] {
                     cacheStore(v, rev, img, true);
-                    if (gen == renderGen_.load()) {
+                    // Display only if this is still the view on screen —
+                    // a newer cache hit may have replaced it without
+                    // cancelling this render.
+                    if (gen == renderGen_.load() && v == lastReqView_ &&
+                        rev == lastReqStackRev_) {
                         viewport_->setPreview(img, v);
+                        shownRev_ = rev;
                         viewport_->setOverlay({});
                         setPreviewLight(
                             PreviewLight::Green,
