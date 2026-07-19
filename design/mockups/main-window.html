@@ -5,141 +5,177 @@
          color: #e4e4e9; }
   .win { width: 1392px; border-radius: 10px; overflow: hidden;
          border: 1px solid #3a3a40; box-shadow: 0 24px 60px rgba(0,0,0,.6);
-         background: #2a2a2e; }
-  .titlebar { height: 38px; display: flex; align-items: center; background: #323236;
-              border-bottom: 1px solid #1e1e21; position: relative; }
+         background: #252525; }
+  .titlebar { height: 38px; display: flex; align-items: center; background: #252525;
+              border-bottom: 1px solid #1c1c1c; position: relative; }
   .lights { display: flex; gap: 8px; padding-left: 12px; }
   .lights span { width: 12px; height: 12px; border-radius: 50%; }
   .title { position: absolute; left: 0; right: 0; text-align: center;
            font-size: 13px; font-weight: 600; color: #c9c9cf; pointer-events: none; }
-  .cols { display: flex; height: 700px; }
-  .panelL { width: 280px; flex: none; background: #29292d; border-right: 1px solid #1e1e21;
-            overflow: hidden; padding: 10px; box-sizing: border-box; }
-  .panelR { width: 330px; flex: none; background: #29292d; border-left: 1px solid #1e1e21;
-            overflow: hidden; padding: 10px; box-sizing: border-box; }
-  .center { flex: 1; background: #202024; position: relative; display: flex;
+  .toolbar { height: 30px; background: #252525; border-bottom: 1px solid #1c1c1c;
+             display: flex; align-items: center; gap: 14px; padding: 0 12px;
+             font-size: 11.5px; color: #b9b9c0; }
+  .toolbar .combo { background: #2b2b2b; border: 1px solid #383838; border-radius: 4px;
+                    padding: 2px 18px 2px 8px; color: #e4e4e9; position: relative; }
+  .toolbar .combo::after { content: "▾"; position: absolute; right: 5px; color: #78787d; }
+  .cols { display: flex; height: 660px; }
+  .panelL { width: 280px; flex: none; background: #252525; border-right: 1px solid #1c1c1c;
+            overflow: hidden; padding: 2px 12px; box-sizing: border-box; }
+  .panelR { width: 330px; flex: none; background: #252525; border-left: 1px solid #1c1c1c;
+            overflow: hidden; padding: 2px 12px; box-sizing: border-box; }
+  .panelR .srow label { text-align: right; }
+  .basechar { font-size: 11.5px; color: #c9c9cf; margin: 8px 0 2px; }
+  .center { flex: 1; background: #2e2e2e; position: relative; display: flex;
             align-items: center; justify-content: center; }
-  .gbox { border-bottom: 1px solid #26262a; margin-bottom: 0;
-          padding: 12px 2px 14px; position: relative; }
+  .gbox { border-bottom: 1px solid #333333; padding: 10px 0 12px; }
   .gbox:last-child { border-bottom: none; }
-  .gbox > .t { display: block; margin-bottom: 10px; font-size: 10.5px; font-weight: 600;
-               text-transform: uppercase; letter-spacing: 0.09em; color: #e8a33d; }
-  .srow { display: flex; align-items: center; gap: 6px; margin: 6px 0; font-size: 11px; }
-  .srow label { width: 78px; flex: none; color: #c9c9cf; white-space: nowrap;
+  .gbox > .t { display: block; margin-bottom: 8px; font-size: 12px; font-weight: 600;
+               text-transform: uppercase; color: #e8a33d; }
+  .srow { display: flex; align-items: center; gap: 6px; margin: 5px 0; font-size: 11px; }
+  .srow label { width: 86px; flex: none; color: #c9c9cf; white-space: nowrap;
                 overflow: hidden; text-overflow: ellipsis; }
-  .track { flex: 1; height: 4px; border-radius: 2px; background: #37373c; position: relative; }
-  .track i { position: absolute; top: 50%; width: 12px; height: 12px; border-radius: 50%;
-             background: #d5d5da; transform: translate(-50%,-50%); }
-  .spin { width: 40px; flex: none; background: #26262b; border: 1px solid #37373c;
-          border-radius: 3px; padding: 2px 4px; text-align: right;
+  .track { flex: 1; height: 3px; border-radius: 1px; background: #303030; position: relative; }
+  .track b { position: absolute; left: 0; top: 0; bottom: 0; background: #7d7d7d;
+             border-radius: 1px; }
+  .track i { position: absolute; top: 50%; width: 11px; height: 11px; border-radius: 50%;
+             background: #e7e7e7; transform: translate(-50%,-50%); }
+  .spin { width: 40px; flex: none; background: #1f1f1f; border: 1px solid #383838;
+          border-radius: 4px; padding: 2px 4px; text-align: right;
           font: 10px "SF Mono", Menlo, monospace; }
   .rst { color: #78787d; }
-  .statusbar { height: 26px; background: #2c2c30; border-top: 1px solid #1e1e21;
+  .combo2 { flex: 1; background: #2b2b2b; border: 1px solid #383838; border-radius: 4px;
+            padding: 2px 8px; font-size: 11px; color: #e4e4e9; position: relative; }
+  .combo2::after { content: "▾"; position: absolute; right: 6px; color: #78787d; }
+  .addlayer { font-size: 11.5px; color: #b9b9c0; margin: 8px 0 2px; }
+  .bif { height: 12px; border: 1px solid #383838;
+         background: linear-gradient(to right, #000, #fff); position: relative;
+         flex: 1; }
+  .bif u { position: absolute; left: 0; right: 0; bottom: -2px; height: 2px;
+           background: #78c88c; }
+  .bif i { position: absolute; bottom: -7px; width: 0; height: 0;
+           border-left: 5px solid transparent; border-right: 5px solid transparent; }
+  .statusbar { height: 26px; background: #232323; border-top: 1px solid #1c1c1c;
                display: flex; align-items: center; gap: 8px; padding: 0 12px;
                font-size: 11px; color: #9a9aa0; }
   .dot { width: 9px; height: 9px; border-radius: 50%; background: #58b368; }
-  .chip { position: absolute; top: 12px; right: 12px; background: rgba(18,18,22,.78);
-          border-radius: 12px; padding: 4px 12px; font-size: 11px; color: #9a9aa0; }
 </style>
 
 <div class="win">
   <div class="titlebar">
     <div class="lights"><span style="background:#ff5f57"></span><span style="background:#febc2e"></span><span style="background:#28c840"></span></div>
-    <div class="title">Grain Studio — coastline_102MP.raf</div>
+    <div class="title">Grain Studio</div>
+  </div>
+  <div class="toolbar">
+    <span>Open Image…</span><span>Load Preset…</span><span>Save Preset…</span><span>Export…</span>
+    <span style="margin-left:10px; color:#8f8f98">Zoom:</span><span class="combo">Fit</span>
+    <span>Preview</span>
   </div>
   <div class="cols">
     <!-- LEFT: base characteristics -->
     <div class="panelL">
+      <div class="basechar">Base Characteristics</div>
       <div class="gbox"><span class="t">Tone</span>
-        <div class="srow"><label>Gamma</label><div class="track"><i style="left:50%"></i></div><span class="spin">1.00</span><span class="rst">↺</span></div>
-        <div class="srow"><label>Brightness</label><div class="track"><i style="left:50%"></i></div><span class="spin">0.00</span><span class="rst">↺</span></div>
-        <div class="srow"><label>Contrast</label><div class="track"><i style="left:56%"></i></div><span class="spin">0.12</span><span class="rst">↺</span></div>
+        <div class="srow"><label>Gamma</label><div class="track"><b style="width:50%"></b><i style="left:50%"></i></div><span class="spin">1,00</span><span class="rst">↺</span></div>
+        <div class="srow"><label>Brightness</label><div class="track"><b style="width:50%"></b><i style="left:50%"></i></div><span class="spin">0,00</span><span class="rst">↺</span></div>
+        <div class="srow"><label>Contrast</label><div class="track"><b style="width:56%"></b><i style="left:56%"></i></div><span class="spin">0,12</span><span class="rst">↺</span></div>
+        <div class="srow"><label>Clarity</label><div class="track"><b style="width:50%"></b><i style="left:50%"></i></div><span class="spin">0,00</span><span class="rst">↺</span></div>
       </div>
       <div class="gbox"><span class="t">Levels</span>
-        <svg width="238" height="92" viewBox="0 0 238 92">
-          <rect width="238" height="74" fill="#1c1c1f"/>
-          <path d="M0 74 L14 66 28 46 42 26 56 18 70 26 84 38 98 46 112 40 126 32 140 36 154 47 168 56 182 61 196 56 210 47 224 59 238 71 238 74 Z" fill="#aaaaaf" opacity="0.5"/>
-          <path d="M18 76 l6 10 -12 0 Z" fill="#141414" stroke="#e6e6eb"/>
-          <path d="M119 76 l6 10 -12 0 Z" fill="#78787d" stroke="#e6e6eb"/>
-          <path d="M222 76 l6 10 -12 0 Z" fill="#f5f5f5" stroke="#e6e6eb"/>
+        <svg width="252" height="86" viewBox="0 0 252 86">
+          <rect width="252" height="70" fill="#1c1c1c"/>
+          <path d="M0 70 L15 62 30 43 44 25 59 17 74 25 89 36 104 43 118 39 133 30 148 34 163 44 178 53 192 58 207 53 222 44 237 56 252 67 252 70 Z" fill="#aaaaaa" opacity="0.5"/>
+          <path d="M19 72 l6 10 -12 0 Z" fill="#141414" stroke="#e6e6e6"/>
+          <path d="M126 72 l6 10 -12 0 Z" fill="#787878" stroke="#e6e6e6"/>
+          <path d="M235 72 l6 10 -12 0 Z" fill="#f5f5f5" stroke="#e6e6e6"/>
         </svg>
       </div>
       <div class="gbox"><span class="t">Curve</span>
-        <svg width="238" height="120" viewBox="0 0 238 120">
-          <rect width="238" height="120" fill="#1c1c1f"/>
-          <line x1="0" y1="120" x2="238" y2="0" stroke="#5a5a5f" stroke-dasharray="4 4"/>
-          <path d="M0 120 C 40 112 60 96 95 74 S 200 22 238 0" fill="none" stroke="#e8e8ed" stroke-width="1.5"/>
-          <circle cx="95" cy="74" r="3.5" fill="#f0f0f5"/>
+        <svg width="252" height="112" viewBox="0 0 252 112">
+          <rect width="252" height="112" fill="#1c1c1c"/>
+          <line x1="0" y1="112" x2="252" y2="0" stroke="#5a5a5a" stroke-dasharray="4 4"/>
+          <path d="M0 112 C 42 105 63 90 100 69 S 212 21 252 0" fill="none" stroke="#e8e8e8" stroke-width="1.5"/>
+          <circle cx="100" cy="69" r="3.5" fill="#f0f0f0"/>
         </svg>
       </div>
       <div class="gbox"><span class="t">Color</span>
-        <div class="srow"><label>Temp</label><div class="track"><i style="left:50%"></i></div><span class="spin">0.00</span><span class="rst">↺</span></div>
-        <div class="srow"><label>Saturation</label><div class="track"><i style="left:50%"></i></div><span class="spin">0.00</span><span class="rst">↺</span></div>
-        <div class="srow"><label>Vibrancy</label><div class="track"><i style="left:58%"></i></div><span class="spin">0.16</span><span class="rst">↺</span></div>
+        <div class="srow"><label>Temperature</label><div class="track"><b style="width:50%"></b><i style="left:50%"></i></div><span class="spin">0,00</span><span class="rst">↺</span></div>
+        <div class="srow"><label>Tint</label><div class="track"><b style="width:50%"></b><i style="left:50%"></i></div><span class="spin">0,00</span><span class="rst">↺</span></div>
+        <div class="srow"><label>Saturation</label><div class="track"><b style="width:50%"></b><i style="left:50%"></i></div><span class="spin">0,00</span><span class="rst">↺</span></div>
+        <div class="srow"><label>Vibrancy</label><div class="track"><b style="width:58%"></b><i style="left:58%"></i></div><span class="spin">0,16</span><span class="rst">↺</span></div>
       </div>
       <div class="gbox"><span class="t">Halation</span>
-        <div class="srow"><label>Strength</label><div class="track"><i style="left:35%"></i></div><span class="spin">0.35</span><span class="rst">↺</span></div>
-        <div class="srow"><label>Radius (µm)</label><div class="track"><i style="left:40%"></i></div><span class="spin">180</span><span class="rst">↺</span></div>
+        <div class="srow"><label>Threshold</label><div class="track"><b style="width:65%"></b><i style="left:65%"></i></div><span class="spin">0,65</span><span class="rst">↺</span></div>
+        <div class="srow"><label>Radius (µm)</label><div class="track"><b style="width:40%"></b><i style="left:40%"></i></div><span class="spin">600</span><span class="rst">↺</span></div>
+        <div class="srow"><label>Strength</label><div class="track"><b style="width:35%"></b><i style="left:35%"></i></div><span class="spin">0,60</span><span class="rst">↺</span></div>
       </div>
     </div>
 
-    <!-- CENTER: viewport -->
+    <!-- CENTER: viewport, 18% grey surround, optional drop shadow -->
     <div class="center">
-      <svg width="560" height="420" viewBox="0 0 560 420">
+      <svg width="560" height="420" viewBox="0 0 560 420" style="box-shadow: 0 8px 30px rgba(0,0,0,.55)">
         <rect width="560" height="420" fill="#3b3f44"/>
         <path d="M0 300 Q140 220 280 268 T560 240 L560 420 0 420 Z" fill="#23262b"/>
         <path d="M0 330 Q180 280 340 315 T560 300 L560 420 0 420 Z" fill="#191b1f"/>
         <circle cx="430" cy="100" r="42" fill="#c9c2b2" opacity="0.9"/>
-        <rect width="560" height="420" fill="url(#g)" opacity="0.08"/>
         <filter id="n"><feTurbulence baseFrequency="0.9" numOctaves="2"/></filter>
         <rect width="560" height="420" filter="url(#n)" opacity="0.05"/>
       </svg>
-      <div class="chip">Fit · 8.2%</div>
     </div>
 
-    <!-- RIGHT: signal flow + layer settings -->
+    <!-- RIGHT: add layer, signal flow, layer settings, blend if -->
     <div class="panelR">
+      <div class="addlayer">+ Add Grain Layer ▾</div>
       <div class="gbox"><span class="t">Signal Flow</span>
-        <svg width="288" height="270" viewBox="0 0 288 270">
-          <line x1="144" y1="24" x2="144" y2="44" stroke="#78af82" stroke-width="2"/>
-          <rect x="94" y="4" width="100" height="20" rx="4" fill="#26262b" stroke="#78af82" stroke-width="1.5"/>
-          <text x="144" y="18" fill="#e4e4e9" font-size="10.5" text-anchor="middle">source image</text>
-          <rect x="84" y="44" width="120" height="22" rx="4" fill="#2e323e" stroke="#82b4ff" stroke-width="2"/>
-          <circle cx="96" cy="55" r="4" fill="#78c88c"/>
-          <text x="150" y="59" fill="#e4e4e9" font-size="10.5" text-anchor="middle">crystal grain</text>
-          <line x1="144" y1="66" x2="144" y2="96" stroke="#969ba8" stroke-width="2"/>
-          <path d="M144 76 C 190 76 200 82 232 86" stroke="#dca55a" stroke-width="1.6" fill="none"/>
-          <rect x="214" y="78" width="70" height="20" rx="4" fill="#26262b" stroke="#dca55a" stroke-width="1.4"/>
-          <circle cx="225" cy="88" r="4" fill="#78c88c"/>
-          <text x="257" y="92" fill="#e4e4e9" font-size="10" text-anchor="middle">halation</text>
-          <path d="M249 98 C 249 116 180 120 148 122" stroke="#dca55a" stroke-width="1.6" fill="none"/>
-          <circle cx="144" cy="123" r="5" fill="none" stroke="#dca55a" stroke-width="1.4"/>
-          <line x1="144" y1="128" x2="144" y2="148" stroke="#969ba8" stroke-width="2"/>
-          <rect x="74" y="148" width="140" height="22" rx="4" fill="#26262b" stroke="#78a0eb" stroke-width="1.8"/>
-          <circle cx="86" cy="159" r="4" fill="#78c88c"/>
-          <text x="150" y="163" fill="#e4e4e9" font-size="10.5" text-anchor="middle">ink stipple · composite</text>
-          <line x1="144" y1="170" x2="144" y2="192" stroke="#969ba8" stroke-width="2"/>
-          <g transform="translate(144,192)"><rect x="-6" y="-6" width="12" height="12" transform="rotate(45)" fill="#1e2e2e" stroke="#5ac8c8" stroke-width="1.3"/></g>
-          <line x1="144" y1="198" x2="144" y2="222" stroke="#969ba8" stroke-width="2"/>
-          <rect x="84" y="222" width="120" height="22" rx="4" fill="#26262b" stroke="#4c4c52" stroke-width="1.4"/>
-          <circle cx="96" cy="233" r="4" fill="#505056"/>
-          <text x="150" y="237" fill="#78787d" font-size="10.5" text-anchor="middle">salt &amp; pepper</text>
-          <line x1="144" y1="244" x2="144" y2="252" stroke="#969ba8" stroke-width="2"/>
-          <rect x="106" y="252" width="76" height="18" rx="4" fill="#26262b" stroke="#c8826e" stroke-width="1.4"/>
-          <text x="144" y="265" fill="#e4e4e9" font-size="10" text-anchor="middle">output</text>
+        <svg width="296" height="196" viewBox="0 0 296 196">
+          <rect x="42" y="2" width="212" height="34" rx="5" fill="#2b2b2b" stroke="#78af82" stroke-width="1.6"/>
+          <text x="148" y="16" fill="#e4e4e9" font-size="10.5" text-anchor="middle">_DSF6944 1.tif</text>
+          <text x="148" y="29" fill="#969696" font-size="8" text-anchor="middle">11648 × 8736 · 102 MP · 16-bit · ICC</text>
+          <line x1="148" y1="36" x2="148" y2="52" stroke="#78af82" stroke-width="2"/>
+          <rect x="82" y="52" width="132" height="24" rx="5" fill="#3a3a3a" stroke="#82b4ff" stroke-width="2.2"/>
+          <circle cx="94" cy="64" r="5" fill="#78c88c" stroke="#141414"/>
+          <text x="106" y="68" fill="#e4e4e9" font-size="10.5">Film Grain</text>
+          <line x1="148" y1="76" x2="148" y2="96" stroke="#969ba8" stroke-width="1.6"/>
+          <path d="M148 96 l-3.5 -7 7 0 Z" fill="#969ba8"/>
+          <rect x="62" y="96" width="172" height="24" rx="5" fill="#2b2b2b" stroke="#78a0eb" stroke-width="1.4"/>
+          <circle cx="74" cy="108" r="5" fill="#78c88c" stroke="#141414"/>
+          <text x="86" y="112" fill="#e4e4e9" font-size="10.5">Halation · composite</text>
+          <line x1="148" y1="120" x2="148" y2="140" stroke="#969ba8" stroke-width="1.6"/>
+          <path d="M148 140 l-3.5 -7 7 0 Z" fill="#969ba8"/>
+          <rect x="82" y="140" width="132" height="24" rx="5" fill="#2b2b2b" stroke="#4c4c4c" stroke-width="1.4"/>
+          <circle cx="94" cy="152" r="5" fill="#505050" stroke="#141414"/>
+          <text x="106" y="156" fill="#787878" font-size="10.5">Spectral Synthesis</text>
+          <line x1="148" y1="164" x2="148" y2="172" stroke="#969ba8" stroke-width="1.6"/>
+          <path d="M148 172 l-3.5 -7 7 0 Z" fill="#969ba8"/>
+          <rect x="100" y="172" width="96" height="22" rx="5" fill="#2b2b2b" stroke="#c8826e" stroke-width="1.4"/>
+          <text x="148" y="187" fill="#e4e4e9" font-size="10.5" text-anchor="middle">output</text>
         </svg>
       </div>
-      <div class="gbox"><span class="t">Layer Settings — crystal grain</span>
-        <div class="srow"><label>ISO</label><div class="track"><i style="left:22%"></i></div><span class="spin">400</span><span class="rst">↺</span></div>
-        <div class="srow"><label>Size (µm)</label><div class="track"><i style="left:45%"></i></div><span class="spin">12.5</span><span class="rst">↺</span></div>
-        <div class="srow"><label>Opacity</label><div class="track"><i style="left:70%"></i></div><span class="spin">0.70</span><span class="rst">↺</span></div>
-        <div class="srow"><label>Shadow</label><div class="track"><i style="left:80%"></i></div><span class="spin">0.80</span><span class="rst">↺</span></div>
-        <div class="srow"><label>Highlight</label><div class="track"><i style="left:30%"></i></div><span class="spin">0.30</span><span class="rst">↺</span></div>
+      <div class="gbox"><span class="t">Layer Settings</span>
+        <div class="srow"><label>Stock</label><span class="combo2">kodakPortra400</span></div>
+        <div class="srow"><label>ISO</label><div class="track"><b style="width:6%"></b><i style="left:6%"></i></div><span class="spin">400</span><span class="rst">↺</span></div>
+        <div class="srow"><label>Grain size (µm)</label><div class="track"><b style="width:4%"></b><i style="left:4%"></i></div><span class="spin">2,20</span><span class="rst">↺</span></div>
+        <div class="srow"><label>Color saturation</label><div class="track"><b style="width:45%"></b><i style="left:45%"></i></div><span class="spin">0,45</span><span class="rst">↺</span></div>
+        <div class="srow"><label>Amplitude</label><div class="track"><b style="width:33%"></b><i style="left:33%"></i></div><span class="spin">1,00</span><span class="rst">↺</span></div>
+        <div class="srow"><label>Opacity</label><div class="track"><b style="width:100%"></b><i style="left:100%"></i></div><span class="spin">1,00</span><span class="rst">↺</span></div>
+        <div class="srow"><label>Blend mode</label><span class="combo2">add</span></div>
+        <div class="srow"><label>Input</label><span class="combo2">original image</span></div>
+      </div>
+      <div class="gbox"><span class="t">Blend If</span>
+        <div class="srow"><label>This layer</label><div class="bif"><u></u><i style="left:2px; border-top:8px solid #1e1e1e"></i><i style="right:2px; border-top:8px solid #ebebeb"></i></div></div>
+        <div class="srow" style="margin-top:10px"><label>Underlying</label><div class="bif"><u></u><i style="left:2px; border-top:8px solid #1e1e1e"></i><i style="right:2px; border-top:8px solid #ebebeb"></i></div></div>
+      </div>
+      <div class="gbox">
+        <div class="srow"><label>Shadow grain</label><div class="track"><b style="width:50%"></b><i style="left:50%"></i></div><span class="spin">1,00</span><span class="rst">↺</span></div>
+        <div class="srow"><label>Highlight grain</label><div class="track"><b style="width:50%"></b><i style="left:50%"></i></div><span class="spin">1,00</span><span class="rst">↺</span></div>
+        <div class="srow"><label>Red grain</label><div class="track"><b style="width:50%"></b><i style="left:50%"></i></div><span class="spin">1,00</span><span class="rst">↺</span></div>
+        <div class="srow"><label>Green grain</label><div class="track"><b style="width:50%"></b><i style="left:50%"></i></div><span class="spin">1,00</span><span class="rst">↺</span></div>
+        <div class="srow"><label>Blue grain</label><div class="track"><b style="width:50%"></b><i style="left:50%"></i></div><span class="spin">1,00</span><span class="rst">↺</span></div>
       </div>
     </div>
   </div>
   <div class="statusbar">
-    <span class="dot"></span> Preview: pixel-perfect
-    <span style="margin-left:auto">12000 × 8400 · 16-bit · ProPhoto RGB</span>
+    <span>_DSF6944 1.tif — 11648 × 8736 · 3 channel(s) · 16-bit · ICC</span>
+    <span style="margin-left:auto; display:flex; align-items:center; gap:7px; color:#58b368">
+      <span class="dot"></span> pixel-perfect (full-res)</span>
   </div>
 </div>

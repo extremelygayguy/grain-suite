@@ -8,33 +8,33 @@
            padding: 12px 14px; max-width: 340px; }
   .srow { display: flex; align-items: center; gap: 8px; margin: 7px 0; }
   .srow label { width: 96px; flex: none; color: #c9c9cf; }
-  .track { flex: 1; height: 4px; border-radius: 2px; background: #37373c;
+  .track { flex: 1; height: 3px; border-radius: 1px; background: #303030;
            position: relative; }
   .track .fill { position: absolute; left: 0; top: 0; bottom: 0;
-                 background: #6f7480; border-radius: 2px; }
-  .track .knob { position: absolute; top: 50%; width: 14px; height: 14px;
-                 border-radius: 50%; background: #d5d5da; transform: translate(-50%,-50%);
-                 box-shadow: 0 1px 2px rgba(0,0,0,.5); }
-  .spin { width: 52px; flex: none; background: #26262b; border: 1px solid #37373c;
+                 background: #7d7d7d; border-radius: 1px; }
+  .track .knob { position: absolute; top: 50%; width: 11px; height: 11px;
+                 border-radius: 50%; background: #e7e7e7; transform: translate(-50%,-50%); }
+  .spin { width: 52px; flex: none; background: #1f1f1f; border: 1px solid #383838;
           border-radius: 4px; padding: 3px 6px; text-align: right;
           font: 11px "SF Mono", Menlo, monospace; color: #e4e4e9; }
   .reset { flex: none; width: 20px; height: 20px; border-radius: 4px; border: none;
            background: transparent; color: #78787d; font-size: 13px; cursor: pointer; }
   .reset:hover { background: #26262b; color: #e4e4e9; }
-  select, .btn { background: #26262b; color: #e4e4e9; border: 1px solid #37373c;
-                 border-radius: 5px; padding: 4px 10px; font-size: 12px; }
-  .btn.primary { background: #2e4632; border-color: #3c5c42; color: #b6dcbe; }
+  select { background: #2b2b2b; color: #e4e4e9; border: 1px solid #383838;
+           border-radius: 4px; padding: 4px 10px; font-size: 12px; }
+  .btn { background: #2b2b2b; color: #e4e4e9; border: 1px solid #3a3a3a;
+         border-radius: 5px; padding: 4px 12px; font-size: 12px; }
   .chk { display: inline-flex; align-items: center; gap: 7px; margin-right: 18px; }
   .chk .box { width: 14px; height: 14px; border-radius: 3px; border: 1px solid #4a4a50;
               background: #26262b; }
-  .chk .box.on { background: #4a6fa5; border-color: #5b83bd; position: relative; }
+  .chk .box.on { background: #3a5f8a; border-color: #4a739e; position: relative; }
   .chk .box.on::after { content: "✓"; position: absolute; inset: 0; color: #fff;
                         font-size: 10px; line-height: 14px; text-align: center; }
   .swatch { width: 34px; height: 20px; border-radius: 4px; border: 1px solid #4a4a50;
             display: inline-block; vertical-align: middle; }
 </style>
 
-<h2>Slider row — label · track · 2-decimal spin · ↺ reset</h2>
+<h2>Slider row — label · 3px filled track · 2-decimal spin · ↺ reset</h2>
 <div class="panel">
   <div class="srow"><label>ISO</label>
     <div class="track"><div class="fill" style="width:22%"></div><div class="knob" style="left:22%"></div></div>
@@ -55,7 +55,7 @@
   <select><option>crystal</option></select>
   <select><option>input: composite</option></select>
   <button class="btn">+ Add Layer</button>
-  <button class="btn primary">Export…</button>
+  <button class="btn">Export…</button>
   <span class="chk"><span class="box on"></span>R</span>
   <span class="chk"><span class="box on"></span>G</span>
   <span class="chk"><span class="box"></span>B</span>
@@ -64,7 +64,7 @@
 
 <h2>Preview status — traffic light</h2>
 <div class="panel" style="display:flex; flex-direction:column; gap:8px; font-size:11px">
-  <div><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#58b368;margin-right:8px"></span>Preview: pixel-perfect · 100%</div>
-  <div><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#e8a33d;margin-right:8px"></span>Refining preview…</div>
-  <div><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#e05252;margin-right:8px"></span>Preview disabled — layer uses unsupported zoom</div>
+  <div style="color:#58b368"><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#58b368;margin-right:8px"></span>pixel-perfect (full-res) · pixel-perfect (cached)</div>
+  <div style="color:#e8a33d"><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#e8a33d;margin-right:8px"></span>refining view… · draft — refining… · draft (cached) — refining…</div>
+  <div style="color:#e05252"><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#e05252;margin-right:8px"></span>preview disabled — original shown (Space to enable)</div>
 </div>
