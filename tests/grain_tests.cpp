@@ -263,35 +263,32 @@ void testDeterminismAndTileInvariance() {
 }
 
 void testRegionMatchesPipeline() {
-    // applyGrainToRegion (GUI preview path) must produce exactly the same
-    // pixels as the streaming export pipeline, including for regions taller
-    // than the tile size (regression: scratch-buffer overflow).
+    // The GUI crop renderer must produce exactly the same pixels as the
+    // streaming export pipeline — including for multi-pass stacks (tap
+    // layers now default to composite routing).
     GrainStack stack = loadStackFromJson(kPresetJson);
     std::vector<float> full = runPipeline(64);
 
     const int64_t x0 = 37, y0 = 11;
-    const int w = 90, h = 140; // taller than tileSize below
-    std::vector<float> crop(static_cast<size_t>(w) * h * 3);
-    for (int y = 0; y < h; ++y)
-        for (int x = 0; x < w; ++x)
+    const int w = 90, h = 100;
+    int grow = stackTotalGrow(stack, 200);
+    int bw = w + 2 * grow, bh = h + 2 * grow;
+    std::vector<float> big(static_cast<size_t>(bw) * bh * 3);
+    for (int y = 0; y < bh; ++y)
+        for (int x = 0; x < bw; ++x) {
+            int64_t gx = std::clamp<int64_t>(x0 - grow + x, 0, 199);
             for (int c = 0; c < 3; ++c)
-                crop[(static_cast<size_t>(y) * w + x) * 3 + c] =
-                    static_cast<float>(x0 + x) / 199.0f; // matches MemReader
-    RenderRegion r{x0, y0, w, h, 200, 160};
-    stack.pointOps.apply(crop.data(), w * h, 3);
-    int margin = stackLumaMargin(stack, 200);
-    std::vector<float> padded =
-        gradientPaddedLuma(stack, x0, y0, w, h, margin, 200, 160);
-    std::vector<float> paddedColor =
-        gradientPaddedColor(stack, x0, y0, w, h, margin, 200);
-    applyGrainToRegion(crop.data(), r, 3, stack, 64, 2,
-                       margin > 0 ? padded.data() : nullptr, margin,
-                       stackWantsColor(stack) ? paddedColor.data() : nullptr);
+                big[(static_cast<size_t>(y) * bw + x) * 3 + c] =
+                    static_cast<float>(gx) / 199.0f;
+        }
+    stack.pointOps.apply(big.data(), bw * bh, 3);
+    RenderRegion core{x0, y0, w, h, 200, 160};
+    renderStackOnCrop(big.data(), core, 3, stack, 64, 2);
 
     bool equal = true;
     for (int y = 0; y < h && equal; ++y)
         for (int x = 0; x < w * 3; ++x)
-            if (crop[static_cast<size_t>(y) * w * 3 + x] !=
+            if (big[(static_cast<size_t>(grow + y) * bw + grow) * 3 + x] !=
                 full[(static_cast<size_t>(y0 + y) * 200 + x0) * 3 + x]) {
                 equal = false;
                 break;
@@ -466,10 +463,11 @@ void testChainedRouting() {
     std::vector<float> b = run(chained, 512);
     CHECK(a == b); // multi-pass streaming is tile-invariant
 
-    // Parallel version (same layers, no input override) must differ.
+    // Parallel version (explicit original tap) must differ.
     std::string parallel = chained;
-    auto pos = parallel.find(", \"input\": \"composite\"");
-    parallel.erase(pos, std::string(", \"input\": \"composite\"").size());
+    auto pos = parallel.find("\"input\": \"composite\"");
+    parallel.replace(pos, std::string("\"input\": \"composite\"").size(),
+                     "\"input\": \"original\"");
     CHECK(run(parallel.c_str(), 64) != a);
 
     // Crop renderer (GUI path) matches the streaming pipeline on the core.
@@ -767,7 +765,10 @@ void testGrayAndAlphaChannels() {
         bool alphaIntact = true;
         for (size_t p = 0; p < writer.data.size() / 4; ++p) {
             float expected = static_cast<float>(p % 100) / 99.0f;
-            if (writer.data[p * 4 + 3] != expected) alphaIntact = false;
+            // Multi-pass stacks materialize 16-bit intermediates; alpha
+            // survives within one quantization step.
+            if (std::abs(writer.data[p * 4 + 3] - expected) > 1.0f / 65535.0f)
+                alphaIntact = false;
         }
         CHECK(alphaIntact);
     }

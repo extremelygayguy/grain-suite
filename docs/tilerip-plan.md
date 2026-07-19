@@ -1,0 +1,277 @@
+# TileRIP — design document
+
+A tiled-poster RIP for mono laser printers, built as a **separate application**
+on the existing `graincore` engine. Turns one large image into an N×M grid of
+sheets with explicit control over everything Photoshop's print-tiling hides:
+sheet count, overlap, page ordering, margins — plus the two things no
+consumer tool offers at all: **our own screening (dither) with a pixel-exact
+preflight**, and **per-job media/print settings without a driver dialog**.
+
+Status: design for review. Nothing here is built yet.
+
+---
+
+## 1. Target hardware — findings (verified 2026-07-19)
+
+| | HL-L2350DW | HL-L2400DWE |
+|---|---|---|
+| Page languages | none (host-based/GDI) | none (host-based/GDI) |
+| PCL / BR-Script | ✗ (starts at HL-L2370DW) | ✗ (starts at HL-L2460DN) |
+| macOS path | AirPrint / driverless IPP | AirPrint **required** on macOS |
+| Resolution | 600×600, HQ1200, 1200×1200 | up to 1200×1200 |
+| Memory | 64 MB | 64 MB |
+
+Consequences:
+
+- **Raw page-language jobs (port 9100 PCL/PostScript) are impossible.** Not a
+  loss — the driverless IPP path replaces them.
+- **Both CUPS queues are IPP Everywhere queues** (confirmed locally via
+  `lpoptions -l`: option vocabulary is IPP-standard). Everything below is
+  settable per job from the command line / IPP attributes, no dialog:
+  - `MediaType`: `stationery`, `stationery-lightweight`,
+    `stationery-heavyweight`, `stationery-bond`, `labels`,
+    `com.brother-thicker` (fuser-temperature bump), envelopes…
+  - `cupsPrintQuality`: `Draft` / `Normal` / `High`
+  - `media`: A4, Letter, …, `Custom.WIDTHxHEIGHT`
+  - `ColorModel=Gray`, duplex, input tray (`manual` feed matters for heavy
+    art stock)
+- **Dither-bypass strategy**: driverless printing delivers device-resolution
+  raster to the printer. We submit pages whose pixels are already pure
+  black/white at device resolution; any downstream halftone/threshold is a
+  mathematical no-op, so the printer prints *our* screen dot-for-dot.
+
+### The validation experiment (first task once a printer is on)
+
+1. Query capabilities: `ipptool -tv ipp://<host>/ipp/print
+   get-printer-attributes.test` → read `urf-supported` (raster resolutions,
+   e.g. `RS600`) and `pwg-raster-document-resolution-supported`.
+2. Print a **pixel-grid target**: single-pixel checkerboard patches, 1px
+   line pairs, and isolated-dot fields at the layout DPI, submitted as an
+   exact-size PDF via `lp`. Inspect with a loupe.
+   - Pixels survive 1:1 → the whole pipeline is validated.
+   - Softened/resampled → fall back to generating PWG raster ourselves and
+     submitting it as the document format (the printer accepts it natively;
+     this skips CUPS's PDF rasterizer).
+3. Print a **ruler target** to measure the true hardware margin (nominal
+   4.23 mm) per printer; store in the printer profile.
+
+---
+
+## 2. What the engine already gives us
+
+- `graincore` is a static library; CLI, GUI, and tools are separate
+  executables (`CMakeLists.txt:40-112`). TileRIP is a fourth target — a
+  separate app, as desired, with zero changes to Grain Studio.
+- **Coordinate purity** (`src/core/pipeline.h:1-7`): every grain model is a
+  pure function of *global* coordinates, so band/tile boundaries leave no
+  seams. For posters this is the killer property: a sheet is just a crop of
+  the global poster plane, so grain and screens are continuous across sheet
+  seams, and overlap zones printed on two different sheets carry
+  *bit-identical* content that registers on assembly.
+- Out-of-core band streaming: peak memory O(width × tileSize) regardless of
+  poster height.
+- `applyGrain(reader, writer, stack, cm, opt)` streams any `ImageReader` →
+  `ImageWriter`; readers/writers are small virtual interfaces
+  (`src/io/image_io.h`) — easy to adapt.
+
+## 3. Coordinate model — the one big decision
+
+**The poster plane is the master coordinate system**: the final assembled
+artwork at device resolution (e.g. 2×3 A4 portrait, 10 mm overlap, 600 dpi
+→ ≈ 9,700 × 20,700 px). All rendering, grain, and screening happen in
+poster-plane coordinates. Sheets are axis-aligned crops.
+
+That implies **resampling the source happens *before* the grain stack**, not
+after: grain frequency and stipple dot size are then defined at print scale
+(a 3 px dot is a 3/600-inch dot, period), and enlarging the source can never
+soften the grain. Mechanism: a `ResampleReader : ImageReader` adapter that
+wraps the source reader and produces poster-resolution rows on the fly
+(streamed, keeping only the source-row window a Lanczos-3 kernel needs).
+Each output pixel is a pure function of global poster coordinates, so this
+composes with the pipeline invariant. `applyGrain` then runs unmodified at
+poster resolution.
+
+Scale check, 2×3 A4 at 600 dpi: poster plane ≈ 200 MP grayscale streamed in
+bands (fine), and the **screened result is 1-bit packed ≈ 25 MB** — it fits
+trivially in RAM (even 1200 dpi ≈ 100 MB). So the pipeline materializes the
+screened poster bitplane once, and everything downstream (sheet extraction,
+preflight, marks) is cheap slicing of that plane.
+
+## 4. Architecture
+
+New code, all inside this repo:
+
+```
+src/tile/            layout solver + sheet model        (library, tested)
+src/screen/          1-bit screening engines            (library, tested)
+src/io/pdf_io.cpp    minimal PDF writer (1-bit + gray)  (library, tested)
+src/tilerip/main.cpp CLI                                 (app target: tilerip)
+```
+
+### 4.1 Layout solver (`src/tile/layout.h`)
+
+Input — `PosterSpec`:
+- sheet: paper size (A4/Letter/custom), orientation, per-printer hardware
+  margin, optional extra user margin;
+- geometry, exactly one of: `grid R×C` (poster size is derived), `size W×H mm`
+  (grid is derived), or `scale` (source px → print px ratio, grid derived);
+- `overlap` in mm per interior edge; style `symmetric` (both sheets print
+  the shared zone; cut line marked) or `flap` (right/bottom sheet carries a
+  glue flap);
+- `outerMargin` mm — border of the *assembled* poster;
+- marks: trim ticks, registration crosses (inside overlap zones only),
+  sheet labels (`R2C1`, placed in flap/overlap so they're covered on
+  assembly), optional assembly-map page;
+- ordering: `row-major` | `column-major` | `serpentine` (controls output
+  page order and label numbering).
+
+Output — `PosterLayout`: poster pixel dimensions at DPI, and per sheet:
+grid position, poster-plane pixel rect (content), printable-area rect,
+overlap sub-rects, mark geometry, output page index.
+
+Rules:
+- All arithmetic in mm (double), snapped once to whole device pixels;
+  interior sheet boundaries land on exact shared pixel columns/rows, so the
+  two prints of an overlap zone are bit-identical crops.
+- Layout works in **printable area** (paper minus hardware margin) from the
+  start — no silent clipping.
+- Pure functions, no I/O → property-tested (§7).
+
+### 4.2 Screening (`src/screen/`)
+
+All screeners consume the streamed grayscale poster plane and emit the
+packed 1-bit poster plane. A pre-screen **transfer LUT** (per
+printer/paper calibration profile, identity by default) linearizes tone.
+
+| Screen | Coordinate-pure? | Character | Laser-safe? |
+|---|---|---|---|
+| Blue-noise mask (precomputed void-and-cluster, tileable) | yes | smooth FM, inkjet-like | mid: isolated px in highlights |
+| Clustered-dot ordered (classic halftone, angle/lpi params) | yes | traditional halftone rosette-free mono | **best** — dots grow from clusters |
+| Error diffusion (serpentine Floyd–Steinberg, Ostromoukhov) | no — sequential | crisp detail | worst for isolated dots |
+| None (thresholdless pass-through) | — | for stacks whose *grain layer already is* the screen (ink stipple, pointillist, stochastic at high contrast) | depends on params |
+
+Notes:
+- Error diffusion is sequential, so it runs over the **whole poster plane**
+  (streamed top-to-bottom) before sheets are cut — seam correctness is
+  preserved by construction rather than by purity. Mask/ordered screens are
+  pure and could render per-sheet, but since the full bitplane is only
+  ~25 MB we always materialize it; one code path.
+- **Min-dot constraint**: toner won't reliably develop isolated single
+  pixels. Screeners get a `minDot` parameter (suppress clusters below n px
+  / prefer clustered growth in the top tones); the calibration ladder
+  (§6) tells us each printer's real floor.
+- The existing ink-stipple/pointillist/stochastic models are themselves
+  near-binary screens — the "None" mode plus a hard threshold makes the
+  *artwork's own* stipple the print screen, which is the artistic point of
+  this whole project.
+
+### 4.3 Page generation (`src/io/pdf_io.*`)
+
+Minimal dependency-free PDF writer (~300 lines): one image per page, page
+size = paper size, image placed at the printable-area origin, 1-bit images
+CCITT G4 or Flate-compressed, grayscale (stage-1 fallback) as 8-bit Flate.
+DPI is implied by image-size-to-page-size mapping — exact by construction.
+Output: one multi-page PDF in output page order, or `--per-sheet` files.
+Marks and labels are drawn into the page raster (not PDF vector ops) so
+preflight preview and print are the same pixels.
+
+### 4.4 Print submission (`src/tilerip/`)
+
+Stage 3. Thin wrapper over CUPS command-line tools (no linking against
+libcups needed initially):
+
+```
+lp -d Brother_HL_L2400DWE -o media=A4 -o ColorModel=Gray \
+   -o cupsPrintQuality=High -o MediaType=stationery-heavyweight sheet_03.pdf
+```
+
+- `--print <queue>` submits sheets in layout order; `--pause-between` waits
+  for Enter between sheets (manual-feed heavy stock).
+- Capability probe (`ipptool` get-printer-attributes) cached as a JSON
+  **printer profile**: raster resolutions, measured hardware margin,
+  min-dot floor, transfer LUT. Profiles live in `presets/printers/`.
+
+### 4.5 Preflight (CLI-first)
+
+- `--dry-run`: prints the resolved layout as text (sheet count, physical
+  size, overlap, per-sheet rects) and exits.
+- `--preflight out/`: writes a downsampled contact-sheet PNG of the whole
+  screened poster with sheet boundaries/overlaps drawn, plus per-sheet
+  1:1 crops of any region via `--inspect R2C1@x,y,w,h`.
+- A Qt preflight window (poster view with sheet overlay, click-to-zoom to
+  actual print pixels, reusing Grain Studio's preview machinery) is Stage 4
+  and optional — the CLI artifacts may be enough.
+
+## 5. CLI sketch
+
+```
+tilerip photo.tif --preset stacks/inkposter.json \
+    --sheet A4 --grid 2x3 --overlap 10mm --overlap-style symmetric \
+    --outer-margin 5mm --order serpentine --marks trim,reg,labels \
+    --dpi 600 --screen clustered --lpi 106 --angle 45 \
+    --out poster.pdf
+
+tilerip photo.tif --size 600x880mm ...        # size-driven: grid derived
+tilerip --dry-run ...                          # layout report only
+tilerip ... --print Brother_HL_L2400DWE --media stationery-heavyweight \
+    --quality high --pause-between
+tilerip --target pixelgrid --dpi 600 --out target.pdf   # validation targets
+tilerip --target wedge --screen clustered --out wedge.pdf # calibration
+```
+
+`--preset` reuses the existing grain-stack JSON schema unchanged.
+
+## 6. Calibration
+
+Per printer × paper profile, built once from two prints:
+
+1. **Dot ladder**: fields of isolated 1/2/4/9-px clusters at each
+   resolution → the smallest cluster that develops reliably = `minDot`.
+2. **Tone wedge**: 21 steps screened with the chosen screen → user compares
+   against the preview (or scans it); differences become the transfer LUT
+   (JSON, monotone spline). Applied pre-screen (§4.2).
+
+This closes the loop that makes preflight *true*: preview = screened
+bitplane = what the drum prints (validated in §1), tone-corrected for the
+physical device.
+
+## 7. Testing
+
+- **Layout property tests** (extend `tests/grain_tests.cpp` or new
+  `tests/tile_tests.cpp`): tiles exactly cover the poster; overlap zones of
+  adjacent sheets map to identical poster-plane pixel rects; grid↔size
+  round-trips; snapping never loses/duplicates a pixel row/column;
+  printable-area containment; ordering permutations.
+- **Seam test**: render a poster two ways — whole plane vs. per-sheet crops
+  — assert bit-identical overlap content (this is the coordinate-purity
+  guarantee, now enforced for the resampler and screeners too).
+- **Screen tests**: tone preservation (mean of screened region ≈ input gray
+  within tolerance per screen), minDot constraint honored, ED determinism.
+- **PDF**: golden-file byte tests + open-in-Preview smoke test.
+- Physical validation targets are generated by the tool itself (§5).
+
+## 8. Milestones
+
+1. **Layout + pages** — `src/tile/` solver with tests, `ResampleReader`,
+   PDF writer, `tilerip` CLI emitting continuous-tone grayscale pages
+   (printer's own dither, temporarily) with overlap/marks/labels/ordering.
+   *Already beats Photoshop tiling on day one; printable via `lp`.*
+2. **Screening** — `src/screen/` engines, 1-bit pages, preflight contact
+   sheet + inspect, pixel-grid & wedge targets. *The preflight promise.*
+3. **Print path + calibration** — capability probe, printer profiles,
+   `--print` submission with media flags, measured margins, minDot + LUT.
+   *The "RIP" promise: full control, no dialogs, validated 1:1 pixels.*
+4. **(Optional) Qt preflight GUI** — poster/sheet visual inspector.
+
+Each milestone ends in something physically printable.
+
+## 9. Risks & fallbacks
+
+| Risk | Mitigation |
+|---|---|
+| CUPS PDF rasterizer resamples (breaks 1:1 pixels) | §1 experiment detects it; fallback = submit PWG raster directly |
+| AirPrint caps raster at 600 dpi despite 1200 dpi engine | Lay out at what `urf-supported` advertises; 600 dpi 1-bit with our screens is the working assumption anyway |
+| Isolated-dot dropout (toner physics) | minDot + clustered-dot default + dot-ladder calibration |
+| Paper shrink/skew across sheets (fuser heat) | generous default overlap (10 mm), registration crosses inside overlap |
+| Hardware margin varies from nominal 4.23 mm | ruler target, per-printer measured value in profile |
+| 64 MB printer RAM vs. big 1200 dpi jobs | pages stream as compressed raster; if jobs stall, drop to 600 dpi (High-quality screening at 600 is the design center) |

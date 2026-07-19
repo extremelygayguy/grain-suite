@@ -299,8 +299,16 @@ GrainStack loadStackFromJson(const std::string& jsonText) {
         std::string defaultBlend = layer.type == "halation" ? "screen" : "add";
         layer.blendMode = blendModeFromString(jl.value("blendMode", defaultBlend));
         layer.enabled = jl.value("enabled", true);
+        // Context-reading (tap) layers default to serial chaining — the
+        // Photoshop expectation; parallel taps from the source are the
+        // explicit opt-in ("input": "original").
+        bool tapDefault = layer.type == "halation" ||
+                          layer.type == "pointillist" ||
+                          layer.type == "inkStipple" || layer.type == "blur";
         layer.fromComposite =
-            jl.value("input", std::string("original")) == "composite";
+            jl.value("input", tapDefault ? std::string("composite")
+                                         : std::string("original")) ==
+            "composite";
         layer.shadowGrain = jl.value("shadows", 1.0f);
         layer.highlightGrain = jl.value("highlights", 1.0f);
         if (jl.contains("channelGains") && jl["channelGains"].is_array() &&

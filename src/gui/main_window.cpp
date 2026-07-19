@@ -122,6 +122,26 @@ const char* kStockNames[] = {"custom", "kodakPortra400", "kodakPortra800",
                              "kodakTriX"};
 const char* kSpectrumNames[] = {"blue", "white", "pink", "brown", "custom"};
 
+QString prettyLayerName(const std::string& type) {
+    static const QMap<QString, QString> pretty = {
+        {QStringLiteral("filmGrain"), QStringLiteral("Film Grain")},
+        {QStringLiteral("stochastic"), QStringLiteral("Stochastic")},
+        {QStringLiteral("spectral"), QStringLiteral("Spectral")},
+        {QStringLiteral("crystal"), QStringLiteral("Crystal (silver halide)")},
+        {QStringLiteral("halation"), QStringLiteral("Halation")},
+        {QStringLiteral("pointillist"), QStringLiteral("Pointillist / Stipple")},
+        {QStringLiteral("blackWhite"), QStringLiteral("B&W Mixer")},
+        {QStringLiteral("inkStipple"), QStringLiteral("Ink Stipple")},
+        {QStringLiteral("blur"), QStringLiteral("Blur")}};
+    return pretty.value(QString::fromStdString(type),
+                        QString::fromStdString(type));
+}
+
+bool isTapType(const std::string& type) {
+    return type == "halation" || type == "pointillist" ||
+           type == "inkStipple" || type == "blur";
+}
+
 } // namespace
 
 namespace {
@@ -503,7 +523,7 @@ json MainWindow::stackJson() const {
         jl["opacity"] = l.opacity;
         jl["blendMode"] = l.blendMode;
         jl["enabled"] = l.enabled;
-        if (l.input != "original") jl["input"] = l.input;
+        jl["input"] = l.input;
         if (l.shadows != 1.0) jl["shadows"] = l.shadows;
         if (l.highlights != 1.0) jl["highlights"] = l.highlights;
         if (l.chGain[0] != 1.0 || l.chGain[1] != 1.0 || l.chGain[2] != 1.0)
@@ -578,7 +598,9 @@ bool MainWindow::loadPresetPath(const QString& path) {
                                    l.type == "halation" ? std::string("screen")
                                                         : std::string("add"));
             l.enabled = jl.value("enabled", true);
-            l.input = jl.value("input", std::string("original"));
+            l.input = jl.value("input", isTapType(l.type)
+                                            ? std::string("composite")
+                                            : std::string("original"));
             l.shadows = jl.value("shadows", 1.0);
             l.highlights = jl.value("highlights", 1.0);
             if (jl.contains("channelGains") && jl["channelGains"].is_array() &&
@@ -618,6 +640,7 @@ void MainWindow::addLayer(const std::string& type) {
     UiLayer l;
     l.type = type;
     l.params["seed"] = QRandomGenerator::global()->bounded(1, 1000000);
+    if (isTapType(type)) l.input = "composite";
     if (type == "filmGrain") {
         l.params["stockProfile"] = "kodakPortra400";
         l.params["iso"] = 400;
@@ -679,27 +702,6 @@ void MainWindow::moveLayer(int delta) {
     rebuildStack();
 }
 
-namespace {
-QString prettyLayerName(const std::string& type) {
-    static const QMap<QString, QString> pretty = {
-        {QStringLiteral("filmGrain"), QStringLiteral("Film Grain")},
-        {QStringLiteral("stochastic"), QStringLiteral("Stochastic")},
-        {QStringLiteral("spectral"), QStringLiteral("Spectral")},
-        {QStringLiteral("crystal"), QStringLiteral("Crystal (silver halide)")},
-        {QStringLiteral("halation"), QStringLiteral("Halation")},
-        {QStringLiteral("pointillist"), QStringLiteral("Pointillist / Stipple")},
-        {QStringLiteral("blackWhite"), QStringLiteral("B&W Mixer")},
-        {QStringLiteral("inkStipple"), QStringLiteral("Ink Stipple")},
-        {QStringLiteral("blur"), QStringLiteral("Blur")}};
-    return pretty.value(QString::fromStdString(type),
-                        QString::fromStdString(type));
-}
-
-bool isTapType(const std::string& type) {
-    return type == "halation" || type == "pointillist" ||
-           type == "inkStipple" || type == "blur";
-}
-} // namespace
 
 void MainWindow::refreshLayerList(int selectRow) {
     selectedLayer_ =

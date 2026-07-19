@@ -228,16 +228,26 @@ void renderStackOnCrop(float* pixels, const RenderRegion& coreRegion,
             suffix[static_cast<size_t>(i) + 1] + margins[static_cast<size_t>(i) + 1];
 
     std::vector<float> tmp, lumaPlane, colorPlane;
+    const int64_t bufX0 = coreRegion.x0 - totalGrow;
+    const int64_t bufY0 = coreRegion.y0 - totalGrow;
     for (size_t i = 0; i < passes.size(); ++i) {
         int grow = suffix[i];
+        // Pass extent, clipped to the real image: the streaming pipeline
+        // never renders virtual out-of-image rows, and later passes'
+        // context planes must clamp INTO the image (not into rendered
+        // copies of clamped originals) to match it bit-for-bit.
+        int64_t ex0 = std::max<int64_t>(coreRegion.x0 - grow, 0);
+        int64_t ey0 = std::max<int64_t>(coreRegion.y0 - grow, 0);
+        int64_t ex1 = std::min<int64_t>(coreRegion.x0 + coreRegion.width + grow,
+                                        coreRegion.imageWidth);
+        int64_t ey1 = std::min<int64_t>(
+            coreRegion.y0 + coreRegion.height + grow, coreRegion.imageHeight);
         RenderRegion ext = coreRegion;
-        ext.x0 -= grow;
-        ext.y0 -= grow;
-        ext.width += 2 * grow;
-        ext.height += 2 * grow;
+        ext.x0 = ex0;
+        ext.y0 = ey0;
+        ext.width = static_cast<int>(ex1 - ex0);
+        ext.height = static_cast<int>(ey1 - ey0);
         int m = margins[i];
-        // Buffer offset of this extent (buffer origin = core - totalGrow).
-        int off = totalGrow - grow;
 
         const float* lumaPtr = nullptr;
         const float* colorPtr = nullptr;
@@ -247,11 +257,14 @@ void renderStackOnCrop(float* pixels, const RenderRegion& coreRegion,
             bool wantColor = stackWantsColor(passes[i]);
             if (wantColor) colorPlane.resize(lumaPlane.size() * 3);
             for (int y = 0; y < ph; ++y) {
-                const float* src =
-                    pixels + ((static_cast<size_t>(off - m + y)) * bufW +
-                              static_cast<size_t>(off - m)) * channels;
+                int64_t gy = std::clamp<int64_t>(ext.y0 - m + y, 0,
+                                                 coreRegion.imageHeight - 1);
                 for (int x = 0; x < pw; ++x) {
-                    const float* px = src + static_cast<size_t>(x) * channels;
+                    int64_t gx = std::clamp<int64_t>(ext.x0 - m + x, 0,
+                                                     coreRegion.imageWidth - 1);
+                    const float* px =
+                        pixels + ((static_cast<size_t>(gy - bufY0)) * bufW +
+                                  static_cast<size_t>(gx - bufX0)) * channels;
                     lumaPlane[static_cast<size_t>(y) * pw + x] =
                         encodedLuma(px, channels);
                     if (wantColor) {
@@ -267,19 +280,17 @@ void renderStackOnCrop(float* pixels, const RenderRegion& coreRegion,
             if (wantColor) colorPtr = colorPlane.data();
         }
 
-        // Contiguous copy of the extent, render, copy back.
+        // Contiguous copy of the (clipped) extent, render, copy back.
         tmp.resize(static_cast<size_t>(ext.width) * ext.height * channels);
         for (int y = 0; y < ext.height; ++y)
-            std::copy_n(pixels + ((static_cast<size_t>(off + y)) * bufW +
-                                  static_cast<size_t>(off)) * channels,
+            std::copy_n(pixels + ((static_cast<size_t>(ext.y0 - bufY0 + y)) * bufW +
+                                  static_cast<size_t>(ext.x0 - bufX0)) * channels,
                         static_cast<size_t>(ext.width) * channels,
                         tmp.data() + static_cast<size_t>(y) * ext.width * channels);
         applyGrainToRegion(tmp.data(), ext, channels, passes[i], tileSize,
                            threads, lumaPtr, m, colorPtr);
         // Non-final passes: quantize to 16-bit with the exact same
-        // arithmetic as the streaming pipeline's intermediate stores
-        // (floor(x*65535+0.5) then multiply by the reciprocal), so the
-        // preview matches export bit-for-bit.
+        // arithmetic as the streaming pipeline's intermediate stores.
         if (i + 1 < passes.size())
             for (float& vpx : tmp)
                 vpx = std::floor(std::clamp(vpx, 0.0f, 1.0f) * 65535.0f +
@@ -288,8 +299,8 @@ void renderStackOnCrop(float* pixels, const RenderRegion& coreRegion,
         for (int y = 0; y < ext.height; ++y)
             std::copy_n(tmp.data() + static_cast<size_t>(y) * ext.width * channels,
                         static_cast<size_t>(ext.width) * channels,
-                        pixels + ((static_cast<size_t>(off + y)) * bufW +
-                                  static_cast<size_t>(off)) * channels);
+                        pixels + ((static_cast<size_t>(ext.y0 - bufY0 + y)) * bufW +
+                                  static_cast<size_t>(ext.x0 - bufX0)) * channels);
     }
 }
 
