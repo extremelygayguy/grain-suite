@@ -20,7 +20,6 @@
 class QComboBox;
 class QFormLayout;
 class QLabel;
-class QListWidget;
 class QMenu;
 class QProgressBar;
 class QTimer;
@@ -95,8 +94,8 @@ private:
     std::shared_ptr<const GrainStack> stack_;
 
     Viewport* viewport_ = nullptr;
-    QListWidget* layerList_ = nullptr;
     FlowDiagram* flow_ = nullptr;
+    int selectedLayer_ = -1;
     void updateFlowDiagram();
     QWidget* editorHost_ = nullptr;
     QVBoxLayout* editorLayout_ = nullptr;

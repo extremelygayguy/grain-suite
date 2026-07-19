@@ -172,62 +172,49 @@ MainWindow::MainWindow() {
                        this, [this] { addLayer("blackWhite"); });
     addBtn->setMenu(addMenu);
 
-    layerList_ = new QListWidget;
-    layerList_->setMaximumHeight(160);
-    layerList_->setDragDropMode(QAbstractItemView::InternalMove);
-    layerList_->setDefaultDropAction(Qt::MoveAction);
-    connect(layerList_, &QListWidget::currentRowChanged, this,
-            [this](int) { rebuildEditor(); });
-    connect(layerList_->model(), &QAbstractItemModel::rowsMoved, this,
-            [this](const QModelIndex&, int from, int, const QModelIndex&,
-                   int to) {
-                int dest = to > from ? to - 1 : to;
-                if (from < 0 || from >= static_cast<int>(layers_.size()) ||
-                    dest < 0 || dest >= static_cast<int>(layers_.size()))
-                    return;
-                UiLayer moved = std::move(layers_[static_cast<size_t>(from)]);
-                layers_.erase(layers_.begin() + from);
-                layers_.insert(layers_.begin() + dest, std::move(moved));
-                rebuildEditor();
-                rebuildStack();
-            });
-    connect(layerList_, &QListWidget::itemChanged, this,
-            [this](QListWidgetItem* item) {
-                int row = layerList_->row(item);
-                if (row < 0 || row >= static_cast<int>(layers_.size())) return;
-                bool en = item->checkState() == Qt::Checked;
-                if (layers_[static_cast<size_t>(row)].enabled != en) {
-                    layers_[static_cast<size_t>(row)].enabled = en;
-                    rebuildStack();
-                }
-            });
-
-    auto* listBtns = new QHBoxLayout;
-    auto* upBtn = new QPushButton(QStringLiteral("↑"));
-    auto* downBtn = new QPushButton(QStringLiteral("↓"));
-    auto* delBtn = new QPushButton(QStringLiteral("Remove"));
-    connect(upBtn, &QPushButton::clicked, this, [this] { moveLayer(-1); });
-    connect(downBtn, &QPushButton::clicked, this, [this] { moveLayer(1); });
-    connect(delBtn, &QPushButton::clicked, this, [this] { removeLayer(); });
-    listBtns->addWidget(upBtn);
-    listBtns->addWidget(downBtn);
-    listBtns->addStretch(1);
-    listBtns->addWidget(delBtn);
 
     editorHost_ = new QWidget;
     editorLayout_ = new QVBoxLayout(editorHost_);
     editorLayout_->setContentsMargins(0, 0, 0, 0);
 
     rightLay->addWidget(addBtn);
-    rightLay->addWidget(new QLabel(QStringLiteral("Grain Stack (drag to reorder)")));
-    rightLay->addWidget(layerList_);
-    rightLay->addLayout(listBtns);
 
-    // Live signal-flow picture of what the engine will do.
-    auto* flowBox = new QGroupBox(QStringLiteral("Signal Flow"));
+    // The Signal Flow diagram IS the stack: click to select, drag to
+    // reorder, click the dot to toggle, right-click / Delete to remove.
+    auto* flowBox = new QGroupBox(
+        QStringLiteral("Signal Flow — drag boxes to reorder"));
     auto* flowLay = new QVBoxLayout(flowBox);
     flow_ = new FlowDiagram;
     flowLay->addWidget(flow_);
+    connect(flow_, &FlowDiagram::layerSelected, this, [this](int idx) {
+        selectedLayer_ = idx;
+        rebuildEditor();
+    });
+    connect(flow_, &FlowDiagram::reorderRequested, this,
+            [this](int from, int to) {
+                if (from < 0 || from >= static_cast<int>(layers_.size()) ||
+                    to < 0 || to >= static_cast<int>(layers_.size()))
+                    return;
+                UiLayer moved = std::move(layers_[static_cast<size_t>(from)]);
+                layers_.erase(layers_.begin() + from);
+                layers_.insert(layers_.begin() + to, std::move(moved));
+                refreshLayerList(to);
+                rebuildStack();
+            });
+    connect(flow_, &FlowDiagram::enableToggled, this, [this](int idx) {
+        if (idx < 0 || idx >= static_cast<int>(layers_.size())) return;
+        layers_[static_cast<size_t>(idx)].enabled =
+            !layers_[static_cast<size_t>(idx)].enabled;
+        refreshLayerList(selectedLayer_);
+        rebuildStack();
+    });
+    connect(flow_, &FlowDiagram::removeRequested, this, [this](int idx) {
+        if (idx < 0 || idx >= static_cast<int>(layers_.size())) return;
+        layers_.erase(layers_.begin() + idx);
+        refreshLayerList(
+            std::min(idx, static_cast<int>(layers_.size()) - 1));
+        rebuildStack();
+    });
     rightLay->addWidget(flowBox);
     rightLay->addWidget(editorHost_, 1);
 
@@ -668,7 +655,7 @@ void MainWindow::addLayer(const std::string& type) {
 }
 
 void MainWindow::removeLayer() {
-    int row = layerList_->currentRow();
+    int row = selectedLayer_;
     if (row < 0 || row >= static_cast<int>(layers_.size())) return;
     layers_.erase(layers_.begin() + row);
     refreshLayerList(std::min(row, static_cast<int>(layers_.size()) - 1));
@@ -676,7 +663,7 @@ void MainWindow::removeLayer() {
 }
 
 void MainWindow::moveLayer(int delta) {
-    int row = layerList_->currentRow();
+    int row = selectedLayer_;
     int to = row + delta;
     if (row < 0 || to < 0 || to >= static_cast<int>(layers_.size())) return;
     std::swap(layers_[static_cast<size_t>(row)], layers_[static_cast<size_t>(to)]);
@@ -706,20 +693,8 @@ bool isTapType(const std::string& type) {
 } // namespace
 
 void MainWindow::refreshLayerList(int selectRow) {
-    QSignalBlocker block(layerList_);
-    layerList_->clear();
-    for (const UiLayer& l : layers_) {
-        QString name = prettyLayerName(l.type);
-        if (l.input == "composite")
-            name += QStringLiteral("   ⟳ checkpoint");
-        else if (isTapType(l.type))
-            name += QStringLiteral("   ⇐ source");
-        auto* item = new QListWidgetItem(name);
-        item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
-        item->setCheckState(l.enabled ? Qt::Checked : Qt::Unchecked);
-        layerList_->addItem(item);
-    }
-    layerList_->setCurrentRow(selectRow);
+    selectedLayer_ =
+        std::clamp(selectRow, -1, static_cast<int>(layers_.size()) - 1);
     updateFlowDiagram();
     rebuildEditor();
 }
@@ -730,7 +705,8 @@ void MainWindow::updateFlowDiagram() {
     if (!baseJson_.empty())
         items.push_back({QStringLiteral("base adjustments"),
                          FlowDiagram::Kind::Inline, false, true});
-    for (const UiLayer& l : layers_) {
+    for (size_t i = 0; i < layers_.size(); ++i) {
+        const UiLayer& l = layers_[i];
         FlowDiagram::Item it;
         it.name = prettyLayerName(l.type);
         it.kind = l.type == "blackWhite" ? FlowDiagram::Kind::Adjustment
@@ -738,9 +714,11 @@ void MainWindow::updateFlowDiagram() {
                                          : FlowDiagram::Kind::Inline;
         it.checkpoint = l.input == "composite";
         it.enabled = l.enabled;
+        it.layerIndex = static_cast<int>(i);
         items.push_back(std::move(it));
     }
     flow_->setItems(std::move(items));
+    flow_->setSelectedLayer(selectedLayer_);
 }
 
 void MainWindow::rebuildEditor() {
@@ -749,7 +727,7 @@ void MainWindow::rebuildEditor() {
         delete it->widget();
         delete it;
     }
-    int row = layerList_->currentRow();
+    int row = selectedLayer_;
     if (row < 0 || row >= static_cast<int>(layers_.size())) return;
     UiLayer& l = layers_[static_cast<size_t>(row)];
 
@@ -1207,7 +1185,7 @@ void MainWindow::rebuildEditor() {
     connect(inputCombo, &QComboBox::currentIndexChanged, this,
             [this, &l](int idx) {
                 l.input = idx == 1 ? "composite" : "original";
-                refreshLayerList(layerList_->currentRow()); // update glyphs
+                refreshLayerList(selectedLayer_);
                 rebuildStack();
             });
     form->addRow(QStringLiteral("Input"), inputCombo);

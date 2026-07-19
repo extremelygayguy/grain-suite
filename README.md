@@ -70,11 +70,13 @@ open build/GrainStudio.app            # or pass an image:
   points, drag to shape, double-click to remove; smooth monotone
   interpolation matching the engine exactly), Color (temperature, tint,
   saturation, vibrancy), and a Halation group. Every slider has a ↺ reset.
-- **Right — Grain Stack**: add/remove layers, drag (or ↑/↓) to reorder,
-  toggle with the checkbox, and edit every model parameter, opacity, blend
-  mode, shadow/highlight grain response, per-channel R/G/B grain gains, and
-  seed (with randomize). Edits re-render the preview live (debounced,
-  threaded, never blocks the UI).
+- **Right — Signal Flow**: the routing diagram *is* the stack. Click a box
+  to select it (settings open below), drag boxes vertically to reorder,
+  click a box's dot to enable/disable, right-click or press Delete to
+  remove. Every model parameter, opacity, blend mode, Input routing,
+  shadow/highlight grain response, per-channel R/G/B gains, and seed (with
+  randomize) live in the settings panel. Edits re-render the preview live
+  (debounced, threaded, never blocks the UI).
 - **Menus & shortcuts**: File → Open Recent (last 10 files); View → Zoom
   to 100% (⌘1), Zoom to Fit & Center (⌘0), Zoom to 200% (⌘2); Open ⌘O,
   Export ⌘E, Save Preset ⌘S, Space toggles preview.
@@ -83,10 +85,10 @@ open build/GrainStudio.app            # or pass an image:
   sums into the chain (stacking two stipples this way sums their inks; a
   legitimate creative choice). "composite below" = checkpoint — everything
   beneath is materialized first and becomes the layer's input, so stipple
-  can stipple stipple. The **Signal Flow** panel draws the current routing
-  live: green source rail, chain layers inline, tap layers on amber
-  branches with sum-joins, checkpoints in blue restarting the rail. The
-  layer list marks taps (⇐ source) and checkpoints (⟳).
+  can stipple stipple. The **Signal Flow** diagram draws the routing live —
+  green source rail, chain layers inline, tap layers on amber branches with
+  sum-joins, checkpoints in blue restarting the rail — and is itself the
+  editing surface (select, drag-reorder, toggle, remove).
 - **Settings menu**: "Open test chart at launch" (on by default) —
   starting the app without a file loads the standard evaluation chart, so
   there is always something to grade against.
