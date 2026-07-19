@@ -78,9 +78,15 @@ open build/GrainStudio.app            # or pass an image:
 - **Menus & shortcuts**: File → Open Recent (last 10 files); View → Zoom
   to 100% (⌘1), Zoom to Fit & Center (⌘0), Zoom to 200% (⌘2); Open ⌘O,
   Export ⌘E, Save Preset ⌘S, Space toggles preview.
-- **Stacking note**: pointillist and inkStipple are *replacement-style*
-  layers — each re-renders from the original image, so stacking two sums
-  their inks and clips (the app warns). Use one per look, grain on top.
+- **Routing & Signal Flow**: every layer has an *Input* switch. "original
+  image" = parallel tap — the layer renders from the source and its result
+  sums into the chain (stacking two stipples this way sums their inks; a
+  legitimate creative choice). "composite below" = checkpoint — everything
+  beneath is materialized first and becomes the layer's input, so stipple
+  can stipple stipple. The **Signal Flow** panel draws the current routing
+  live: green source rail, chain layers inline, tap layers on amber
+  branches with sum-joins, checkpoints in blue restarting the rail. The
+  layer list marks taps (⇐ source) and checkpoints (⟳).
 - **Settings menu**: "Open test chart at launch" (on by default) —
   starting the app without a file loads the standard evaluation chart, so
   there is always something to grade against.
