@@ -1288,7 +1288,11 @@ void MainWindow::rebuildEditor() {
     }
 
     // Grain response: how strongly this layer's grain shows in shadows vs
-    // highlights, and per-channel weighting.
+    // highlights, and per-channel weighting. Only meaningful for additive
+    // grain layers — replacement-style stipples would just ghost.
+    const bool replacementStyle =
+        l.type == "pointillist" || l.type == "inkStipple";
+    if (!replacementStyle) {
     form->addRow(QStringLiteral("Shadow grain"),
                  sliderRow(0, 2, 2, l.shadows, 1.0, [this, &l](double v) {
                      l.shadows = v;
@@ -1306,6 +1310,7 @@ void MainWindow::rebuildEditor() {
                          l.chGain[c] = v;
                          rebuildStack();
                      }));
+    }
 
     auto* seedHost = new QWidget;
     auto* seedLay = new QHBoxLayout(seedHost);
