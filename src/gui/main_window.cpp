@@ -209,49 +209,63 @@ MainWindow::MainWindow() {
     auto* right = new QWidget;
     auto* rightLay = new QVBoxLayout(right);
 
-    auto* addBtn = new QToolButton;
-    addBtn->setText(QStringLiteral("＋ Add Grain Layer"));
-    addBtn->setPopupMode(QToolButton::InstantPopup);
-    auto* addMenu = new QMenu(addBtn);
-    QMenu* grainMenu = addMenu->addMenu(QStringLiteral("Grain"));
-    grainMenu->addAction(QStringLiteral("Film Grain"), this,
-                         [this] { addLayer("filmGrain"); });
-    grainMenu->addAction(QStringLiteral("Stochastic (resolution-independent)"),
-                         this, [this] { addLayer("stochastic"); });
-    grainMenu->addAction(QStringLiteral("Spectral Synthesis"), this,
-                         [this] { addLayer("spectral"); });
-    grainMenu->addAction(QStringLiteral("Crystal (silver halide simulation)"),
-                         this, [this] { addLayer("crystal"); });
-    grainMenu->addAction(QStringLiteral("Salt && Pepper"), this,
-                         [this] { addLayer("saltPepper"); });
-    QMenu* fxMenu = addMenu->addMenu(QStringLiteral("Effects"));
-    fxMenu->addAction(QStringLiteral("Halation (highlight glow)"), this,
-                      [this] { addLayer("halation"); });
-    fxMenu->addAction(QStringLiteral("Pointillist / Stipple"), this,
-                      [this] { addLayer("pointillist"); });
-    fxMenu->addAction(QStringLiteral("Ink Stipple (thresholded noise)"), this,
-                      [this] { addLayer("inkStipple"); });
-    fxMenu->addAction(QStringLiteral("Blur / Low Pass (7 algorithms)"), this,
-                      [this] { addLayer("blur"); });
-    fxMenu->addAction(QStringLiteral("High Pass (sharpen / texture)"), this,
-                      [this] { addLayer("highPass"); });
-    QMenu* adjMenu = addMenu->addMenu(QStringLiteral("Adjustments"));
-    adjMenu->addAction(QStringLiteral("Black && White Mixer"), this,
-                       [this] { addLayer("blackWhite"); });
-    adjMenu->addAction(QStringLiteral("Hue / Saturation"), this,
-                       [this] { addLayer("hueSat"); });
-    adjMenu->addAction(QStringLiteral("Gradient Map (duotone / toning)"), this,
-                       [this] { addLayer("gradientMap"); });
-    adjMenu->addAction(QStringLiteral("Invert (negative)"), this,
-                       [this] { addLayer("invert"); });
-    addBtn->setMenu(addMenu);
+    // Three add menus, one per category — every family gets its own
+    // pulldown instead of nesting inside a single "add layer" button.
+    auto makeAddBtn = [](const QString& title) {
+        auto* btn = new QToolButton;
+        btn->setText(title);
+        btn->setPopupMode(QToolButton::InstantPopup);
+        btn->setMenu(new QMenu(btn));
+        return btn;
+    };
+    auto* grainBtn = makeAddBtn(QStringLiteral("＋ Grain"));
+    grainBtn->menu()->addAction(QStringLiteral("Film Grain"), this,
+                                [this] { addLayer("filmGrain"); });
+    grainBtn->menu()->addAction(
+        QStringLiteral("Stochastic (resolution-independent)"), this,
+        [this] { addLayer("stochastic"); });
+    grainBtn->menu()->addAction(QStringLiteral("Spectral Synthesis"), this,
+                                [this] { addLayer("spectral"); });
+    grainBtn->menu()->addAction(
+        QStringLiteral("Crystal (silver halide simulation)"), this,
+        [this] { addLayer("crystal"); });
+    grainBtn->menu()->addAction(QStringLiteral("Salt && Pepper"), this,
+                                [this] { addLayer("saltPepper"); });
+    auto* fxBtn = makeAddBtn(QStringLiteral("＋ Effect"));
+    fxBtn->menu()->addAction(QStringLiteral("Halation (highlight glow)"), this,
+                             [this] { addLayer("halation"); });
+    fxBtn->menu()->addAction(QStringLiteral("Pointillist / Stipple"), this,
+                             [this] { addLayer("pointillist"); });
+    fxBtn->menu()->addAction(QStringLiteral("Ink Stipple (thresholded noise)"),
+                             this, [this] { addLayer("inkStipple"); });
+    fxBtn->menu()->addAction(QStringLiteral("Blur / Low Pass (7 algorithms)"),
+                             this, [this] { addLayer("blur"); });
+    fxBtn->menu()->addAction(QStringLiteral("High Pass (sharpen / texture)"),
+                             this, [this] { addLayer("highPass"); });
+    auto* adjBtn = makeAddBtn(QStringLiteral("＋ Adjustment"));
+    adjBtn->menu()->addAction(QStringLiteral("Black && White Mixer"), this,
+                              [this] { addLayer("blackWhite"); });
+    adjBtn->menu()->addAction(QStringLiteral("Hue / Saturation"), this,
+                              [this] { addLayer("hueSat"); });
+    adjBtn->menu()->addAction(QStringLiteral("Gradient Map (duotone / toning)"),
+                              this, [this] { addLayer("gradientMap"); });
+    adjBtn->menu()->addAction(QStringLiteral("Invert (negative)"), this,
+                              [this] { addLayer("invert"); });
 
 
     editorHost_ = new QWidget;
     editorLayout_ = new QVBoxLayout(editorHost_);
     editorLayout_->setContentsMargins(0, 0, 0, 0);
 
-    rightLay->addWidget(addBtn);
+    auto* addRow = new QWidget;
+    auto* addLay = new QHBoxLayout(addRow);
+    addLay->setContentsMargins(0, 0, 0, 0);
+    addLay->setSpacing(4);
+    addLay->addWidget(grainBtn);
+    addLay->addWidget(fxBtn);
+    addLay->addWidget(adjBtn);
+    addLay->addStretch(1);
+    rightLay->addWidget(addRow);
 
     // The Signal Flow diagram IS the stack: click to select, drag to
     // reorder, click the dot to toggle, right-click / Delete to remove.
