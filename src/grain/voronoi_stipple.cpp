@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
 #include <vector>
@@ -136,8 +137,7 @@ void VoronoiStipple::render(const RenderRegion& r, const float* lumaEnc,
     // so the exact CPU solve below remains the only source of truth.
     std::vector<float> radius(nSites, 0.0f);
     bool gpuSolved = false;
-    if (r.draft && !adaptive && effIterations_ > 0 &&
-        gpuVoronoiRelaxAvailable()) {
+    if (r.draft && effIterations_ > 0 && gpuVoronoiAvailable()) {
         GpuVoronoiDesc gd;
         gd.px0 = px0;
         gd.py0 = py0;
@@ -148,6 +148,8 @@ void VoronoiStipple::render(const RenderRegion& r, const float* lumaEnc,
         gd.cy0 = cy0;
         gd.cw = cw;
         gd.ch = ch;
+        gd.slots = slots;
+        gd.adaptive = adaptive;
         gd.spacing = p_.spacing;
         gd.iterations = effIterations_;
         gd.samples = p_.samples;
@@ -160,7 +162,9 @@ void VoronoiStipple::render(const RenderRegion& r, const float* lumaEnc,
         gd.maxRadius = maxR_;
         gd.sampleReach = static_cast<float>(kSampleReach);
         gd.moveClamp = static_cast<float>(kMoveClamp);
-        gpuSolved = gpuVoronoiRelaxSolve(gd, lumaEnc, posX, posY, radius);
+        gd.hysteresis = p_.hysteresis;
+        gd.hysteresisDelta = p_.hysteresisDelta;
+        gpuSolved = gpuVoronoiSolve(gd, lumaEnc, posX, posY, act, radius);
     }
     if (!gpuSolved) {
     // Per-cell extrema of encoded luma: pure-paper regions (density
@@ -450,6 +454,23 @@ void VoronoiStipple::render(const RenderRegion& r, const float* lumaEnc,
         }
 
     } // !gpuSolved
+    if (std::getenv("GRAIN_VORONOI_DEBUG")) {
+        size_t nAct = 0, nCore = 0;
+        double sumR2 = 0.0, coreR2 = 0.0;
+        for (size_t i = 0; i < nSites; ++i)
+            if (act[i] && radius[i] > 0.0f) {
+                ++nAct;
+                sumR2 += double(radius[i]) * radius[i];
+                if (posX[i] >= r.x0 && posX[i] < r.x0 + w &&
+                    posY[i] >= r.y0 && posY[i] < r.y0 + h) {
+                    ++nCore;
+                    coreR2 += double(radius[i]) * radius[i];
+                }
+            }
+        std::fprintf(stderr,
+                     "[vdbg] %s dots=%zu sumR2=%.1f core=%zu coreR2=%.1f\n",
+                     gpuSolved ? "GPU" : "CPU", nAct, sumR2, nCore, coreR2);
+    }
 
     // Bucket final positions for per-pixel lookup (lookup structure only;
     // has no effect on values).

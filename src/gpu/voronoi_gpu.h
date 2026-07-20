@@ -1,15 +1,17 @@
-// GPU (Metal) solve for the Voronoi stipple's DRAFT tier.
+// GPU (Metal) solve for the Voronoi stipple's DRAFT tier — both
+// placements.
 //
 // The GPU runs the same relaxation as the CPU — identical coordinate-hash
-// sample sequences, identical candidate windows — but in fp32, so dot
-// positions land within a fraction of a pixel of the CPU's doubles rather
-// than bit-identically. That is exactly the contract of the draft tier
-// (drafts are already decimated approximations); the exact CPU solve
-// remains the only source of refined previews, bakes, and exports.
+// sample streams, identical candidate windows, and for the adaptive (LBG)
+// placement the same per-cell split/remove rules with deterministic slot
+// claiming (one thread owns one cell and walks its slots in order). It
+// computes in fp32, so dots land within a fraction of a pixel of the
+// CPU's doubles and near-threshold split decisions may differ — exactly
+// the contract of the draft tier. Refined previews, bakes, and exports
+// always come from the exact CPU solve.
 //
-// Only the Relax placement is implemented; adaptive (LBG) drafts fall
-// back to the CPU. On non-Apple platforms (or any failure) the solve
-// returns false and callers fall back silently.
+// On non-Apple platforms (or any failure) the solve returns false and
+// callers fall back silently.
 #pragma once
 #include <cstdint>
 #include <vector>
@@ -22,6 +24,8 @@ struct GpuVoronoiDesc {
     int stride = 0;           // row stride of lumaEnc
     int64_t cx0 = 0, cy0 = 0; // cell grid origin, global cells
     int cw = 0, ch = 0;       // cell grid size
+    int slots = 1;            // 1 = relax, kMaxSlots = adaptive
+    bool adaptive = false;
     float spacing = 16.0f;
     int iterations = 0;
     int samples = 32;
@@ -34,15 +38,17 @@ struct GpuVoronoiDesc {
     float maxRadius = 16.0f;
     float sampleReach = 1.6f;
     float moveClamp = 0.7f;
+    float hysteresis = 0.6f;
+    float hysteresisDelta = 0.06f;
 };
 
-bool gpuVoronoiRelaxAvailable();
+bool gpuVoronoiAvailable();
 
-// Fills the cell-major (one site per cell) arrays; returns false on any
-// failure. posX/posY/radius must be sized cw*ch by the caller.
-bool gpuVoronoiRelaxSolve(const GpuVoronoiDesc& d, const float* lumaEnc,
-                          std::vector<double>& posX,
-                          std::vector<double>& posY,
-                          std::vector<float>& radius);
+// Fills the cell-major slot arrays (cw*ch*slots entries). posX/posY/act/
+// radius must be pre-sized by the caller; act/pos should hold the initial
+// state (slot 0 jittered, others off) — the GPU takes over from there.
+bool gpuVoronoiSolve(const GpuVoronoiDesc& d, const float* lumaEnc,
+                     std::vector<double>& posX, std::vector<double>& posY,
+                     std::vector<uint8_t>& act, std::vector<float>& radius);
 
 } // namespace grain

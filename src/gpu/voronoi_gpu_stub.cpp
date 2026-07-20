@@ -3,11 +3,11 @@
 
 namespace grain {
 
-bool gpuVoronoiRelaxAvailable() { return false; }
+bool gpuVoronoiAvailable() { return false; }
 
-bool gpuVoronoiRelaxSolve(const GpuVoronoiDesc&, const float*,
-                          std::vector<double>&, std::vector<double>&,
-                          std::vector<float>&) {
+bool gpuVoronoiSolve(const GpuVoronoiDesc&, const float*,
+                     std::vector<double>&, std::vector<double>&,
+                     std::vector<uint8_t>&, std::vector<float>&) {
     return false;
 }
 
