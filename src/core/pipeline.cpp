@@ -39,7 +39,8 @@ void processBand(float* band, int64_t width, int bandH, int channels,
                  int64_t bandX0, int64_t y0, int64_t imgW, int64_t imgH,
                  const GrainStack& stack, int tileSize, int threads,
                  const float* paddedLuma = nullptr, int margin = 0,
-                 const float* paddedColor = nullptr, bool draft = false) {
+                 const float* paddedColor = nullptr, bool draft = false,
+                 float renderScale = 1.0f) {
     int tilesX = static_cast<int>((width + tileSize - 1) / tileSize);
     std::atomic<int> nextTile{0};
     int colorCh = std::min(channels, 3);
@@ -84,6 +85,7 @@ void processBand(float* band, int64_t width, int bandH, int channels,
                 if (!layer.model) continue;
                 RenderRegion region{bandX0 + x0, y0, tw, bandH, imgW, imgH};
                 region.draft = draft;
+                region.renderScale = renderScale;
                 const float* lumaPtr;
                 if (margin > 0 && paddedLuma &&
                     layer.model->lumaMarginFor(imgW) > 0) {
@@ -582,7 +584,7 @@ void applyGrainToRegion(float* pixels, const RenderRegion& region,
                     region.imageHeight, stack, tileSize, threads,
                     paddedLuma ? paddedLuma + off : nullptr, margin,
                     paddedColor ? paddedColor + off * 3 : nullptr,
-                    region.draft);
+                    region.draft, region.renderScale);
     }
 }
 

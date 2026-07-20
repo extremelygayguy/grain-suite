@@ -29,6 +29,11 @@ struct RenderRegion {
     // faster approximate path (e.g. a GPU fp32 solve). Refines, bakes,
     // exports and the CLI never set this — those stay bit-exact.
     bool draft = false;
+    // Raster scale of a draft render relative to full resolution
+    // (1/step; 1 = full). Models whose parameters are in FULL-RES pixels
+    // (voronoi spacing, dot radii) multiply them by this on drafts so a
+    // decimated draft depicts the same structure the exact render will.
+    float renderScale = 1.0f;
 };
 
 class GrainModel {

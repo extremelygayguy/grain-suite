@@ -80,7 +80,16 @@ void VoronoiStipple::render(const RenderRegion& r, const float* lumaEnc,
     const int w = r.width, h = r.height;
     const int m = r.lumaMargin;
     const int stride = r.lumaStride;
-    const double s = p_.spacing;
+    // Drafts render on a decimated raster; spacing and radii are FULL-RES
+    // pixel units, so scale them down so the draft depicts the structure
+    // the exact render resolves to (floored to keep site counts sane).
+    const double rs = (r.draft && r.renderScale > 0.0f &&
+                       r.renderScale < 1.0f)
+                          ? r.renderScale
+                          : 1.0;
+    const double s = std::max(3.0, p_.spacing * rs);
+    const float minR = static_cast<float>(p_.minRadius * rs);
+    const float maxR = static_cast<float>(maxR_ * rs);
     const bool adaptive = p_.placement == VoronoiPlacement::Adaptive;
     const int slots = adaptive ? kMaxSlots : 1;
 
@@ -150,7 +159,7 @@ void VoronoiStipple::render(const RenderRegion& r, const float* lumaEnc,
         gd.ch = ch;
         gd.slots = slots;
         gd.adaptive = adaptive;
-        gd.spacing = p_.spacing;
+        gd.spacing = static_cast<float>(s);
         gd.iterations = effIterations_;
         gd.samples = p_.samples;
         gd.seed = p_.seed;
@@ -158,8 +167,8 @@ void VoronoiStipple::render(const RenderRegion& r, const float* lumaEnc,
         gd.invertTone = p_.invertTone;
         gd.jitter = p_.jitter;
         gd.dotScale = p_.dotScale;
-        gd.minRadius = p_.minRadius;
-        gd.maxRadius = maxR_;
+        gd.minRadius = minR;
+        gd.maxRadius = maxR;
         gd.sampleReach = static_cast<float>(kSampleReach);
         gd.moveClamp = static_cast<float>(kMoveClamp);
         gd.hysteresis = p_.hysteresis;
@@ -366,7 +375,7 @@ void VoronoiStipple::render(const RenderRegion& r, const float* lumaEnc,
     // consistent for unclamped dots, so split/remove trip at the caps).
     auto dotCapacity = [&](double mass) -> double {
         double rad = p_.dotScale * std::sqrt(std::max(mass, 0.0) / kPi);
-        rad = std::clamp(rad, double(p_.minRadius), double(maxR_));
+        rad = std::clamp(rad, double(minR), double(maxR));
         return kPi * rad * rad;
     };
 
@@ -448,8 +457,8 @@ void VoronoiStipple::render(const RenderRegion& r, const float* lumaEnc,
                     static_cast<uint64_t>(effIterations_) + 1, posX, posY,
                     act);
                 double rad = p_.dotScale * std::sqrt(st.mass / kPi);
-                if (rad < p_.minRadius) rad = 0.0; // highlights stay open
-                radius[i] = static_cast<float>(std::min(rad, double(maxR_)));
+                if (rad < minR) rad = 0.0; // highlights stay open
+                radius[i] = static_cast<float>(std::min(rad, double(maxR)));
             }
         }
 
@@ -483,7 +492,7 @@ void VoronoiStipple::render(const RenderRegion& r, const float* lumaEnc,
         buckets[static_cast<size_t>(by - cy0) * cw + (bx - cx0)].push_back(
             static_cast<int32_t>(i));
     }
-    const int ring = static_cast<int>(std::ceil((maxR_ + 1.0) / s));
+    const int ring = static_cast<int>(std::ceil((maxR + 1.0) / s));
 
     // Rasterize: coverage with a 1px soft edge; nearest covering site
     // wins the ink color in image mode.

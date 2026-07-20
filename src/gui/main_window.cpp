@@ -2073,6 +2073,7 @@ void MainWindow::startRender() {
 
     // Pure navigation back to a view we already rendered: serve it from
     // the cache — no re-render.
+    bool navRoughOuter = false;
     if (previewEnabled_) {
         if (CachedPreview* hit = cacheFind(v, stackRev_)) {
             viewport_->setPreview(hit->img, v);
@@ -2097,7 +2098,10 @@ void MainWindow::startRender() {
         // paint remap keeps showing it at the new zoom/pan, so skip the
         // draft pass and overlay entirely; refine in the background. Only
         // valid when that preview actually covers the new view — zooming
-        // out past its extent must draft first to fill the frame.
+        // out past its extent must draft first to fill the frame, and
+        // zooming IN far past its resolution (fit -> 100%) roughs in a
+        // fast draft first instead of leaving a long blurry remap.
+        bool navRough = false;
         if (shownRev_ == stackRev_ && viewport_->hasPreview()) {
             const Viewport::View& pv = viewport_->previewView();
             const int64_t ix = std::min(v.x0 + v.srcW, pv.x0 + pv.srcW) -
@@ -2110,14 +2114,19 @@ void MainWindow::startRender() {
                                      : 0.0;
             if (inter >= 0.92 * static_cast<double>(v.srcW) *
                              static_cast<double>(v.srcH)) {
-                const uint64_t gen2 = renderGen_.fetch_add(1) + 1;
-                setPreviewLight(PreviewLight::Amber,
-                                QStringLiteral("refining view…"));
-                startAccurateRender(v, gen2, stackRev_);
-                return;
+                if (pv.step <= v.step * 2) {
+                    const uint64_t gen2 = renderGen_.fetch_add(1) + 1;
+                    setPreviewLight(PreviewLight::Amber,
+                                    QStringLiteral("refining view…"));
+                    startAccurateRender(v, gen2, stackRev_);
+                    return;
+                }
+                navRough = true; // shown render is far coarser: rough in
             }
         }
+        navRoughOuter = navRough;
     }
+    const bool navRoughDraft = navRoughOuter;
     rendering_ = true;
 
     auto doc = renderDoc();
@@ -2129,7 +2138,8 @@ void MainWindow::startRender() {
     busyThreads_.fetch_add(1);
 
     renderLog("draft", v);
-    std::thread([this, doc, stack, v, ch, gen, rev, enabled] {
+    const bool draftMode = v.step > 1 || navRoughDraft;
+    std::thread([this, doc, stack, v, ch, gen, rev, enabled, draftMode] {
         // At reduced zoom the grain is generated on the decimated raster
         // (scaled coordinates), a fast preview approximation; at 100%+ the
         // coordinates are exact and the preview matches export bit-for-bit.
@@ -2137,7 +2147,8 @@ void MainWindow::startRender() {
         RenderRegion core{v.x0 / v.step, v.y0 / v.step, v.outW, v.outH,
                           std::max<int64_t>(1, doc->info().width / v.step),
                           std::max<int64_t>(1, doc->info().height / v.step)};
-        core.draft = v.step > 1; // step-1 drafts are export-exact; keep them so
+        core.draft = draftMode;
+        core.renderScale = 1.0f / static_cast<float>(v.step);
         int grow = enabled ? stackTotalGrow(*stack, core.imageWidth) : 0;
         int bw = v.outW + 2 * grow, bh = v.outH + 2 * grow;
         std::vector<float> big(static_cast<size_t>(bw) * bh * ch);
@@ -2158,19 +2169,20 @@ void MainWindow::startRender() {
         QImage img = toQImage(buf, v.outW, v.outH, ch);
         QMetaObject::invokeMethod(
             this,
-            [this, img, v, gen, rev, enabled] {
+            [this, img, v, gen, rev, enabled, draftMode] {
                 rendering_ = false;
                 if (gen == renderGen_.load()) {
                     viewport_->setPreview(img, v);
                     if (enabled) shownRev_ = rev;
-                    if (enabled) cacheStore(v, rev, img, v.step == 1);
+                    if (enabled)
+                        cacheStore(v, rev, img, v.step == 1 && !draftMode);
                     if (!enabled) {
                         setPreviewLight(
                             PreviewLight::Red,
                             QStringLiteral("preview disabled — original shown "
                                            "(Space to enable)"));
                         viewport_->setOverlay({});
-                    } else if (v.step > 1) {
+                    } else if (v.step > 1 || draftMode) {
                         // Draft shown; refine to export-exact quietly.
                         setPreviewLight(PreviewLight::Amber,
                                         QStringLiteral("draft — refining…"));
