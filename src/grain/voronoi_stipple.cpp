@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <vector>
 
@@ -127,39 +128,80 @@ void VoronoiStipple::render(const RenderRegion& r, const float* lumaEnc,
             act[i] = 1;
         }
 
-    // Nearest active site to a point among the 5x5 candidate cells, from
-    // the PREVIOUS iteration's state (Jacobi update: no in-pass ordering).
-    // Ties resolve by lowest site index — cell-major scan order, so the
-    // relative order is window-independent.
-    auto nearestSite = [&](double x, double y, const std::vector<double>& X,
-                           const std::vector<double>& Y,
-                           const std::vector<uint8_t>& A) -> int64_t {
+    // Per-cell extrema of encoded luma: pure-paper regions (density
+    // identically zero over a site's whole sampling disc, i.e. encoded
+    // luma pinned at 1) skip their Monte-Carlo work outright — the
+    // computed result there is always "no mass, no move, no dot".
+    std::vector<float> cellMin(nCells, 1.0f), cellMax(nCells, 0.0f);
+    for (int y = 0; y < ph; ++y) {
+        const double gy = static_cast<double>(py0 + y);
+        int64_t cy = static_cast<int64_t>(std::floor(gy / s));
+        cy = std::clamp(cy, cy0, cy1);
+        const float* lrow = lumaEnc + static_cast<size_t>(y) * stride;
+        float* mnRow = cellMin.data() + static_cast<size_t>(cy - cy0) * cw;
+        float* mxRow = cellMax.data() + static_cast<size_t>(cy - cy0) * cw;
+        for (int x = 0; x < pw; ++x) {
+            const double gx = static_cast<double>(px0 + x);
+            int64_t cx = static_cast<int64_t>(std::floor(gx / s));
+            cx = std::clamp(cx, cx0, cx1);
+            const float v = std::clamp(lrow[x], 0.0f, 1.0f);
+            mnRow[cx - cx0] = std::min(mnRow[cx - cx0], v);
+            mxRow[cx - cx0] = std::max(mxRow[cx - cx0], v);
+        }
+    }
+    auto blankAround = [&](double x, double y) -> bool {
         const int64_t pcx = static_cast<int64_t>(std::floor(x / s));
         const int64_t pcy = static_cast<int64_t>(std::floor(y / s));
-        int64_t best = -1;
-        double bestD = 1e300;
         for (int64_t cy = pcy - 2; cy <= pcy + 2; ++cy) {
             if (cy < cy0 || cy > cy1) continue;
             for (int64_t cx = pcx - 2; cx <= pcx + 2; ++cx) {
                 if (cx < cx0 || cx > cx1) continue;
-                const size_t base =
-                    (static_cast<size_t>(cy - cy0) * cw + (cx - cx0)) *
-                    slots;
-                for (int sl = 0; sl < slots; ++sl) {
-                    const size_t i = base + sl;
-                    if (!A[i]) continue;
-                    const double dx = X[i] - x, dy = Y[i] - y;
-                    const double d = dx * dx + dy * dy;
-                    if (d < bestD ||
-                        (d == bestD && static_cast<int64_t>(i) < best)) {
-                        bestD = d;
-                        best = static_cast<int64_t>(i);
-                    }
-                }
+                const size_t c =
+                    static_cast<size_t>(cy - cy0) * cw + (cx - cx0);
+                if (p_.invertTone ? cellMax[c] > 0.0f : cellMin[c] < 1.0f)
+                    return false;
             }
         }
-        return best;
+        return true;
     };
+
+    // Cell bounding boxes over the CURRENT live positions: the pruning
+    // bound for nearest-site scans. Rebuilt before every pass so they
+    // always describe exactly the state that pass reads.
+    std::vector<double> bbMinX(nCells), bbMinY(nCells), bbMaxX(nCells),
+        bbMaxY(nCells);
+    std::vector<uint8_t> bbAny(nCells, 0);
+    auto rebuildBB = [&](const std::vector<double>& X,
+                         const std::vector<double>& Y,
+                         const std::vector<uint8_t>& A) {
+        for (size_t c = 0; c < nCells; ++c) {
+            const size_t base = c * slots;
+            bool any = false;
+            double mnx = 0.0, mny = 0.0, mxx = 0.0, mxy = 0.0;
+            for (int sl = 0; sl < slots; ++sl) {
+                const size_t j = base + sl;
+                if (!A[j]) continue;
+                if (!any) {
+                    mnx = mxx = X[j];
+                    mny = mxy = Y[j];
+                    any = true;
+                } else {
+                    mnx = std::min(mnx, X[j]);
+                    mxx = std::max(mxx, X[j]);
+                    mny = std::min(mny, Y[j]);
+                    mxy = std::max(mxy, Y[j]);
+                }
+            }
+            bbAny[c] = any ? 1 : 0;
+            if (any) {
+                bbMinX[c] = mnx;
+                bbMaxX[c] = mxx;
+                bbMinY[c] = mny;
+                bbMaxY[c] = mxy;
+            }
+        }
+    };
+
 
     // One Monte-Carlo pass over a site's sample disc: density mass,
     // weighted centroid, owned-area estimate, and second central moments
@@ -177,6 +219,9 @@ void VoronoiStipple::render(const RenderRegion& r, const float* lumaEnc,
                         const std::vector<double>& Y,
                         const std::vector<uint8_t>& A) -> SiteStats {
         SiteStats st;
+        st.cx = X[i];
+        st.cy = Y[i];
+        if (blankAround(X[i], Y[i])) return st; // pure paper: nothing here
         double wsum = 0.0, xsum = 0.0, ysum = 0.0;
         double xx = 0.0, xy = 0.0, yy = 0.0;
         int hits = 0;
@@ -189,8 +234,62 @@ void VoronoiStipple::render(const RenderRegion& r, const float* lumaEnc,
             const double ang = 2.0 * kPi * u01(splitmix64(hsh));
             const double sx = X[i] + rad * std::cos(ang);
             const double sy = Y[i] + rad * std::sin(ang);
-            if (nearestSite(sx, sy, X, Y, A) != static_cast<int64_t>(i))
-                continue;
+            const int64_t pcx = static_cast<int64_t>(std::floor(sx / s));
+            const int64_t pcy = static_cast<int64_t>(std::floor(sy / s));
+            // Nearest site with cell-level pruning: the own ring first,
+            // then cells whose live-site bounding box could still beat
+            // bestD. Strictly-greater pruning can never discard an
+            // equal-distance candidate, and argmin with the lowest-index
+            // tie-break is order-independent — so the winner is
+            // bit-identical to the exhaustive scan.
+            static constexpr int kOff[25][2] = {
+                {0, 0},  {-1, -1}, {0, -1}, {1, -1}, {-1, 0}, {1, 0},
+                {-1, 1}, {0, 1},   {1, 1},  {-2, -2}, {-1, -2}, {0, -2},
+                {1, -2}, {2, -2},  {-2, -1}, {2, -1}, {-2, 0}, {2, 0},
+                {-2, 1}, {2, 1},   {-2, 2}, {-1, 2}, {0, 2}, {1, 2},
+                {2, 2}};
+            int64_t best = -1;
+            double bestD = 1e300;
+            // Seed with this site's own distance when its home cell is in
+            // the candidate window (almost always): the sample lies within
+            // 1.6 spacings of the site, so the bound starts tight and the
+            // bbox pruning bites immediately. Re-encountering the same
+            // candidate later can never displace it (not strictly closer,
+            // not a lower index), so the argmin is unchanged.
+            if (gcx >= pcx - 2 && gcx <= pcx + 2 && gcy >= pcy - 2 &&
+                gcy <= pcy + 2) {
+                const double dx0 = X[i] - sx, dy0 = Y[i] - sy;
+                bestD = dx0 * dx0 + dy0 * dy0;
+                best = static_cast<int64_t>(i);
+            }
+            for (int o = 0; o < 25; ++o) {
+                const int64_t cx = pcx + kOff[o][0];
+                const int64_t cy = pcy + kOff[o][1];
+                if (cy < cy0 || cy > cy1 || cx < cx0 || cx > cx1) continue;
+                const size_t c =
+                    static_cast<size_t>(cy - cy0) * cw + (cx - cx0);
+                if (!bbAny[c]) continue;
+                if (o > 0) {
+                    const double ddx = std::max(
+                        std::max(bbMinX[c] - sx, sx - bbMaxX[c]), 0.0);
+                    const double ddy = std::max(
+                        std::max(bbMinY[c] - sy, sy - bbMaxY[c]), 0.0);
+                    if (ddx * ddx + ddy * ddy > bestD) continue;
+                }
+                const size_t base = c * slots;
+                for (int sl = 0; sl < slots; ++sl) {
+                    const size_t j = base + sl;
+                    if (!A[j]) continue;
+                    const double dx = X[j] - sx, dy = Y[j] - sy;
+                    const double d = dx * dx + dy * dy;
+                    if (d < bestD ||
+                        (d == bestD && static_cast<int64_t>(j) < best)) {
+                        bestD = d;
+                        best = static_cast<int64_t>(j);
+                    }
+                }
+            }
+            if (best != static_cast<int64_t>(i)) continue;
             ++hits;
             const double d = density(sx, sy);
             wsum += d;
@@ -208,9 +307,6 @@ void VoronoiStipple::render(const RenderRegion& r, const float* lumaEnc,
             st.mxx = xx / wsum - st.cx * st.cx;
             st.mxy = xy / wsum - st.cx * st.cy;
             st.myy = yy / wsum - st.cy * st.cy;
-        } else {
-            st.cx = X[i];
-            st.cy = Y[i];
         }
         return st;
     };
@@ -238,6 +334,7 @@ void VoronoiStipple::render(const RenderRegion& r, const float* lumaEnc,
     std::vector<double> nextX(nSites), nextY(nSites);
     std::vector<uint8_t> nextAct(nSites);
     for (int it = 1; it <= effIterations_; ++it) {
+        rebuildBB(posX, posY, act);
         std::fill(nextAct.begin(), nextAct.end(), 0);
         const double band =
             p_.hysteresis / 2.0 + p_.hysteresisDelta * (it - 1);
@@ -300,6 +397,7 @@ void VoronoiStipple::render(const RenderRegion& r, const float* lumaEnc,
     }
 
     // Final mass pass at the settled positions -> dot radii.
+    rebuildBB(posX, posY, act);
     std::vector<float> radius(nSites, 0.0f);
     for (int cy = 0; cy < ch; ++cy)
         for (int cx = 0; cx < cw; ++cx) {
@@ -333,33 +431,44 @@ void VoronoiStipple::render(const RenderRegion& r, const float* lumaEnc,
     // Rasterize: coverage with a 1px soft edge; nearest covering site
     // wins the ink color in image mode.
     const float* ctx = r.colorCtx;
+    std::vector<int32_t> rcand;
+    rcand.reserve(64);
+    int64_t curCX = INT64_MIN, curCY = INT64_MIN;
     for (int y = 0; y < h; ++y) {
         const double gy = static_cast<double>(r.y0 + y) + 0.5;
         for (int x = 0; x < w; ++x) {
             const double gx = static_cast<double>(r.x0 + x) + 0.5;
             const int64_t pcx = static_cast<int64_t>(std::floor(gx / s));
             const int64_t pcy = static_cast<int64_t>(std::floor(gy / s));
+            if (pcx != curCX || pcy != curCY) {
+                // All pixels of a spacing cell share one candidate list.
+                curCX = pcx;
+                curCY = pcy;
+                rcand.clear();
+                for (int64_t cy = pcy - ring; cy <= pcy + ring; ++cy) {
+                    if (cy < cy0 || cy > cy1) continue;
+                    for (int64_t cx = pcx - ring; cx <= pcx + ring; ++cx) {
+                        if (cx < cx0 || cx > cx1) continue;
+                        const auto& b =
+                            buckets[static_cast<size_t>(cy - cy0) * cw +
+                                    (cx - cx0)];
+                        rcand.insert(rcand.end(), b.begin(), b.end());
+                    }
+                }
+            }
             float cov = 0.0f;
             int32_t covSite = -1;
-            for (int64_t cy = pcy - ring; cy <= pcy + ring; ++cy) {
-                if (cy < cy0 || cy > cy1) continue;
-                for (int64_t cx = pcx - ring; cx <= pcx + ring; ++cx) {
-                    if (cx < cx0 || cx > cx1) continue;
-                    const auto& b =
-                        buckets[static_cast<size_t>(cy - cy0) * cw +
-                                (cx - cx0)];
-                    for (int32_t i : b) {
-                        const double dx = posX[static_cast<size_t>(i)] - gx;
-                        const double dy = posY[static_cast<size_t>(i)] - gy;
-                        const double dist = std::sqrt(dx * dx + dy * dy);
-                        const float c = static_cast<float>(std::clamp(
-                            radius[static_cast<size_t>(i)] + 0.5 - dist, 0.0,
-                            1.0));
-                        if (c > cov) {
-                            cov = c;
-                            covSite = i;
-                        }
-                    }
+            for (int32_t i : rcand) {
+                const double dx = posX[static_cast<size_t>(i)] - gx;
+                const double dy = posY[static_cast<size_t>(i)] - gy;
+                const double d2 = dx * dx + dy * dy;
+                const double rr = radius[static_cast<size_t>(i)] + 0.5;
+                if (d2 >= rr * rr) continue; // coverage would be zero
+                const float c = static_cast<float>(
+                    std::clamp(rr - std::sqrt(d2), 0.0, 1.0));
+                if (c > cov) {
+                    cov = c;
+                    covSite = i;
                 }
             }
 

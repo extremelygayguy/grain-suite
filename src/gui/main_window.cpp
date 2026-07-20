@@ -2145,7 +2145,8 @@ void MainWindow::startRender() {
                   big.data());
         if (enabled) {
             stack->pointOps.apply(big.data(), bw * bh, ch);
-            renderStackOnCrop(big.data(), core, ch, *stack, 256, 0);
+            renderStackOnCrop(big.data(), core, ch, *stack,
+                              std::clamp(2 * grow, 256, 1024), 0);
         }
         std::vector<float> buf(static_cast<size_t>(v.outW) * v.outH * ch);
         for (int y = 0; y < v.outH; ++y)
@@ -2244,7 +2245,8 @@ void MainWindow::startAccurateRender(const Viewport::View& v, uint64_t gen,
             stack->pointOps.apply(big.data(), bw2 * bh2, ch);
             RenderRegion core{v.x0, ys, static_cast<int>(fw), sh, info.width,
                               info.height};
-            renderStackOnCrop(big.data(), core, ch, *stack, 256, 0);
+            renderStackOnCrop(big.data(), core, ch, *stack,
+                              std::clamp(2 * grow, 256, 1024), 0);
             slab.resize(static_cast<size_t>(fw) * sh * ch);
             for (int y = 0; y < sh; ++y)
                 std::copy_n(big.data() + ((static_cast<size_t>(grow) + y) * bw2 +

@@ -447,7 +447,14 @@ void applyGrainPass(ImageReader& reader, ImageWriter& writer,
     const ImageInfo& info = reader.info();
     const int64_t width = info.width, height = info.height;
     const int ch = info.channels;
-    const int tileSize = std::max(64, opt.tileSize);
+    // Margin-heavy stacks (voronoi especially) waste most of their work
+    // re-rendering overlapping context windows when tiles are small: the
+    // per-tile cost scales with (tile + 2*grow)^2 / tile^2. Growing the
+    // tile toward 2*grow slashes that overlap; tile invariance guarantees
+    // the output is bit-identical for any tile size.
+    const int growAll = stackTotalGrow(stack, reader.info().width);
+    const int tileSize =
+        std::clamp(2 * growAll, std::max(64, opt.tileSize), 1024);
     const int m = stackLumaMargin(stack, width);
 
     std::vector<float> band(static_cast<size_t>(width) * tileSize * ch);
@@ -580,7 +587,11 @@ void applyGrainToRegion(float* pixels, const RenderRegion& region,
 void renderGrainPlate(int64_t width, int64_t height, ImageWriter& writer,
                       const GrainStack& stack, const PipelineOptions& opt) {
     const int ch = 3;
-    const int tileSize = std::max(64, opt.tileSize);
+    // Same adaptive tiling as applyGrain: fewer, larger tiles when the
+    // stack's context margins are deep. Output is tile-size invariant.
+    const int growAll = stackTotalGrow(stack, width);
+    const int tileSize =
+        std::clamp(2 * growAll, std::max(64, opt.tileSize), 1024);
     const int m = stackLumaMargin(stack, width);
     std::vector<float> band(static_cast<size_t>(width) * tileSize * ch);
     // The plate's underlying field is constant mid-gray, so the padded
