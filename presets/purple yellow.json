@@ -1,0 +1,82 @@
+{
+  "base": {
+    "brightness": 0.0,
+    "clarity": {
+      "amount": 1.0
+    },
+    "curve": [
+      [
+        0.0,
+        0.0
+      ],
+      [
+        0.1795877052919708,
+        0.3169721086448598
+      ],
+      [
+        0.7636433622262774,
+        0.6046290887850467
+      ],
+      [
+        1.0,
+        1.0
+      ]
+    ]
+  },
+  "grainLayers": [
+    {
+      "blendMode": "add",
+      "enabled": true,
+      "input": "composite",
+      "opacity": 1.0,
+      "parameters": {
+        "blurRadius": 0.5,
+        "ink": [
+          0.08152895420789719,
+          0.0,
+          0.0643472969532013
+        ],
+        "lift": 0.63,
+        "minRadius": 1.5,
+        "noiseType": "blue",
+        "paper": [
+          0.9270008206367493,
+          0.9747921228408813,
+          0.29410240054130554
+        ],
+        "rippleScale": 53.0,
+        "seed": 395864,
+        "sharpen": 0.44
+      },
+      "type": "inkStipple"
+    },
+    {
+      "blendIf": {
+        "this": [
+          0.0,
+          0.0,
+          1.0,
+          1.0
+        ],
+        "underlying": [
+          0.15625,
+          0.15625,
+          1.0,
+          1.0
+        ]
+      },
+      "blendMode": "add",
+      "enabled": true,
+      "input": "composite",
+      "opacity": 0.75,
+      "parameters": {
+        "mode": "gaussian",
+        "radius": 6,
+        "seed": 591614
+      },
+      "type": "blur"
+    }
+  ],
+  "name": "Grain Studio session",
+  "version": "1.0"
+}

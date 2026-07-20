@@ -57,6 +57,7 @@ add_library(graincore STATIC
   src/grain/clarity.cpp
   src/grain/pointillist.cpp
   src/grain/ink_stipple.cpp
+  src/grain/high_pass.cpp
   src/grain/blur_layer.cpp
   src/grain/salt_pepper.cpp
 )

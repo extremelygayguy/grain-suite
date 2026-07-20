@@ -142,14 +142,23 @@ QString prettyLayerName(const std::string& type) {
         {QStringLiteral("blackWhite"), QStringLiteral("B&W Mixer")},
         {QStringLiteral("inkStipple"), QStringLiteral("Ink Stipple")},
         {QStringLiteral("blur"), QStringLiteral("Blur")},
-        {QStringLiteral("saltPepper"), QStringLiteral("Salt & Pepper")}};
+        {QStringLiteral("saltPepper"), QStringLiteral("Salt & Pepper")},
+        {QStringLiteral("highPass"), QStringLiteral("High Pass")},
+        {QStringLiteral("invert"), QStringLiteral("Invert")},
+        {QStringLiteral("hueSat"), QStringLiteral("Hue / Saturation")},
+        {QStringLiteral("gradientMap"), QStringLiteral("Gradient Map")}};
     return pretty.value(QString::fromStdString(type),
                         QString::fromStdString(type));
 }
 
 bool isTapType(const std::string& type) {
     return type == "halation" || type == "pointillist" ||
-           type == "inkStipple" || type == "blur";
+           type == "inkStipple" || type == "blur" || type == "highPass";
+}
+
+bool isAdjustmentType(const std::string& type) {
+    return type == "blackWhite" || type == "invert" || type == "hueSat" ||
+           type == "gradientMap";
 }
 
 } // namespace
@@ -204,26 +213,37 @@ MainWindow::MainWindow() {
     addBtn->setText(QStringLiteral("＋ Add Grain Layer"));
     addBtn->setPopupMode(QToolButton::InstantPopup);
     auto* addMenu = new QMenu(addBtn);
-    addMenu->addAction(QStringLiteral("Film Grain"), this,
-                       [this] { addLayer("filmGrain"); });
-    addMenu->addAction(QStringLiteral("Stochastic (resolution-independent)"),
-                       this, [this] { addLayer("stochastic"); });
-    addMenu->addAction(QStringLiteral("Spectral Synthesis"), this,
-                       [this] { addLayer("spectral"); });
-    addMenu->addAction(QStringLiteral("Crystal (silver halide simulation)"),
-                       this, [this] { addLayer("crystal"); });
-    addMenu->addAction(QStringLiteral("Halation (highlight glow)"), this,
-                       [this] { addLayer("halation"); });
-    addMenu->addAction(QStringLiteral("Pointillist / Stipple"), this,
-                       [this] { addLayer("pointillist"); });
-    addMenu->addAction(QStringLiteral("Ink Stipple (thresholded noise)"),
-                       this, [this] { addLayer("inkStipple"); });
-    addMenu->addAction(QStringLiteral("Blur (7 algorithms)"), this,
-                       [this] { addLayer("blur"); });
-    addMenu->addAction(QStringLiteral("Salt && Pepper"), this,
-                       [this] { addLayer("saltPepper"); });
-    addMenu->addAction(QStringLiteral("Black && White Mixer (adjustment)"),
-                       this, [this] { addLayer("blackWhite"); });
+    QMenu* grainMenu = addMenu->addMenu(QStringLiteral("Grain"));
+    grainMenu->addAction(QStringLiteral("Film Grain"), this,
+                         [this] { addLayer("filmGrain"); });
+    grainMenu->addAction(QStringLiteral("Stochastic (resolution-independent)"),
+                         this, [this] { addLayer("stochastic"); });
+    grainMenu->addAction(QStringLiteral("Spectral Synthesis"), this,
+                         [this] { addLayer("spectral"); });
+    grainMenu->addAction(QStringLiteral("Crystal (silver halide simulation)"),
+                         this, [this] { addLayer("crystal"); });
+    grainMenu->addAction(QStringLiteral("Salt && Pepper"), this,
+                         [this] { addLayer("saltPepper"); });
+    QMenu* fxMenu = addMenu->addMenu(QStringLiteral("Effects"));
+    fxMenu->addAction(QStringLiteral("Halation (highlight glow)"), this,
+                      [this] { addLayer("halation"); });
+    fxMenu->addAction(QStringLiteral("Pointillist / Stipple"), this,
+                      [this] { addLayer("pointillist"); });
+    fxMenu->addAction(QStringLiteral("Ink Stipple (thresholded noise)"), this,
+                      [this] { addLayer("inkStipple"); });
+    fxMenu->addAction(QStringLiteral("Blur / Low Pass (7 algorithms)"), this,
+                      [this] { addLayer("blur"); });
+    fxMenu->addAction(QStringLiteral("High Pass (sharpen / texture)"), this,
+                      [this] { addLayer("highPass"); });
+    QMenu* adjMenu = addMenu->addMenu(QStringLiteral("Adjustments"));
+    adjMenu->addAction(QStringLiteral("Black && White Mixer"), this,
+                       [this] { addLayer("blackWhite"); });
+    adjMenu->addAction(QStringLiteral("Hue / Saturation"), this,
+                       [this] { addLayer("hueSat"); });
+    adjMenu->addAction(QStringLiteral("Gradient Map (duotone / toning)"), this,
+                       [this] { addLayer("gradientMap"); });
+    adjMenu->addAction(QStringLiteral("Invert (negative)"), this,
+                       [this] { addLayer("invert"); });
     addBtn->setMenu(addMenu);
 
 
@@ -420,12 +440,10 @@ MainWindow::MainWindow() {
 
     // --- status bar ---
     statusInfo_ = new QLabel(QStringLiteral("No image loaded"));
-    previewState_ = new QLabel;
     progress_ = new QProgressBar;
     progress_->setMaximumWidth(220);
     progress_->setVisible(false);
     statusBar()->addWidget(statusInfo_, 1);
-    statusBar()->addPermanentWidget(previewState_);
     statusBar()->addPermanentWidget(progress_);
     setPreviewLight(PreviewLight::Red, QStringLiteral("no image"));
 
@@ -644,12 +662,11 @@ json MainWindow::stackJson() const {
 }
 
 void MainWindow::setPreviewLight(PreviewLight light, const QString& text) {
-    const char* color = light == PreviewLight::Green  ? "#58b368"
-                        : light == PreviewLight::Amber ? "#e8a33d"
-                                                       : "#e05252";
-    previewState_->setStyleSheet(
-        QStringLiteral("color: %1; font-weight: 600;").arg(QLatin1String(color)));
-    previewState_->setText(QStringLiteral("● %1").arg(text));
+    // Centered pill on the viewport, not a corner label.
+    const QColor c = light == PreviewLight::Green   ? QColor(0x58, 0xb3, 0x68)
+                     : light == PreviewLight::Amber ? QColor(0xe8, 0xa3, 0x3d)
+                                                    : QColor(0xe0, 0x52, 0x52);
+    viewport_->setStatus(c, text);
 }
 
 void MainWindow::rebuildStack() {
@@ -762,6 +779,15 @@ void MainWindow::addLayer(const std::string& type) {
     l.type = type;
     l.params["seed"] = QRandomGenerator::global()->bounded(1, 1000000);
     if (isTapType(type)) l.input = "composite";
+    if (type == "highPass") {
+        l.params["radius"] = 8;
+        l.params["amount"] = 1.0;
+        l.blendMode = "overlay";
+    } else if (type == "invert") {
+        l.params["amount"] = 1.0;
+    } else if (type == "gradientMap") {
+        l.params["midPos"] = 0.5;
+    }
     if (type == "filmGrain") {
         l.params["stockProfile"] = "kodakPortra400";
         l.params["iso"] = 400;
@@ -845,9 +871,9 @@ void MainWindow::updateFlowDiagram() {
         const UiLayer& l = layers_[i];
         FlowDiagram::Item it;
         it.name = prettyLayerName(l.type);
-        it.kind = l.type == "blackWhite" ? FlowDiagram::Kind::Adjustment
-                  : isTapType(l.type)    ? FlowDiagram::Kind::Tap
-                                         : FlowDiagram::Kind::Inline;
+        it.kind = isAdjustmentType(l.type) ? FlowDiagram::Kind::Adjustment
+                  : isTapType(l.type)        ? FlowDiagram::Kind::Tap
+                                             : FlowDiagram::Kind::Inline;
         it.checkpoint = l.input == "composite";
         it.enabled = l.enabled;
         it.gated = !l.blendIfDefault();
@@ -1326,6 +1352,93 @@ void MainWindow::rebuildEditor() {
         editorLayout_->addWidget(box);
         editorLayout_->addStretch(1);
         return; // no blend/seed/grain-response rows for adjustments
+    } else if (l.type == "highPass") {
+        form->addRow(QStringLiteral("Radius (px)"),
+                     sliderRow(0.5, 60, 1, pval(l.params, "radius", 8), 8,
+                               set("radius")));
+        form->addRow(QStringLiteral("Amount"),
+                     sliderRow(0, 4, 2, pval(l.params, "amount", 1), 1,
+                               set("amount")));
+    } else if (l.type == "invert") {
+        form->addRow(QStringLiteral("Amount"),
+                     sliderRow(0, 1, 2, pval(l.params, "amount", 1), 1,
+                               set("amount")));
+        form->addRow(QStringLiteral("Opacity"),
+                     sliderRow(0, 1, 2, l.opacity, 1.0, [this, &l](double v) {
+                         l.opacity = v;
+                         rebuildStack();
+                     }));
+        editorLayout_->addWidget(box);
+        editorLayout_->addStretch(1);
+        return; // adjustments: no blend/seed/grain-response rows
+    } else if (l.type == "hueSat") {
+        form->addRow(QStringLiteral("Hue"),
+                     sliderRow(-180, 180, 0, pval(l.params, "hue", 0), 0,
+                               set("hue")));
+        form->addRow(QStringLiteral("Saturation"),
+                     sliderRow(-1, 1, 2, pval(l.params, "saturation", 0), 0,
+                               set("saturation")));
+        form->addRow(QStringLiteral("Vibrancy"),
+                     sliderRow(-1, 1, 2, pval(l.params, "vibrancy", 0), 0,
+                               set("vibrancy")));
+        form->addRow(QStringLiteral("Lightness"),
+                     sliderRow(-1, 1, 2, pval(l.params, "lightness", 0), 0,
+                               set("lightness")));
+        form->addRow(QStringLiteral("Opacity"),
+                     sliderRow(0, 1, 2, l.opacity, 1.0, [this, &l](double v) {
+                         l.opacity = v;
+                         rebuildStack();
+                     }));
+        editorLayout_->addWidget(box);
+        editorLayout_->addStretch(1);
+        return;
+    } else if (l.type == "gradientMap") {
+        // Luma -> 3-stop gradient: the general form of duotone/toning that
+        // used to hide inside the stipple layers' ink/paper colors.
+        auto colorRow = [this, &l, form](const char* key, double dr, double dg,
+                                         double db, const QString& label) {
+            auto* btn = new QPushButton;
+            btn->setFixedSize(46, 20);
+            auto current = [&l, key, dr, dg, db]() {
+                if (l.params.contains(key) && l.params[key].is_array())
+                    return QColor::fromRgbF(l.params[key][0].get<double>(),
+                                            l.params[key][1].get<double>(),
+                                            l.params[key][2].get<double>());
+                return QColor::fromRgbF(dr, dg, db);
+            };
+            auto styleIt = [btn](const QColor& c) {
+                btn->setStyleSheet(
+                    QStringLiteral("background-color: %1; border: 1px solid "
+                                   "#4a4a4a; border-radius: 4px;")
+                        .arg(c.name()));
+            };
+            styleIt(current());
+            connect(btn, &QPushButton::clicked, this,
+                    [this, &l, key, current, styleIt] {
+                        QColor picked = QColorDialog::getColor(
+                            current(), this, QStringLiteral("Pick color"));
+                        if (!picked.isValid()) return;
+                        l.params[key] = json::array(
+                            {picked.redF(), picked.greenF(), picked.blueF()});
+                        styleIt(picked);
+                        rebuildStack();
+                    });
+            form->addRow(label, btn);
+        };
+        colorRow("shadowColor", 0.05, 0.02, 0.10, QStringLiteral("Shadows"));
+        colorRow("midColor", 0.55, 0.30, 0.25, QStringLiteral("Midtones"));
+        colorRow("highColor", 0.98, 0.94, 0.85, QStringLiteral("Highlights"));
+        form->addRow(QStringLiteral("Mid position"),
+                     sliderRow(0.05, 0.95, 2, pval(l.params, "midPos", 0.5),
+                               0.5, set("midPos")));
+        form->addRow(QStringLiteral("Opacity"),
+                     sliderRow(0, 1, 2, l.opacity, 1.0, [this, &l](double v) {
+                         l.opacity = v;
+                         rebuildStack();
+                     }));
+        editorLayout_->addWidget(box);
+        editorLayout_->addStretch(1);
+        return;
     } else if (l.type == "halation") {
         form->addRow(QStringLiteral("Threshold"),
                      sliderRow(0, 0.99, 2, pval(l.params, "threshold", 0.65), 0.65,
@@ -1611,47 +1724,6 @@ void MainWindow::rebuildBaseEditor() {
                sliderRow(-1, 1, 2, get({"vibrancy"}, 0.0), 0.0, setp({"vibrancy"})));
     baseLayout_->addWidget(colorBox);
 
-    auto* hal = new QGroupBox(QStringLiteral("HALATION"));
-    hal->setCheckable(true);
-    hal->setChecked(baseJson_.contains("halation") &&
-                    baseJson_["halation"].value("enabled", true));
-    connect(hal, &QGroupBox::toggled, this, [this](bool on) {
-        baseJson_["halation"]["enabled"] = on;
-        rebuildStack();
-    });
-    auto* hf = new QFormLayout(hal);
-    hf->addRow(QStringLiteral("Threshold"),
-               sliderRow(0, 0.99, 2, get({"halation", "threshold"}, 0.65), 0.65,
-                         setp({"halation", "threshold"})));
-    hf->addRow(QStringLiteral("Radius (µm)"),
-               sliderRow(20, 2000, 0, get({"halation", "radius"}, 600), 600,
-                         setp({"halation", "radius"})));
-    hf->addRow(QStringLiteral("Strength"),
-               sliderRow(0, 2, 2, get({"halation", "strength"}, 0.6), 0.6,
-                         setp({"halation", "strength"})));
-    {
-        auto tintAt = [this](int i, double def) {
-            if (baseJson_.contains("halation") &&
-                baseJson_["halation"].contains("tint") &&
-                baseJson_["halation"]["tint"].is_array())
-                return baseJson_["halation"]["tint"][i].get<double>();
-            return def;
-        };
-        static const double tintDef[3] = {1.0, 0.30, 0.12};
-        static const char* tintName[3] = {"Tint red", "Tint green", "Tint blue"};
-        for (int i = 0; i < 3; ++i) {
-            auto setTint = [this, tintAt, i](double v) {
-                json t = json::array({tintAt(0, 1.0), tintAt(1, 0.30),
-                                      tintAt(2, 0.12)});
-                t[i] = v;
-                baseJson_["halation"]["tint"] = t;
-                rebuildStack();
-            };
-            hf->addRow(QString::fromUtf8(tintName[i]),
-                       sliderRow(0, 1, 2, tintAt(i, tintDef[i]), tintDef[i], setTint));
-        }
-    }
-    baseLayout_->addWidget(hal);
 
     auto* reset = new QPushButton(QStringLiteral("Reset Base"));
     connect(reset, &QPushButton::clicked, this, [this] {

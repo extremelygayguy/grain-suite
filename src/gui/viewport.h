@@ -5,6 +5,8 @@
 #include <QWidget>
 #include <cstdint>
 
+class QPainter;
+
 namespace grain {
 
 class Viewport : public QWidget {
@@ -43,6 +45,8 @@ public:
     // Achromatic surround behind the image (grey-card steps) + drop shadow.
     void setSurround(const QColor& c);
     void setImageShadow(bool on);
+    // Render-status pill, centered at the viewport's bottom edge.
+    void setStatus(const QColor& dot, const QString& text);
 
 signals:
     void viewChanged();
@@ -56,6 +60,7 @@ protected:
     void wheelEvent(QWheelEvent*) override;
 
 private:
+    void drawStatusPill(QPainter& p);
     int64_t imgW_ = 0, imgH_ = 0;
     double zoom_ = 0.0; // 0 = fit
     double centerX_ = 0.0, centerY_ = 0.0; // image coords at widget center
@@ -64,6 +69,8 @@ private:
     QString overlay_;
     QColor surround_{46, 46, 46}; // 18% grey card
     bool shadow_ = true;
+    QColor statusDot_{224, 82, 82};
+    QString statusText_;
     bool dragging_ = false;
     QPointF dragStart_;
     double dragCX_ = 0.0, dragCY_ = 0.0;

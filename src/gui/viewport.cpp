@@ -115,6 +115,35 @@ void Viewport::setImageShadow(bool on) {
     update();
 }
 
+void Viewport::setStatus(const QColor& dot, const QString& text) {
+    if (statusDot_ == dot && statusText_ == text) return;
+    statusDot_ = dot;
+    statusText_ = text;
+    update();
+}
+
+void Viewport::drawStatusPill(QPainter& p) {
+    if (statusText_.isEmpty()) return;
+    QFont f = p.font();
+    f.setPointSizeF(11.0);
+    p.setFont(f);
+    QFontMetrics fm(f);
+    const double tw = fm.horizontalAdvance(statusText_);
+    const double ph = 22.0;
+    const double pw = tw + 34.0;
+    QRectF pill(rect().center().x() - pw / 2.0, rect().bottom() - ph - 10.0,
+                pw, ph);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor(18, 18, 18, 195));
+    p.drawRoundedRect(pill, ph / 2.0, ph / 2.0);
+    p.setBrush(statusDot_);
+    p.drawEllipse(QPointF(pill.left() + 13.0, pill.center().y()), 4.0, 4.0);
+    p.setPen(QColor(200, 200, 200));
+    p.drawText(pill.adjusted(22, 0, -8, 0), Qt::AlignVCenter | Qt::AlignLeft,
+               statusText_);
+}
+
 void Viewport::paintEvent(QPaintEvent*) {
     QPainter p(this);
     p.fillRect(rect(), surround_);
@@ -125,6 +154,7 @@ void Viewport::paintEvent(QPaintEvent*) {
                    imgW_ > 0 ? QStringLiteral("Rendering preview…")
                              : QStringLiteral("Drop an image here to begin\n"
                                               "(TIFF, PNG, or JPEG — or use Open Image…)"));
+        drawStatusPill(p);
         return;
     }
     // Map the (possibly stale) preview into the current view so pan/zoom
@@ -163,6 +193,7 @@ void Viewport::paintEvent(QPaintEvent*) {
         p.setPen(QColor(232, 163, 61)); // amber
         p.drawText(box, Qt::AlignCenter, overlay_);
     }
+    drawStatusPill(p);
 }
 
 void Viewport::resizeEvent(QResizeEvent*) { emit viewChanged(); }

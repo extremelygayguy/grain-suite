@@ -10,7 +10,9 @@
 #include "grain/crystal.h"
 #include "grain/film_grain.h"
 #include "grain/halation.h"
+#include "grain/adjust_layers.h"
 #include "grain/blur_layer.h"
+#include "grain/high_pass.h"
 #include "grain/bw_mixer.h"
 #include "grain/ink_stipple.h"
 #include "grain/pointillist.h"
@@ -291,6 +293,12 @@ GrainStack loadStackFromJson(const std::string& jsonText) {
         else if (layer.type == "inkStipple")
             layer.model = makeInkStipple(params);
         else if (layer.type == "blur") layer.model = makeBlur(params);
+        else if (layer.type == "highPass") {
+            HighPassParams hp;
+            hp.radius = params.value("radius", hp.radius);
+            hp.amount = params.value("amount", hp.amount);
+            layer.model = std::make_shared<HighPassLayer>(hp);
+        }
         else if (layer.type == "saltPepper")
             layer.model = makeSaltPepper(params);
         else if (layer.type == "blackWhite") {
@@ -302,15 +310,40 @@ GrainStack loadStackFromJson(const std::string& jsonText) {
             bw.blues = params.value("blues", bw.blues);
             bw.magentas = params.value("magentas", bw.magentas);
             layer.adjustment = std::make_shared<BwMixer>(bw);
+        } else if (layer.type == "invert") {
+            layer.adjustment = std::make_shared<InvertAdjust>(
+                params.value("amount", 1.0f));
+        } else if (layer.type == "hueSat") {
+            HueSatParams hs;
+            hs.hue = params.value("hue", hs.hue);
+            hs.saturation = params.value("saturation", hs.saturation);
+            hs.vibrancy = params.value("vibrancy", hs.vibrancy);
+            hs.lightness = params.value("lightness", hs.lightness);
+            layer.adjustment = std::make_shared<HueSatAdjust>(hs);
+        } else if (layer.type == "gradientMap") {
+            GradientMapParams gm;
+            auto readCol = [&](const char* key, float* dst) {
+                if (params.contains(key) && params[key].is_array() &&
+                    params[key].size() == 3)
+                    for (int i = 0; i < 3; ++i)
+                        dst[i] = params[key][i].get<float>();
+            };
+            readCol("shadowColor", gm.shadow);
+            readCol("midColor", gm.mid);
+            readCol("highColor", gm.high);
+            gm.midPos = params.value("midPos", gm.midPos);
+            layer.adjustment = std::make_shared<GradientMapAdjust>(gm);
         } else
             throw std::runtime_error(
                 "unknown grain layer type \"" + layer.type +
                 "\" (supported: filmGrain, stochastic, spectral, crystal, "
-                "halation, pointillist, inkStipple, blur, saltPepper, "
-                "blackWhite)");
+                "halation, pointillist, inkStipple, blur, highPass, "
+                "saltPepper, blackWhite, invert, hueSat, gradientMap)");
         if (jl.contains("opacity")) layer.opacity = pct(jl["opacity"]);
         // Halation is a glow: screen (lighten-only) is its natural default.
-        std::string defaultBlend = layer.type == "halation" ? "screen" : "add";
+        std::string defaultBlend = layer.type == "halation"   ? "screen"
+                                   : layer.type == "highPass" ? "overlay"
+                                                              : "add";
         layer.blendMode = blendModeFromString(jl.value("blendMode", defaultBlend));
         layer.enabled = jl.value("enabled", true);
         // Context-reading (tap) layers default to serial chaining — the
@@ -318,7 +351,8 @@ GrainStack loadStackFromJson(const std::string& jsonText) {
         // explicit opt-in ("input": "original").
         bool tapDefault = layer.type == "halation" ||
                           layer.type == "pointillist" ||
-                          layer.type == "inkStipple" || layer.type == "blur";
+                          layer.type == "inkStipple" ||
+                          layer.type == "blur" || layer.type == "highPass";
         layer.fromComposite =
             jl.value("input", tapDefault ? std::string("composite")
                                          : std::string("original")) ==

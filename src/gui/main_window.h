@@ -132,7 +132,6 @@ private:
     void computeHistograms();
     QComboBox* zoomBox_ = nullptr;
     QLabel* statusInfo_ = nullptr;
-    QLabel* previewState_ = nullptr;
     QProgressBar* progress_ = nullptr;
     QTimer* debounce_ = nullptr;
 

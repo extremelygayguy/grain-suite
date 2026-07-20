@@ -15,6 +15,8 @@
 #include "core/pipeline.h"
 #include "core/rng.h"
 #include "core/stack.h"
+#include "grain/adjust_layers.h"
+#include "grain/high_pass.h"
 
 using namespace grain;
 
@@ -882,6 +884,104 @@ void testGrainPlateStats() {
     CHECK(std > 0.005 && std < 0.15);
 }
 
+void testAdjustAndHighPass() {
+    // Invert: amount 1 is the negative; applying twice restores.
+    {
+        InvertAdjust inv(1.0f);
+        float px[3] = {0.25f, 0.5f, 0.8f};
+        inv.apply(px);
+        CHECK(std::fabs(px[0] - 0.75f) < 1e-6f);
+        inv.apply(px);
+        CHECK(std::fabs(px[0] - 0.25f) < 1e-6f);
+        CHECK(std::fabs(px[2] - 0.8f) < 1e-6f);
+    }
+    // HueSat: all-zero parameters are an exact no-op.
+    {
+        HueSatAdjust hs(HueSatParams{});
+        float px[3] = {0.3f, 0.6f, 0.1f};
+        hs.apply(px);
+        CHECK(std::fabs(px[0] - 0.3f) < 1e-5f);
+        CHECK(std::fabs(px[1] - 0.6f) < 1e-5f);
+        CHECK(std::fabs(px[2] - 0.1f) < 1e-5f);
+    }
+    // GradientMap: black lands on the shadow stop, white on the highlight.
+    {
+        GradientMapParams gm;
+        gm.shadow[0] = 0.1f; gm.shadow[2] = 0.2f;
+        gm.high[1] = 1.0f; gm.high[2] = 0.8f;
+        GradientMapAdjust g(gm);
+        float lo[3] = {0, 0, 0}, hi[3] = {1, 1, 1};
+        g.apply(lo);
+        g.apply(hi);
+        CHECK(std::fabs(lo[0] - 0.1f) < 1e-5f);
+        CHECK(std::fabs(lo[2] - 0.2f) < 1e-5f);
+        CHECK(std::fabs(hi[2] - 0.8f) < 1e-5f);
+    }
+    // High pass: tile-invariant, and flat input has zero detail energy.
+    {
+        HighPassParams hp;
+        hp.radius = 4;
+        hp.amount = 1.5f;
+        HighPassLayer layer(hp);
+        const int m = layer.lumaMarginFor(64);
+        const int w = 32, h = 24;
+        auto renderAt = [&](int64_t x0, int64_t y0, int cw, int ch,
+                            bool flat) {
+            std::vector<float> ctx(static_cast<size_t>(cw + 2 * m) *
+                                   (ch + 2 * m) * 3);
+            for (int y = -m; y < ch + m; ++y)
+                for (int x = -m; x < cw + m; ++x) {
+                    float v = flat ? 0.5f
+                                   : 0.5f + 0.4f *
+                                         std::sin((x0 + x) * 0.35f) *
+                                         std::cos((y0 + y) * 0.21f);
+                    for (int c = 0; c < 3; ++c)
+                        ctx[(static_cast<size_t>(y + m) * (cw + 2 * m) +
+                             (x + m)) * 3 + c] = v * (c == 1 ? 0.9f : 1.0f);
+                }
+            RenderRegion r{x0, y0, cw, ch, 64, 64};
+            r.lumaMargin = m;
+            r.lumaStride = cw + 2 * m;
+            r.colorCtx = ctx.data();
+            std::vector<float> out(static_cast<size_t>(cw) * ch * 3);
+            layer.render(r, nullptr, out.data());
+            return out;
+        };
+        auto whole = renderAt(5, 3, w, h, false);
+        auto top = renderAt(5, 3, w, h / 2, false);
+        auto bot = renderAt(5, 3 + h / 2, w, h / 2, false);
+        bool same = true;
+        for (int y = 0; y < h && same; ++y)
+            for (int x = 0; x < w * 3; ++x) {
+                float a = whole[static_cast<size_t>(y) * w * 3 + x];
+                float b = y < h / 2
+                              ? top[static_cast<size_t>(y) * w * 3 + x]
+                              : bot[static_cast<size_t>(y - h / 2) * w * 3 + x];
+                if (a != b) { same = false; break; }
+            }
+        CHECK(same);
+        auto flat = renderAt(0, 0, w, h, true);
+        float peak = 0.0f;
+        for (float v : flat) peak = std::max(peak, std::fabs(v));
+        CHECK(peak < 1e-5f);
+    }
+    // The new types parse, with their routing/blend defaults.
+    {
+        GrainStack st = loadStackFromJson(R"({"name":"t","grainLayers":[
+            {"type":"highPass","parameters":{"radius":6,"amount":2}},
+            {"type":"invert"},
+            {"type":"hueSat","parameters":{"hue":90}},
+            {"type":"gradientMap","parameters":{"midPos":0.4}}]})");
+        CHECK(st.layers.size() == 4);
+        CHECK(st.layers[0].model != nullptr);
+        CHECK(st.layers[0].blendMode == BlendMode::Overlay);
+        CHECK(st.layers[0].fromComposite);
+        CHECK(st.layers[1].adjustment != nullptr);
+        CHECK(st.layers[2].adjustment != nullptr);
+        CHECK(st.layers[3].adjustment != nullptr);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -907,6 +1007,7 @@ int main() {
     testRawReaderOnWorkerThread();
     testGrayAndAlphaChannels();
     testGrainPlateStats();
+    testAdjustAndHighPass();
     if (failures == 0) {
         std::printf("all tests passed\n");
         return 0;

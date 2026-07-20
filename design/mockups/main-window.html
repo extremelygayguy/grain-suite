@@ -57,7 +57,11 @@
   .statusbar { height: 26px; background: #232323; border-top: 1px solid #1c1c1c;
                display: flex; align-items: center; gap: 8px; padding: 0 12px;
                font-size: 11px; color: #9a9aa0; }
-  .dot { width: 9px; height: 9px; border-radius: 50%; background: #58b368; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #58b368; }
+  .statuspill { position: absolute; bottom: 12px; left: 50%;
+                transform: translateX(-50%); display: flex; align-items: center;
+                gap: 7px; background: rgba(18,18,18,.76); border-radius: 11px;
+                padding: 4px 12px; font-size: 11px; color: #c8c8c8; }
 </style>
 
 <div class="win">
@@ -103,11 +107,6 @@
         <div class="srow"><label>Saturation</label><div class="track"><b style="width:50%"></b><i style="left:50%"></i></div><span class="spin">0,00</span><span class="rst">↺</span></div>
         <div class="srow"><label>Vibrancy</label><div class="track"><b style="width:58%"></b><i style="left:58%"></i></div><span class="spin">0,16</span><span class="rst">↺</span></div>
       </div>
-      <div class="gbox"><span class="t">Halation</span>
-        <div class="srow"><label>Threshold</label><div class="track"><b style="width:65%"></b><i style="left:65%"></i></div><span class="spin">0,65</span><span class="rst">↺</span></div>
-        <div class="srow"><label>Radius (µm)</label><div class="track"><b style="width:40%"></b><i style="left:40%"></i></div><span class="spin">600</span><span class="rst">↺</span></div>
-        <div class="srow"><label>Strength</label><div class="track"><b style="width:35%"></b><i style="left:35%"></i></div><span class="spin">0,60</span><span class="rst">↺</span></div>
-      </div>
     </div>
 
     <!-- CENTER: viewport, 18% grey surround, optional drop shadow -->
@@ -120,6 +119,7 @@
         <filter id="n"><feTurbulence baseFrequency="0.9" numOctaves="2"/></filter>
         <rect width="560" height="420" filter="url(#n)" opacity="0.05"/>
       </svg>
+      <div class="statuspill"><span class="dot"></span> pixel-perfect (full-res)</div>
     </div>
 
     <!-- RIGHT: add layer, signal flow, layer settings, blend if -->
@@ -175,7 +175,5 @@
   </div>
   <div class="statusbar">
     <span>_DSF6944 1.tif — 11648 × 8736 · 3 channel(s) · 16-bit · ICC</span>
-    <span style="margin-left:auto; display:flex; align-items:center; gap:7px; color:#58b368">
-      <span class="dot"></span> pixel-perfect (full-res)</span>
   </div>
 </div>
