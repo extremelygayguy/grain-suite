@@ -25,6 +25,10 @@ struct RenderRegion {
     // model returns wantsColorContext(). Gray sources replicate their
     // value across R=G=B. Null otherwise.
     const float* colorCtx = nullptr;
+    // True only on the GUI's decimated draft renders: models MAY use a
+    // faster approximate path (e.g. a GPU fp32 solve). Refines, bakes,
+    // exports and the CLI never set this — those stay bit-exact.
+    bool draft = false;
 };
 
 class GrainModel {

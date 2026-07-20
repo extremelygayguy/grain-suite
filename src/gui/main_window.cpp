@@ -2137,6 +2137,7 @@ void MainWindow::startRender() {
         RenderRegion core{v.x0 / v.step, v.y0 / v.step, v.outW, v.outH,
                           std::max<int64_t>(1, doc->info().width / v.step),
                           std::max<int64_t>(1, doc->info().height / v.step)};
+        core.draft = v.step > 1; // step-1 drafts are export-exact; keep them so
         int grow = enabled ? stackTotalGrow(*stack, core.imageWidth) : 0;
         int bw = v.outW + 2 * grow, bh = v.outH + 2 * grow;
         std::vector<float> big(static_cast<size_t>(bw) * bh * ch);

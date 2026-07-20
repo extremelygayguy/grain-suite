@@ -8,6 +8,7 @@
 
 #include "core/color.h"
 #include "core/rng.h"
+#include "gpu/voronoi_gpu.h"
 
 namespace grain {
 
@@ -128,6 +129,40 @@ void VoronoiStipple::render(const RenderRegion& r, const float* lumaEnc,
             act[i] = 1;
         }
 
+    // Draft tier: hand the whole relaxation to the GPU when allowed. The
+    // fp32 solve reuses the exact hashed sample streams, so its dots land
+    // within a fraction of a pixel of the CPU's doubles — draft-grade by
+    // contract. Refines, bakes, exports and the CLI never set r.draft,
+    // so the exact CPU solve below remains the only source of truth.
+    std::vector<float> radius(nSites, 0.0f);
+    bool gpuSolved = false;
+    if (r.draft && !adaptive && effIterations_ > 0 &&
+        gpuVoronoiRelaxAvailable()) {
+        GpuVoronoiDesc gd;
+        gd.px0 = px0;
+        gd.py0 = py0;
+        gd.pw = pw;
+        gd.ph = ph;
+        gd.stride = stride;
+        gd.cx0 = cx0;
+        gd.cy0 = cy0;
+        gd.cw = cw;
+        gd.ch = ch;
+        gd.spacing = p_.spacing;
+        gd.iterations = effIterations_;
+        gd.samples = p_.samples;
+        gd.seed = p_.seed;
+        gd.gamma = p_.gamma;
+        gd.invertTone = p_.invertTone;
+        gd.jitter = p_.jitter;
+        gd.dotScale = p_.dotScale;
+        gd.minRadius = p_.minRadius;
+        gd.maxRadius = maxR_;
+        gd.sampleReach = static_cast<float>(kSampleReach);
+        gd.moveClamp = static_cast<float>(kMoveClamp);
+        gpuSolved = gpuVoronoiRelaxSolve(gd, lumaEnc, posX, posY, radius);
+    }
+    if (!gpuSolved) {
     // Per-cell extrema of encoded luma: pure-paper regions (density
     // identically zero over a site's whole sampling disc, i.e. encoded
     // luma pinned at 1) skip their Monte-Carlo work outright — the
@@ -398,7 +433,6 @@ void VoronoiStipple::render(const RenderRegion& r, const float* lumaEnc,
 
     // Final mass pass at the settled positions -> dot radii.
     rebuildBB(posX, posY, act);
-    std::vector<float> radius(nSites, 0.0f);
     for (int cy = 0; cy < ch; ++cy)
         for (int cx = 0; cx < cw; ++cx) {
             const size_t base = (static_cast<size_t>(cy) * cw + cx) * slots;
@@ -414,6 +448,8 @@ void VoronoiStipple::render(const RenderRegion& r, const float* lumaEnc,
                 radius[i] = static_cast<float>(std::min(rad, double(maxR_)));
             }
         }
+
+    } // !gpuSolved
 
     // Bucket final positions for per-pixel lookup (lookup structure only;
     // has no effect on values).

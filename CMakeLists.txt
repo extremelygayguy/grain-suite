@@ -76,6 +76,16 @@ target_link_libraries(graincore PUBLIC
   TIFF::TIFF PNG::PNG JPEG::JPEG ZLIB::ZLIB nlohmann_json::nlohmann_json
   ${FFTWF_LIBRARY} ${LCMS2_LIBRARY} ${LIBRAW_LIBRARY}
 )
+
+if(APPLE)
+  target_sources(graincore PRIVATE src/gpu/voronoi_metal.mm)
+  set_source_files_properties(src/gpu/voronoi_metal.mm
+    PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+  target_link_libraries(graincore PUBLIC
+    "-framework Metal" "-framework Foundation")
+else()
+  target_sources(graincore PRIVATE src/gpu/voronoi_gpu_stub.cpp)
+endif()
 target_compile_options(graincore PRIVATE -Wall -Wextra)
 
 add_executable(graingen src/cli/main.cpp)

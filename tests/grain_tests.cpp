@@ -18,6 +18,7 @@
 #include "grain/adjust_layers.h"
 #include "grain/high_pass.h"
 #include "grain/voronoi_stipple.h"
+#include "gpu/voronoi_gpu.h"
 
 using namespace grain;
 
@@ -1132,6 +1133,53 @@ void testAdjustAndHighPass() {
     }
 }
 
+void testVoronoiGpuDraft() {
+    if (!gpuVoronoiRelaxAvailable()) {
+        std::printf("  (no Metal device — GPU draft test skipped)\n");
+        return;
+    }
+    VoronoiStippleParams vp;
+    vp.spacing = 8;
+    vp.iterations = 3;
+    vp.samples = 24;
+    vp.seed = 5;
+    VoronoiStipple mdl(vp);
+    const int m = mdl.lumaMarginFor(256);
+    const int w = 64, h = 48;
+    auto renderIt = [&](bool draft) {
+        const int Pw = w + 2 * m, Ph = h + 2 * m;
+        std::vector<float> luma(static_cast<size_t>(Pw) * Ph);
+        std::vector<float> ctx(static_cast<size_t>(Pw) * Ph * 3);
+        for (int y = 0; y < Ph; ++y)
+            for (int x = 0; x < Pw; ++x) {
+                int64_t gx = 40 - m + x, gy = 30 - m + y;
+                float v = 0.5f + 0.45f * std::sin(gx * 0.05f) *
+                                      std::cos(gy * 0.041f);
+                luma[static_cast<size_t>(y) * Pw + x] = v;
+                for (int c = 0; c < 3; ++c)
+                    ctx[(static_cast<size_t>(y) * Pw + x) * 3 + c] = v;
+            }
+        RenderRegion r{40, 30, w, h, 4096, 4096};
+        r.lumaMargin = m;
+        r.lumaStride = Pw;
+        r.colorCtx = ctx.data();
+        r.draft = draft;
+        std::vector<float> out(static_cast<size_t>(w) * h * 3);
+        mdl.render(r, luma.data(), out.data());
+        return out;
+    };
+    auto exact = renderIt(false);
+    auto gpu = renderIt(true);
+    double sum = 0.0;
+    for (size_t i = 0; i < exact.size(); ++i)
+        sum += std::fabs(static_cast<double>(exact[i]) - gpu[i]);
+    const double mean = sum / static_cast<double>(exact.size());
+    CHECK(mean < 0.05); // fields visually equivalent, not bit-equal
+    float mn = 0.0f;
+    for (float v : gpu) mn = std::min(mn, v);
+    CHECK(mn < -0.01f); // the GPU draft actually drew ink
+}
+
 } // namespace
 
 int main() {
@@ -1158,6 +1206,7 @@ int main() {
     testGrayAndAlphaChannels();
     testGrainPlateStats();
     testAdjustAndHighPass();
+    testVoronoiGpuDraft();
     if (failures == 0) {
         std::printf("all tests passed\n");
         return 0;
