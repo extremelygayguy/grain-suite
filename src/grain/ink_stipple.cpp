@@ -85,7 +85,7 @@ StippleNoise stippleNoiseFromString(const std::string& s) {
 }
 
 InkStipple::InkStipple(InkStippleParams p) : p_(std::move(p)) {
-    p_.blurRadius = std::clamp(p_.blurRadius, 0.5f, 12.0f);
+    p_.blurRadius = std::clamp(p_.blurRadius, 0.0f, 12.0f); // 0 = pre-blur off
     p_.lift = std::clamp(p_.lift, 0.0f, 0.8f);
     p_.noiseAmount = std::clamp(p_.noiseAmount, 0.0f, 2.0f);
     p_.noiseScale = std::clamp(p_.noiseScale, 1.0f, 64.0f);
@@ -120,39 +120,48 @@ void InkStipple::render(const RenderRegion& r, const float* lumaEnc,
     const int P = w + 2 * m, Q = h + 2 * m; // padded plane dims
 
     // 1. Gaussian blur of luma (separable) over the padded plane.
+    //    Radius 0 = pre-blur off: the chain reads the source tone
+    //    directly and both convolution passes are skipped.
     float sigma = p_.blurRadius * 0.5f;
-    int K = std::max(1, static_cast<int>(std::ceil(3.0f * sigma)));
-    std::vector<float> kernel(static_cast<size_t>(K) + 1);
-    float ksum = 0.0f;
-    for (int i = 0; i <= K; ++i) {
-        kernel[static_cast<size_t>(i)] =
-            std::exp(-0.5f * i * i / (sigma * sigma));
-        ksum += kernel[static_cast<size_t>(i)] * (i == 0 ? 1.0f : 2.0f);
-    }
-    for (float& k : kernel) k /= ksum;
-
-    std::vector<float> hpass(static_cast<size_t>(P) * Q);
-    for (int y = 0; y < Q; ++y) {
-        const float* lrow = lumaEnc + static_cast<size_t>(y) * stride;
-        float* hrow = hpass.data() + static_cast<size_t>(y) * P;
-        for (int x = 0; x < P; ++x) {
-            float acc = kernel[0] * lrow[x];
-            for (int i = 1; i <= K; ++i)
-                acc += kernel[static_cast<size_t>(i)] *
-                       (lrow[std::max(x - i, 0)] + lrow[std::min(x + i, P - 1)]);
-            hrow[x] = acc;
-        }
-    }
     std::vector<float> blurred(static_cast<size_t>(P) * Q);
-    for (int y = 0; y < Q; ++y)
-        for (int x = 0; x < P; ++x) {
-            float acc = kernel[0] * hpass[static_cast<size_t>(y) * P + x];
-            for (int i = 1; i <= K; ++i)
-                acc += kernel[static_cast<size_t>(i)] *
-                       (hpass[static_cast<size_t>(std::max(y - i, 0)) * P + x] +
-                        hpass[static_cast<size_t>(std::min(y + i, Q - 1)) * P + x]);
-            blurred[static_cast<size_t>(y) * P + x] = acc;
+    if (sigma <= 0.0f) {
+        for (int y = 0; y < Q; ++y)
+            std::copy_n(lumaEnc + static_cast<size_t>(y) * stride, P,
+                        blurred.data() + static_cast<size_t>(y) * P);
+    } else {
+        int K = std::max(1, static_cast<int>(std::ceil(3.0f * sigma)));
+        std::vector<float> kernel(static_cast<size_t>(K) + 1);
+        float ksum = 0.0f;
+        for (int i = 0; i <= K; ++i) {
+            kernel[static_cast<size_t>(i)] =
+                std::exp(-0.5f * i * i / (sigma * sigma));
+            ksum += kernel[static_cast<size_t>(i)] * (i == 0 ? 1.0f : 2.0f);
         }
+        for (float& k : kernel) k /= ksum;
+
+        std::vector<float> hpass(static_cast<size_t>(P) * Q);
+        for (int y = 0; y < Q; ++y) {
+            const float* lrow = lumaEnc + static_cast<size_t>(y) * stride;
+            float* hrow = hpass.data() + static_cast<size_t>(y) * P;
+            for (int x = 0; x < P; ++x) {
+                float acc = kernel[0] * lrow[x];
+                for (int i = 1; i <= K; ++i)
+                    acc += kernel[static_cast<size_t>(i)] *
+                           (lrow[std::max(x - i, 0)] +
+                            lrow[std::min(x + i, P - 1)]);
+                hrow[x] = acc;
+            }
+        }
+        for (int y = 0; y < Q; ++y)
+            for (int x = 0; x < P; ++x) {
+                float acc = kernel[0] * hpass[static_cast<size_t>(y) * P + x];
+                for (int i = 1; i <= K; ++i)
+                    acc += kernel[static_cast<size_t>(i)] *
+                           (hpass[static_cast<size_t>(std::max(y - i, 0)) * P + x] +
+                            hpass[static_cast<size_t>(std::min(y + i, Q - 1)) * P + x]);
+                blurred[static_cast<size_t>(y) * P + x] = acc;
+            }
+    }
 
     // 2-4. Output-black lift, seed noise, Hard Mix threshold. Ink mask:
     // 1 = ink. P(ink) rises as tone falls; the lift keeps deep shadows
@@ -310,15 +319,17 @@ void InkStipple::renderPrimaries(const RenderRegion& r, float* out) const {
     const int P = w + 2 * m, Q = h + 2 * m;
 
     float sigma = p_.blurRadius * 0.5f;
-    int K = std::max(1, static_cast<int>(std::ceil(3.0f * sigma)));
+    int K = sigma <= 0.0f ? 0 : std::max(1, static_cast<int>(std::ceil(3.0f * sigma)));
     std::vector<float> kernel(static_cast<size_t>(K) + 1);
-    float ksum = 0.0f;
-    for (int i = 0; i <= K; ++i) {
-        kernel[static_cast<size_t>(i)] =
-            std::exp(-0.5f * i * i / (sigma * sigma));
-        ksum += kernel[static_cast<size_t>(i)] * (i == 0 ? 1.0f : 2.0f);
+    if (K > 0) {
+        float ksum = 0.0f;
+        for (int i = 0; i <= K; ++i) {
+            kernel[static_cast<size_t>(i)] =
+                std::exp(-0.5f * i * i / (sigma * sigma));
+            ksum += kernel[static_cast<size_t>(i)] * (i == 0 ? 1.0f : 2.0f);
+        }
+        for (float& k : kernel) k /= ksum;
     }
-    for (float& k : kernel) k /= ksum;
 
     auto seedNoiseCh = [&](int64_t gx, int64_t gy, int c) -> float {
         uint64_t s0 = 131 + static_cast<uint64_t>(c); // independent streams
@@ -355,6 +366,14 @@ void InkStipple::renderPrimaries(const RenderRegion& r, float* out) const {
     int mr = static_cast<int>(std::ceil(p_.minRadius));
 
     for (int c = 0; c < 3; ++c) {
+        if (K == 0) { // pre-blur off: read the channel directly
+            for (int y = 0; y < Q; ++y) {
+                const float* crow = ctx + static_cast<size_t>(y) * stride * 3;
+                for (int x = 0; x < P; ++x)
+                    blurred[static_cast<size_t>(y) * P + x] =
+                        crow[static_cast<size_t>(x) * 3 + c];
+            }
+        } else {
         // blur channel c
         for (int y = 0; y < Q; ++y) {
             const float* crow = ctx + static_cast<size_t>(y) * stride * 3;
@@ -377,6 +396,7 @@ void InkStipple::renderPrimaries(const RenderRegion& r, float* out) const {
                             hpass[static_cast<size_t>(std::min(y + i, Q - 1)) * P + x]);
                 blurred[static_cast<size_t>(y) * P + x] = acc;
             }
+        }
         // lift + independent noise + threshold
         for (int y = 0; y < Q; ++y) {
             int64_t gy = r.y0 - m + y;
