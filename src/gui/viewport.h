@@ -45,13 +45,23 @@ public:
     // Achromatic surround behind the image (grey-card steps) + drop shadow.
     void setSurround(const QColor& c);
     void setImageShadow(bool on);
-    // Render-status pill, centered at the viewport's bottom edge.
-    void setStatus(const QColor& dot, const QString& text);
+    // Render-status pill, centered at the viewport's bottom edge; a
+    // progress percentage (0..100, -1 = none) joins it for long renders.
+    void setStatus(const QColor& dot, const QString& text, int progress = -1);
+    void setStatusProgress(int progress);
 
 signals:
     void viewChanged();
+    // The zoom pill (top right) was clicked: host shows the zoom menu.
+    void zoomPillClicked();
 
 protected:
+    // Subclass hook, called after the image is drawn and before the text
+    // overlay and status pill. Painter is in widget coordinates; map image
+    // (plane) coordinates with imageToWidget().
+    virtual void paintAboveImage(QPainter&) {}
+    QPointF imageToWidget(double ix, double iy) const;
+
     void paintEvent(QPaintEvent*) override;
     void resizeEvent(QResizeEvent*) override;
     void mousePressEvent(QMouseEvent*) override;
@@ -71,6 +81,10 @@ private:
     bool shadow_ = true;
     QColor statusDot_{224, 82, 82};
     QString statusText_;
+    int statusPct_ = -1;
+    QRectF zoomPill_; // last painted zoom-pill rect, for hit testing
+    QString zoomLabel() const;
+    void drawZoomPill(QPainter& p);
     bool dragging_ = false;
     QPointF dragStart_;
     double dragCX_ = 0.0, dragCY_ = 0.0;

@@ -114,6 +114,16 @@ QRectF FlowDiagram::dotRect(size_t i) const {
     return {b.left() + 5, b.center().y() - 5, 10, 10};
 }
 
+QRectF FlowDiagram::delRect(size_t i) const {
+    QRectF b = boxRect(i);
+    return {b.right() - 16, b.center().y() - 5.5, 11, 11};
+}
+
+QRectF FlowDiagram::lockRect(size_t i) const {
+    QRectF b = boxRect(i);
+    return {b.right() - 32, b.center().y() - 5.5, 11, 11};
+}
+
 int FlowDiagram::itemAt(const QPointF& p) const {
     for (size_t i = 0; i < items_.size(); ++i)
         if (items_[i].layerIndex >= 0 && boxRect(i).adjusted(-4, -4, 4, 4).contains(p))
@@ -138,7 +148,8 @@ void FlowDiagram::paintEvent(QPaintEvent*) {
     p.setRenderHint(QPainter::Antialiasing);
 
     auto box = [&](QRectF r, const QString& text, QColor edge, bool dim,
-                   bool sel, bool enabled, bool withDot) {
+                   bool sel, bool enabled, bool withDot,
+                   double rightPad = 4.0) {
         p.setPen(QPen(sel ? kSelC : dim ? edge.darker(180) : edge,
                       sel ? 2.2 : 1.4));
         p.setBrush(sel ? QColor(58, 58, 58) : QColor(43, 43, 43));
@@ -152,7 +163,7 @@ void FlowDiagram::paintEvent(QPaintEvent*) {
         QFont f = p.font();
         f.setPointSizeF(10.5);
         p.setFont(f);
-        QRectF textR = withDot ? r.adjusted(18, 0, -4, 0) : r;
+        QRectF textR = r.adjusted(withDot ? 18 : 0, 0, -rightPad, 0);
         p.drawText(textR, Qt::AlignVCenter | Qt::AlignLeft,
                    p.fontMetrics().elidedText(text, Qt::ElideRight,
                                               static_cast<int>(textR.width())));
@@ -224,13 +235,39 @@ void FlowDiagram::paintEvent(QPaintEvent*) {
             p.drawPath(inP);
             arrowHead(p, QPointF(kSpineX + 7, plusY), -1, 0.15);
             box(r, it.name, kTapC, !it.enabled, sel, it.enabled,
-                it.layerIndex >= 0);
+                it.layerIndex >= 0,
+                it.layerIndex >= 0 ? (it.lockable ? 34.0 : 18.0) : 4.0);
             p.setPen(QPen(c, 1.4));
             p.setBrush(Qt::NoBrush);
             p.drawEllipse(QPointF(kSpineX, plusY), 5.5, 5.5);
             p.drawLine(QPointF(kSpineX - 3, plusY), QPointF(kSpineX + 3, plusY));
             p.drawLine(QPointF(kSpineX, plusY - 3), QPointF(kSpineX, plusY + 3));
-            if (it.gated) {
+            if (it.layerIndex >= 0) {
+            // Right-side controls, mirroring the enable dot: × removes;
+            // the padlock (lockable layers) toggles the bake below.
+            const QRectF dr = delRect(i);
+            p.setPen(QPen(QColor(130, 130, 130), 1.5));
+            p.drawLine(dr.topLeft() + QPointF(2.5, 2.5),
+                       dr.bottomRight() - QPointF(2.5, 2.5));
+            p.drawLine(QPointF(dr.right() - 2.5, dr.top() + 2.5),
+                       QPointF(dr.left() + 2.5, dr.bottom() - 2.5));
+            if (it.lockable) {
+                const QRectF lr = lockRect(i);
+                const QColor lc = it.locked ? QColor(232, 163, 61)
+                                            : QColor(120, 120, 120);
+                p.setPen(QPen(lc, 1.3));
+                p.setBrush(it.locked ? QColor(232, 163, 61, 80)
+                                     : QBrush(Qt::NoBrush));
+                p.drawRoundedRect(QRectF(lr.left() + 1, lr.top() + 5,
+                                         lr.width() - 2, lr.height() - 5.5),
+                                  1.5, 1.5);
+                p.setBrush(Qt::NoBrush);
+                p.drawArc(QRectF(lr.left() + 2.5, lr.top(), lr.width() - 5,
+                                 7.0),
+                          0 * 16, 180 * 16);
+            }
+        }
+        if (it.gated) {
                 QPointF g((r.center().x() + kSpineX) / 2.0,
                           (r.bottom() + plusY) / 2.0 + 3);
                 QPainterPath d;
@@ -253,9 +290,35 @@ void FlowDiagram::paintEvent(QPaintEvent*) {
                                 ? it.name + QStringLiteral(" \u00b7 composite")
                                 : it.name;
             box(r, label, edge, !it.enabled, sel, it.enabled,
-                it.layerIndex >= 0);
+                it.layerIndex >= 0,
+                it.layerIndex >= 0 ? (it.lockable ? 34.0 : 18.0) : 4.0);
             prevY = r.bottom();
-            if (it.gated) {
+            if (it.layerIndex >= 0) {
+            // Right-side controls, mirroring the enable dot: × removes;
+            // the padlock (lockable layers) toggles the bake below.
+            const QRectF dr = delRect(i);
+            p.setPen(QPen(QColor(130, 130, 130), 1.5));
+            p.drawLine(dr.topLeft() + QPointF(2.5, 2.5),
+                       dr.bottomRight() - QPointF(2.5, 2.5));
+            p.drawLine(QPointF(dr.right() - 2.5, dr.top() + 2.5),
+                       QPointF(dr.left() + 2.5, dr.bottom() - 2.5));
+            if (it.lockable) {
+                const QRectF lr = lockRect(i);
+                const QColor lc = it.locked ? QColor(232, 163, 61)
+                                            : QColor(120, 120, 120);
+                p.setPen(QPen(lc, 1.3));
+                p.setBrush(it.locked ? QColor(232, 163, 61, 80)
+                                     : QBrush(Qt::NoBrush));
+                p.drawRoundedRect(QRectF(lr.left() + 1, lr.top() + 5,
+                                         lr.width() - 2, lr.height() - 5.5),
+                                  1.5, 1.5);
+                p.setBrush(Qt::NoBrush);
+                p.drawArc(QRectF(lr.left() + 2.5, lr.top(), lr.width() - 5,
+                                 7.0),
+                          0 * 16, 180 * 16);
+            }
+        }
+        if (it.gated) {
                 // Blend If gate: diamond on the spine itself.
                 double gy = r.bottom() + 12;
                 p.setPen(QPen(kChainC, 1.6));
@@ -331,6 +394,17 @@ void FlowDiagram::mousePressEvent(QMouseEvent* e) {
         emit enableToggled(items_[static_cast<size_t>(i)].layerIndex);
         return;
     }
+    if (delRect(static_cast<size_t>(i)).adjusted(-3, -3, 3, 3)
+            .contains(e->position())) {
+        emit removeRequested(items_[static_cast<size_t>(i)].layerIndex);
+        return;
+    }
+    if (items_[static_cast<size_t>(i)].lockable &&
+        lockRect(static_cast<size_t>(i)).adjusted(-3, -3, 3, 3)
+            .contains(e->position())) {
+        emit lockToggled(items_[static_cast<size_t>(i)].layerIndex);
+        return;
+    }
     selected_ = items_[static_cast<size_t>(i)].layerIndex;
     emit layerSelected(selected_);
     dragItem_ = i;
@@ -381,6 +455,10 @@ void FlowDiagram::contextMenuEvent(QContextMenuEvent* e) {
                    [this, idx = it.layerIndex] { emit enableToggled(idx); });
     menu.addAction(QStringLiteral("Remove"),
                    [this, idx = it.layerIndex] { emit removeRequested(idx); });
+    menu.addAction(it.locked
+                       ? QStringLiteral("Unlock render")
+                       : QStringLiteral("Lock render here (bake below)"),
+                   [this, idx = it.layerIndex] { emit lockToggled(idx); });
     menu.exec(e->globalPos());
 }
 

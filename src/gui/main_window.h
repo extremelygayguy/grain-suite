@@ -130,7 +130,6 @@ private:
     std::array<std::vector<float>, 4> histograms_;
 
     void computeHistograms();
-    QComboBox* zoomBox_ = nullptr;
     QLabel* statusInfo_ = nullptr;
     QProgressBar* progress_ = nullptr;
     QTimer* debounce_ = nullptr;
@@ -147,7 +146,25 @@ private:
     Viewport::View lastReqView_;
 
     enum class PreviewLight { Amber, Green, Red };
-    void setPreviewLight(PreviewLight light, const QString& text);
+    void setPreviewLight(PreviewLight light, const QString& text,
+                         int progress = -1);
+
+    // Locked render: the stack up to lockedLayer_ is baked ONCE to a
+    // 16-bit checkpoint on disk which then becomes the effective source —
+    // drafts, refines, and exports only run the layers above the lock.
+    // Discarded automatically when anything at or below the lock changes.
+    int lockedLayer_ = -1;
+    std::string lockedPrefixJson_;
+    std::shared_ptr<ImageDocument> bakedDoc_;
+    std::shared_ptr<const GrainStack> suffixStack_;
+    std::atomic<bool> baking_{false};
+    std::string prefixDumpFor(int lastIncl) const;
+    void rebuildSuffixStack();
+    void toggleLockAt(int layerIndex);
+    void discardLock(const QString& why);
+    std::shared_ptr<ImageDocument> renderDoc() const;
+    std::shared_ptr<const GrainStack> renderStack() const;
+
     std::atomic<bool> exporting_{false};
     std::atomic<int> busyThreads_{0};
 };

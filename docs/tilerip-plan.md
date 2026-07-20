@@ -7,7 +7,12 @@ sheet count, overlap, page ordering, margins — plus the two things no
 consumer tool offers at all: **our own screening (dither) with a pixel-exact
 preflight**, and **per-job media/print settings without a driver dialog**.
 
-Status: design for review. Nothing here is built yet.
+Status: stages 1+2 and the GUI are **built** (2026-07-20): `src/tile/`,
+`src/screen/`, `src/io/resample_reader.*`, `src/io/pdf_io.*`, `tilerip`
+CLI, Tile Studio GUI (`src/tilegui/`, shared design system in
+`src/gui/style_kit.*`), tests in `tests/tile_tests.cpp`. Stage 3 (print
+submission, capability probe, calibration profiles) is deliberately not
+built yet — pending the physical validation experiment in §1.
 
 ---
 

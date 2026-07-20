@@ -19,6 +19,7 @@
 #include "grain/salt_pepper.h"
 #include "grain/spectral.h"
 #include "grain/stochastic.h"
+#include "grain/voronoi_stipple.h"
 
 namespace grain {
 
@@ -196,6 +197,36 @@ std::shared_ptr<const GrainModel> makeBlur(const json& params) {
     return std::make_shared<BlurLayer>(p);
 }
 
+std::shared_ptr<const GrainModel> makeVoronoiStipple(const json& params) {
+    VoronoiStippleParams p;
+    p.spacing = params.value("spacing", p.spacing);
+    p.iterations = params.value("iterations", p.iterations);
+    p.samples = params.value("samples", p.samples);
+    p.dotScale = params.value("dotScale", p.dotScale);
+    p.minRadius = params.value("minRadius", p.minRadius);
+    p.maxRadius = params.value("maxRadius", p.maxRadius);
+    if (params.contains("jitter")) p.jitter = pct(params["jitter"]);
+    p.gamma = params.value("gamma", p.gamma);
+    p.invertTone = params.value("invertTone", p.invertTone);
+    if (params.contains("placement"))
+        p.placement =
+            voronoiPlacementFromString(params["placement"].get<std::string>());
+    p.hysteresis = params.value("hysteresis", p.hysteresis);
+    p.hysteresisDelta = params.value("hysteresisDelta", p.hysteresisDelta);
+    if (params.contains("inkMode"))
+        p.inkMode = voronoiInkFromString(params["inkMode"].get<std::string>());
+    auto readRgb = [&](const char* key, float* dst) {
+        if (params.contains(key) && params[key].is_array() &&
+            params[key].size() == 3)
+            for (int c = 0; c < 3; ++c) dst[c] = params[key][c].get<float>();
+    };
+    readRgb("ink", p.ink);
+    readRgb("paper", p.paper);
+    p.overpaint = params.value("overpaint", p.overpaint);
+    p.seed = seedFromJson(params);
+    return std::make_shared<VoronoiStipple>(std::move(p));
+}
+
 std::shared_ptr<const GrainModel> makeSaltPepper(const json& params) {
     SaltPepperParams p;
     if (params.contains("amount")) p.amount = pct(params["amount"]);
@@ -292,6 +323,8 @@ GrainStack loadStackFromJson(const std::string& jsonText) {
             layer.model = makePointillist(params);
         else if (layer.type == "inkStipple")
             layer.model = makeInkStipple(params);
+        else if (layer.type == "voronoiStipple")
+            layer.model = makeVoronoiStipple(params);
         else if (layer.type == "blur") layer.model = makeBlur(params);
         else if (layer.type == "highPass") {
             HighPassParams hp;
@@ -337,8 +370,9 @@ GrainStack loadStackFromJson(const std::string& jsonText) {
             throw std::runtime_error(
                 "unknown grain layer type \"" + layer.type +
                 "\" (supported: filmGrain, stochastic, spectral, crystal, "
-                "halation, pointillist, inkStipple, blur, highPass, "
-                "saltPepper, blackWhite, invert, hueSat, gradientMap)");
+                "halation, pointillist, inkStipple, voronoiStipple, blur, "
+                "highPass, saltPepper, blackWhite, invert, hueSat, "
+                "gradientMap)");
         if (jl.contains("opacity")) layer.opacity = pct(jl["opacity"]);
         // Halation is a glow: screen (lighten-only) is its natural default.
         std::string defaultBlend = layer.type == "halation"   ? "screen"
@@ -352,6 +386,7 @@ GrainStack loadStackFromJson(const std::string& jsonText) {
         bool tapDefault = layer.type == "halation" ||
                           layer.type == "pointillist" ||
                           layer.type == "inkStipple" ||
+                          layer.type == "voronoiStipple" ||
                           layer.type == "blur" || layer.type == "highPass";
         layer.fromComposite =
             jl.value("input", tapDefault ? std::string("composite")

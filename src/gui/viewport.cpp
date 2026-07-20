@@ -26,6 +26,7 @@ void Viewport::setImageSize(int64_t w, int64_t h) {
 
 void Viewport::setZoom(double z) {
     zoom_ = z;
+    update();
     emit viewChanged();
 }
 
@@ -115,11 +116,56 @@ void Viewport::setImageShadow(bool on) {
     update();
 }
 
-void Viewport::setStatus(const QColor& dot, const QString& text) {
-    if (statusDot_ == dot && statusText_ == text) return;
+void Viewport::setStatus(const QColor& dot, const QString& text,
+                         int progress) {
+    if (statusDot_ == dot && statusText_ == text && statusPct_ == progress)
+        return;
     statusDot_ = dot;
     statusText_ = text;
+    statusPct_ = progress;
     update();
+}
+
+void Viewport::setStatusProgress(int progress) {
+    if (statusPct_ == progress) return;
+    statusPct_ = progress;
+    update();
+}
+
+QString Viewport::zoomLabel() const {
+    const double ez = effectiveZoom() * 100.0;
+    const QString pct = ez < 9.95
+                            ? QString::number(ez, 'f', 1)
+                            : QString::number(static_cast<int>(ez + 0.5));
+    return zoom_ <= 0.0 ? QStringLiteral("Fit · %1%").arg(pct)
+                        : QStringLiteral("%1%").arg(pct);
+}
+
+void Viewport::drawZoomPill(QPainter& p) {
+    if (imgW_ <= 0) {
+        zoomPill_ = QRectF();
+        return;
+    }
+    QFont f = p.font();
+    f.setPointSizeF(11.0);
+    p.setFont(f);
+    QFontMetrics fm(f);
+    const QString label = zoomLabel();
+    const double pw = fm.horizontalAdvance(label) + 30.0;
+    const double ph = 22.0;
+    zoomPill_ = QRectF(rect().right() - pw - 12.0, 10.0, pw, ph);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor(18, 18, 18, 195));
+    p.drawRoundedRect(zoomPill_, ph / 2.0, ph / 2.0);
+    p.setPen(QColor(200, 200, 200));
+    p.drawText(zoomPill_.adjusted(12, 0, -16, 0),
+               Qt::AlignVCenter | Qt::AlignLeft, label);
+    // the little disclosure chevron
+    const QPointF c(zoomPill_.right() - 11.0, zoomPill_.center().y() - 1.0);
+    p.setPen(QPen(QColor(140, 140, 140), 1.4));
+    p.drawLine(c + QPointF(-3, 0), c + QPointF(0, 3));
+    p.drawLine(c + QPointF(0, 3), c + QPointF(3, 0));
 }
 
 void Viewport::drawStatusPill(QPainter& p) {
@@ -128,9 +174,15 @@ void Viewport::drawStatusPill(QPainter& p) {
     f.setPointSizeF(11.0);
     p.setFont(f);
     QFontMetrics fm(f);
+    const bool prog = statusPct_ >= 0;
+    const QString pctText =
+        prog ? QStringLiteral("%1%").arg(statusPct_) : QString();
+    const double barW = 44.0;
     const double tw = fm.horizontalAdvance(statusText_);
+    const double extra =
+        prog ? barW + 10.0 + fm.horizontalAdvance(pctText) + 6.0 : 0.0;
     const double ph = 22.0;
-    const double pw = tw + 34.0;
+    const double pw = tw + 34.0 + extra;
     QRectF pill(rect().center().x() - pw / 2.0, rect().bottom() - ph - 10.0,
                 pw, ph);
     p.setRenderHint(QPainter::Antialiasing, true);
@@ -142,6 +194,23 @@ void Viewport::drawStatusPill(QPainter& p) {
     p.setPen(QColor(200, 200, 200));
     p.drawText(pill.adjusted(22, 0, -8, 0), Qt::AlignVCenter | Qt::AlignLeft,
                statusText_);
+    if (prog) {
+        const double bx = pill.left() + 22.0 + tw + 10.0;
+        QRectF bar(bx, pill.center().y() - 2.0, barW, 4.0);
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(70, 70, 70));
+        p.drawRoundedRect(bar, 2.0, 2.0);
+        p.setBrush(statusDot_);
+        p.drawRoundedRect(
+            QRectF(bar.left(), bar.top(),
+                   bar.width() * std::clamp(statusPct_, 0, 100) / 100.0,
+                   bar.height()),
+            2.0, 2.0);
+        p.setPen(QColor(200, 200, 200));
+        p.drawText(QRectF(bar.right() + 6.0, pill.top(),
+                          pill.right() - bar.right() - 6.0, pill.height()),
+                   Qt::AlignVCenter | Qt::AlignLeft, pctText);
+    }
 }
 
 void Viewport::paintEvent(QPaintEvent*) {
@@ -154,6 +223,7 @@ void Viewport::paintEvent(QPaintEvent*) {
                    imgW_ > 0 ? QStringLiteral("Rendering preview…")
                              : QStringLiteral("Drop an image here to begin\n"
                                               "(TIFF, PNG, or JPEG — or use Open Image…)"));
+        drawZoomPill(p);
         drawStatusPill(p);
         return;
     }
@@ -180,6 +250,8 @@ void Viewport::paintEvent(QPaintEvent*) {
     p.setRenderHint(QPainter::SmoothPixmapTransform, ez < 1.0);
     p.drawImage(target, preview_);
 
+    paintAboveImage(p);
+
     if (!overlay_.isEmpty()) {
         QFont f = p.font();
         f.setPointSizeF(13.0);
@@ -193,13 +265,24 @@ void Viewport::paintEvent(QPaintEvent*) {
         p.setPen(QColor(232, 163, 61)); // amber
         p.drawText(box, Qt::AlignCenter, overlay_);
     }
+    drawZoomPill(p);
     drawStatusPill(p);
+}
+
+QPointF Viewport::imageToWidget(double ix, double iy) const {
+    const double ez = effectiveZoom();
+    return {(ix - (centerX_ - width() / (2.0 * ez))) * ez,
+            (iy - (centerY_ - height() / (2.0 * ez))) * ez};
 }
 
 void Viewport::resizeEvent(QResizeEvent*) { emit viewChanged(); }
 
 void Viewport::mousePressEvent(QMouseEvent* e) {
     if (e->button() != Qt::LeftButton) return;
+    if (zoomPill_.contains(e->position())) {
+        emit zoomPillClicked();
+        return;
+    }
     dragging_ = true;
     dragStart_ = e->position();
     dragCX_ = centerX_;

@@ -17,6 +17,7 @@
 #include "core/stack.h"
 #include "grain/adjust_layers.h"
 #include "grain/high_pass.h"
+#include "grain/voronoi_stipple.h"
 
 using namespace grain;
 
@@ -1009,6 +1010,110 @@ void testAdjustAndHighPass() {
                 if (a != b) { same = false; break; }
             }
         CHECK(same);
+    }
+    // Voronoi stippling: bounded-light-cone Lloyd must be tile-invariant.
+    {
+        VoronoiStippleParams vp;
+        vp.spacing = 6;
+        vp.iterations = 2;
+        vp.samples = 16;
+        vp.seed = 11;
+        VoronoiStipple mdl(vp);
+        const int m = mdl.lumaMarginFor(256);
+        CHECK(m > 0 && m < 200);
+        const int w = 48, h = 32;
+        auto renderAt = [&](int64_t x0, int64_t y0, int cw, int ch) {
+            const int Pw = cw + 2 * m, Ph = ch + 2 * m;
+            std::vector<float> luma(static_cast<size_t>(Pw) * Ph);
+            std::vector<float> ctx(static_cast<size_t>(Pw) * Ph * 3);
+            for (int y = 0; y < Ph; ++y)
+                for (int x = 0; x < Pw; ++x) {
+                    int64_t gx = x0 - m + x, gy = y0 - m + y;
+                    float v = 0.5f + 0.45f * std::sin(gx * 0.05f) *
+                                          std::cos(gy * 0.041f);
+                    luma[static_cast<size_t>(y) * Pw + x] = v;
+                    for (int c = 0; c < 3; ++c)
+                        ctx[(static_cast<size_t>(y) * Pw + x) * 3 + c] = v;
+                }
+            RenderRegion r{x0, y0, cw, ch, 4096, 4096};
+            r.lumaMargin = m;
+            r.lumaStride = Pw;
+            r.colorCtx = ctx.data();
+            std::vector<float> out(static_cast<size_t>(cw) * ch * 3);
+            mdl.render(r, luma.data(), out.data());
+            return out;
+        };
+        auto whole = renderAt(100, 60, w, h);
+        auto left = renderAt(100, 60, w / 2, h);
+        auto right = renderAt(100 + w / 2, 60, w / 2, h);
+        bool same = true;
+        for (int y = 0; y < h && same; ++y)
+            for (int x = 0; x < w; ++x)
+                for (int c = 0; c < 3; ++c) {
+                    float a = whole[(static_cast<size_t>(y) * w + x) * 3 + c];
+                    float b =
+                        x < w / 2
+                            ? left[(static_cast<size_t>(y) * (w / 2) + x) * 3 + c]
+                            : right[(static_cast<size_t>(y) * (w / 2) + x -
+                                     w / 2) * 3 + c];
+                    if (a != b) { same = false; break; }
+                }
+        CHECK(same);
+        // The field must not be empty: some ink coverage somewhere.
+        float mn = 0.0f;
+        for (float v : whole) mn = std::min(mn, v);
+        CHECK(mn < -0.01f); // dots darken the mid-tone canvas delta
+    }
+    // Adaptive (Linde-Buzo-Gray) placement: split/remove decisions are
+    // per-cell and bounded, so the field must stay tile-invariant.
+    {
+        VoronoiStippleParams vp;
+        vp.spacing = 6;
+        vp.iterations = 3;
+        vp.samples = 16;
+        vp.seed = 23;
+        vp.placement = VoronoiPlacement::Adaptive;
+        VoronoiStipple mdl(vp);
+        const int m = mdl.lumaMarginFor(256);
+        CHECK(m > 0 && m < 250);
+        const int w = 48, h = 32;
+        auto renderAt = [&](int64_t x0, int64_t y0, int cw, int ch) {
+            const int Pw = cw + 2 * m, Ph = ch + 2 * m;
+            std::vector<float> luma(static_cast<size_t>(Pw) * Ph);
+            std::vector<float> ctx(static_cast<size_t>(Pw) * Ph * 3);
+            for (int y = 0; y < Ph; ++y)
+                for (int x = 0; x < Pw; ++x) {
+                    int64_t gx = x0 - m + x, gy = y0 - m + y;
+                    float v = 0.5f + 0.45f * std::sin(gx * 0.05f) *
+                                          std::cos(gy * 0.041f);
+                    luma[static_cast<size_t>(y) * Pw + x] = v;
+                    for (int c = 0; c < 3; ++c)
+                        ctx[(static_cast<size_t>(y) * Pw + x) * 3 + c] = v;
+                }
+            RenderRegion r{x0, y0, cw, ch, 4096, 4096};
+            r.lumaMargin = m;
+            r.lumaStride = Pw;
+            r.colorCtx = ctx.data();
+            std::vector<float> out(static_cast<size_t>(cw) * ch * 3);
+            mdl.render(r, luma.data(), out.data());
+            return out;
+        };
+        auto whole = renderAt(200, 90, w, h);
+        auto top = renderAt(200, 90, w, h / 2);
+        auto bot = renderAt(200, 90 + h / 2, w, h / 2);
+        bool same = true;
+        for (int y = 0; y < h && same; ++y)
+            for (int x = 0; x < w * 3; ++x) {
+                float a = whole[static_cast<size_t>(y) * w * 3 + x];
+                float b = y < h / 2
+                              ? top[static_cast<size_t>(y) * w * 3 + x]
+                              : bot[static_cast<size_t>(y - h / 2) * w * 3 + x];
+                if (a != b) { same = false; break; }
+            }
+        CHECK(same);
+        float mn = 0.0f;
+        for (float v : whole) mn = std::min(mn, v);
+        CHECK(mn < -0.01f);
     }
     // The new types parse, with their routing/blend defaults.
     {

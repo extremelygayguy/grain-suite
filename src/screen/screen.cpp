@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <mutex>
+#include <stdexcept>
 
 #include "core/color.h"
 
@@ -156,6 +157,29 @@ PlaneScreener::PlaneScreener(int64_t w, int64_t h, const ScreenParams& p,
         sinA_ = std::sin(a);
         cellPx_ = std::max(2.0, static_cast<double>(p_.dpi) /
                                     std::max(1.0f, p_.lpi));
+        // Equalize the spot function: histogram it over one cell and use
+        // its CDF as the threshold, so coverage c inks exactly fraction c.
+        constexpr int kBins = 1024, kSamples = 512;
+        std::vector<int64_t> hist(kBins, 0);
+        for (int y = 0; y < kSamples; ++y)
+            for (int x = 0; x < kSamples; ++x) {
+                const double u = (x + 0.5) / kSamples;
+                const double v = (y + 0.5) / kSamples;
+                const double s = 0.5 + 0.25 * (std::cos(2.0 * kPi * u) +
+                                               std::cos(2.0 * kPi * v));
+                const int b = std::clamp(static_cast<int>(s * kBins), 0,
+                                         kBins - 1);
+                ++hist[static_cast<size_t>(b)];
+            }
+        spotCdf_.resize(kBins);
+        int64_t acc = 0;
+        const double total = static_cast<double>(kSamples) * kSamples;
+        for (int b = 0; b < kBins; ++b) {
+            acc += hist[static_cast<size_t>(b)];
+            // Mid-bin rank keeps black and white reachable.
+            spotCdf_[static_cast<size_t>(b)] = static_cast<float>(
+                (acc - hist[static_cast<size_t>(b)] * 0.5) / total);
+        }
     }
     if (p_.type == ScreenType::BlueNoise)
         blueNoiseMask(); // build outside the hot loop
@@ -191,7 +215,8 @@ float PlaneScreener::maskThreshold(int64_t x, int64_t y) const {
         const double yr = (-x * sinA_ + y * cosA_) / cellPx_;
         const double s =
             0.5 + 0.25 * (std::cos(2.0 * kPi * xr) + std::cos(2.0 * kPi * yr));
-        return static_cast<float>(s);
+        const int b = std::clamp(static_cast<int>(s * 1024.0), 0, 1023);
+        return spotCdf_[static_cast<size_t>(b)];
     }
     case ScreenType::ErrorDiffusion:
         return 0.5f; // unused
@@ -200,6 +225,8 @@ float PlaneScreener::maskThreshold(int64_t x, int64_t y) const {
 }
 
 void PlaneScreener::pushRows(const float* gray, int64_t count) {
+    if (y_ + count > h_)
+        throw std::runtime_error("PlaneScreener: more rows than the plane");
     for (int64_t r = 0; r < count; ++r, ++y_) {
         const float* row = gray + r * w_;
         if (p_.type == ScreenType::ErrorDiffusion) {

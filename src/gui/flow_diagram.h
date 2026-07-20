@@ -25,6 +25,8 @@ public:
         bool checkpoint = false; // input: composite — restarts the rail
         bool enabled = true;
         bool gated = false; // Blend If active: gate diamond on the output
+        bool locked = false;   // render below is baked to a checkpoint file
+        bool lockable = false; // shows the lock control (expensive layers)
         int layerIndex = -1; // index into the stack; -1 = decorative row
     };
 
@@ -44,6 +46,7 @@ signals:
     void reorderRequested(int from, int to);
     void enableToggled(int layerIndex);
     void removeRequested(int layerIndex);
+    void lockToggled(int layerIndex);
 
 protected:
     void paintEvent(QPaintEvent*) override;
@@ -56,6 +59,8 @@ protected:
 private:
     QRectF boxRect(size_t i) const;   // layer box of item i
     QRectF dotRect(size_t i) const;   // enable dot of item i
+    QRectF delRect(size_t i) const;   // × remove control, right edge
+    QRectF lockRect(size_t i) const;  // bake lock control, right edge
     int itemAt(const QPointF& p) const; // item index or -1
     int insertionSlot(double y) const;  // 0..layerCount drop position
     int layerCount() const;

@@ -127,6 +127,45 @@ Master intensity: `--opacity-scale 0.5` halves every layer's opacity.
 Reproducibility: every layer has an integer `seed`; identical seeds produce
 bit-identical output, on any machine, at any tile size.
 
+## TileRIP — tiled poster printing (tilerip CLI + Tile Studio GUI)
+
+A separate application pair on the same engine for printing larger-than-A4
+artwork on mono laser printers as a tiled grid of sheets (design doc:
+`docs/tilerip-plan.md`). The poster plane at device resolution is the
+master coordinate system: the source is Lanczos-resampled to print scale
+*before* the grain stack runs, screening (blue-noise / clustered-dot /
+error-diffusion / threshold) produces the exact 1-bit dot pattern the
+printer will lay down, and sheets are crops of that one plane — so grain
+and dither are continuous across sheet seams and overlap zones are
+bit-identical on both sheets. Overlap, page order, margins, trim/
+registration marks and sheet labels are all explicit parameters. Output is
+a multi-page PDF (exact pixel placement, driver halftoning is a no-op on
+pre-screened pages).
+
+```sh
+# 2x3 A4 poster, blue-noise screen, preflight contact sheet
+./build/tilerip photo.tif --grid 2x3 --overlap 10 \
+    -p presets/texturelabs_ink.json --screen threshold \
+    -o poster.pdf --preflight preflight.png
+
+# Layout report only / physical validation targets
+./build/tilerip photo.tif --grid 2x3 --dry-run
+./build/tilerip --target pixelgrid -o target.pdf   # 1:1 pixel delivery test
+./build/tilerip --target wedge --screen clustered -o wedge.pdf
+
+# Headless GUI smoke test (renders preflight, exports, quits)
+./build/TileStudio.app/Contents/MacOS/TileStudio photo.tif --export-pdf out.pdf
+```
+
+**Tile Studio** (`build/TileStudio.app`) shares the studio design system
+(`src/gui/style_kit.*`): layout/screen controls left, poster viewport with
+sheet overlay (amber boundaries, shaded overlaps, page order labels)
+center, instant continuous-tone draft while editing, and ⌘R renders the
+pixel-exact screened preflight in the background (green pill when the
+viewport shows the true dots). Grain presets are authored in Grain Studio
+and loaded read-only. Direct print submission (IPP/`lp`) is stage 3 —
+export prints through any standard PDF workflow meanwhile.
+
 ## Architecture
 
 ### Seam-free out-of-core rendering

@@ -93,8 +93,10 @@ private:
     BitPlane& out_;
     // Error diffusion state: current+next row error buffers (w+2, offset 1).
     std::vector<float> errCur_, errNext_;
-    // ClusteredDot precomputed rotation.
+    // ClusteredDot: rotation, cell size, and the spot-function CDF that
+    // equalizes it (raw cos+cos level-set areas are not tone-linear).
     double cosA_ = 1.0, sinA_ = 0.0, cellPx_ = 8.0;
+    std::vector<float> spotCdf_;
 };
 
 } // namespace grain::screen

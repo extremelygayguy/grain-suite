@@ -62,6 +62,11 @@
                 transform: translateX(-50%); display: flex; align-items: center;
                 gap: 7px; background: rgba(18,18,18,.76); border-radius: 11px;
                 padding: 4px 12px; font-size: 11px; color: #c8c8c8; }
+  .zoompill { position: absolute; top: 10px; right: 12px; display: flex;
+              align-items: center; gap: 6px; background: rgba(18,18,18,.76);
+              border-radius: 11px; padding: 4px 12px; font-size: 11px;
+              color: #c8c8c8; }
+  .zoompill i { color: #8c8c8c; font-style: normal; font-size: 9px; }
 </style>
 
 <div class="win">
@@ -71,7 +76,6 @@
   </div>
   <div class="toolbar">
     <span>Open Image…</span><span>Load Preset…</span><span>Save Preset…</span><span>Export…</span>
-    <span style="margin-left:10px; color:#8f8f98">Zoom:</span><span class="combo">Fit</span>
     <span>Preview</span>
   </div>
   <div class="cols">
@@ -120,6 +124,7 @@
         <rect width="560" height="420" filter="url(#n)" opacity="0.05"/>
       </svg>
       <div class="statuspill"><span class="dot"></span> pixel-perfect (full-res)</div>
+      <div class="zoompill">Fit · 36% <i>▾</i></div>
     </div>
 
     <!-- RIGHT: add layer, signal flow, layer settings, blend if -->

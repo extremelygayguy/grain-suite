@@ -9,6 +9,7 @@
 
 #include <QActionGroup>
 #include <QColorDialog>
+#include <QCursor>
 #include <QComboBox>
 #include <QDialog>
 #include <QDesktopServices>
@@ -52,6 +53,7 @@
 #include <thread>
 
 #include "core/pipeline.h"
+#include "gui/style_kit.h"
 #include "grain/film_grain.h"
 #include "io/test_chart.h"
 
@@ -67,47 +69,7 @@ double pval(const json& params, const char* key, double def) {
     return def;
 }
 
-// label + slider + spinbox + reset row, kept in sync, calling back on
-// change. `def` is the neutral value the reset button restores.
-QWidget* sliderRow(double min, double max, int decimals, double value,
-                   double def, const std::function<void(double)>& onChange) {
-    auto* host = new QWidget;
-    auto* lay = new QHBoxLayout(host);
-    lay->setContentsMargins(0, 0, 0, 0);
-    lay->setSpacing(4);
-    auto* slider = new QSlider(Qt::Horizontal);
-    slider->setRange(0, 1000);
-    auto* spin = new QDoubleSpinBox;
-    spin->setRange(min, max);
-    int shownDecimals = decimals == 0 ? 0 : std::max(decimals, 2);
-    spin->setDecimals(shownDecimals);
-    // Arrow keys nudge by exactly one unit of the last displayed decimal.
-    spin->setSingleStep(decimals == 0 ? 1.0 : std::pow(0.1, shownDecimals));
-    spin->setValue(value);
-    auto toSlider = [min, max](double v) {
-        return static_cast<int>((v - min) / (max - min) * 1000.0 + 0.5);
-    };
-    slider->setValue(toSlider(value));
-    QObject::connect(slider, &QSlider::valueChanged, spin, [=](int s) {
-        double v = min + (max - min) * s / 1000.0;
-        if (std::abs(v - spin->value()) > 1e-9) spin->setValue(v);
-    });
-    QObject::connect(spin, &QDoubleSpinBox::valueChanged, slider, [=](double v) {
-        QSignalBlocker block(slider);
-        slider->setValue(toSlider(v));
-        onChange(v);
-    });
-    auto* reset = new QToolButton;
-    reset->setText(QStringLiteral("↺"));
-    reset->setToolTip(QStringLiteral("Reset to %1").arg(def));
-    reset->setAutoRaise(true);
-    QObject::connect(reset, &QToolButton::clicked, spin,
-                     [spin, def] { spin->setValue(def); });
-    lay->addWidget(slider, 1);
-    lay->addWidget(spin);
-    lay->addWidget(reset);
-    return host;
-}
+// sliderRow lives in gui/style_kit.cpp now, shared with Tile Studio.
 
 QImage toQImage(const std::vector<float>& buf, int w, int h, int ch) {
     QImage::Format fmt = ch == 1   ? QImage::Format_Grayscale8
@@ -141,6 +103,7 @@ QString prettyLayerName(const std::string& type) {
         {QStringLiteral("pointillist"), QStringLiteral("Pointillist / Stipple")},
         {QStringLiteral("blackWhite"), QStringLiteral("B&W Mixer")},
         {QStringLiteral("inkStipple"), QStringLiteral("Ink Stipple")},
+        {QStringLiteral("voronoiStipple"), QStringLiteral("Voronoi Stipple")},
         {QStringLiteral("blur"), QStringLiteral("Blur")},
         {QStringLiteral("saltPepper"), QStringLiteral("Salt & Pepper")},
         {QStringLiteral("highPass"), QStringLiteral("High Pass")},
@@ -153,7 +116,8 @@ QString prettyLayerName(const std::string& type) {
 
 bool isTapType(const std::string& type) {
     return type == "halation" || type == "pointillist" ||
-           type == "inkStipple" || type == "blur" || type == "highPass";
+           type == "inkStipple" || type == "voronoiStipple" ||
+           type == "blur" || type == "highPass";
 }
 
 bool isAdjustmentType(const std::string& type) {
@@ -238,6 +202,9 @@ MainWindow::MainWindow() {
                              [this] { addLayer("pointillist"); });
     fxBtn->menu()->addAction(QStringLiteral("Ink Stipple (thresholded noise)"),
                              this, [this] { addLayer("inkStipple"); });
+    fxBtn->menu()->addAction(
+        QStringLiteral("Voronoi Stipple (relaxed dot placement)"), this,
+        [this] { addLayer("voronoiStipple"); });
     fxBtn->menu()->addAction(QStringLiteral("Blur / Low Pass (7 algorithms)"),
                              this, [this] { addLayer("blur"); });
     fxBtn->menu()->addAction(QStringLiteral("High Pass (sharpen / texture)"),
@@ -297,6 +264,8 @@ MainWindow::MainWindow() {
         refreshLayerList(selectedLayer_);
         rebuildStack();
     });
+    connect(flow_, &FlowDiagram::lockToggled, this,
+            [this](int idx) { toggleLockAt(idx); });
     connect(flow_, &FlowDiagram::removeRequested, this, [this](int idx) {
         if (idx < 0 || idx >= static_cast<int>(layers_.size())) return;
         layers_.erase(layers_.begin() + idx);
@@ -346,16 +315,6 @@ MainWindow::MainWindow() {
     tb->addSeparator();
     tb->addAction(QStringLiteral("Export…"), this, &MainWindow::exportImage);
     tb->addSeparator();
-    tb->addWidget(new QLabel(QStringLiteral(" Zoom: ")));
-    zoomBox_ = new QComboBox;
-    zoomBox_->addItems({QStringLiteral("Fit"), QStringLiteral("50%"),
-                        QStringLiteral("100%"), QStringLiteral("200%")});
-    connect(zoomBox_, &QComboBox::activated, this, [this](int i) {
-        const double zooms[] = {0.0, 0.5, 1.0, 2.0};
-        viewport_->setZoom(zooms[i]);
-    });
-    tb->addWidget(zoomBox_);
-    tb->addSeparator();
     auto* previewAct = tb->addAction(QStringLiteral("Preview"));
     previewAct->setCheckable(true);
     previewAct->setChecked(true);
@@ -396,17 +355,14 @@ MainWindow::MainWindow() {
     viewMenu->addAction(QStringLiteral("Zoom to 100%"),
                         QKeySequence(QStringLiteral("Ctrl+1")), this, [this] {
                             viewport_->setZoom(1.0);
-                            zoomBox_->setCurrentIndex(2); // "100%"
                         });
     viewMenu->addAction(QStringLiteral("Zoom to Fit && Center"),
                         QKeySequence(QStringLiteral("Ctrl+0")), this, [this] {
                             viewport_->fitAndCenter();
-                            zoomBox_->setCurrentIndex(0); // "Fit"
                         });
     viewMenu->addAction(QStringLiteral("Zoom to 200%"),
                         QKeySequence(QStringLiteral("Ctrl+2")), this, [this] {
                             viewport_->setZoom(2.0);
-                            zoomBox_->setCurrentIndex(3); // "200%"
                         });
     viewMenu->addSeparator();
     // Neutral grey-card surround steps; values are the design kit's tokens.
@@ -468,6 +424,18 @@ MainWindow::MainWindow() {
     connect(debounce_, &QTimer::timeout, this, &MainWindow::startRender);
     connect(viewport_, &Viewport::viewChanged, this,
             &MainWindow::schedulePreview);
+    connect(viewport_, &Viewport::zoomPillClicked, this, [this] {
+        QMenu menu(this);
+        menu.addAction(QStringLiteral("Fit"), this,
+                       [this] { viewport_->fitAndCenter(); });
+        menu.addAction(QStringLiteral("50%"), this,
+                       [this] { viewport_->setZoom(0.5); });
+        menu.addAction(QStringLiteral("100%"), this,
+                       [this] { viewport_->setZoom(1.0); });
+        menu.addAction(QStringLiteral("200%"), this,
+                       [this] { viewport_->setZoom(2.0); });
+        menu.exec(QCursor::pos());
+    });
 
     addLayer("filmGrain"); // start with one layer so controls are visible
 }
@@ -502,6 +470,7 @@ bool MainWindow::openImagePath(const QString& path) {
         return false;
     }
     doc_ = std::move(doc);
+    discardLock({});
     const ImageInfo& info = doc_->info();
     statusInfo_->setText(QStringLiteral("%1 — %2 × %3 · %4 channel(s) · %5-bit%6")
                              .arg(QFileInfo(path).fileName())
@@ -675,17 +644,176 @@ json MainWindow::stackJson() const {
     return root;
 }
 
-void MainWindow::setPreviewLight(PreviewLight light, const QString& text) {
+void MainWindow::setPreviewLight(PreviewLight light, const QString& text,
+                                 int progress) {
     // Centered pill on the viewport, not a corner label.
-    const QColor c = light == PreviewLight::Green   ? QColor(0x58, 0xb3, 0x68)
-                     : light == PreviewLight::Amber ? QColor(0xe8, 0xa3, 0x3d)
-                                                    : QColor(0xe0, 0x52, 0x52);
-    viewport_->setStatus(c, text);
+    const StatusLight sl = light == PreviewLight::Green  ? StatusLight::Green
+                           : light == PreviewLight::Amber ? StatusLight::Amber
+                                                          : StatusLight::Red;
+    viewport_->setStatus(statusColor(sl), text, progress);
+}
+
+std::string MainWindow::prefixDumpFor(int lastIncl) const {
+    json j = stackJson();
+    json layers = j.value("grainLayers", json::array());
+    json arr = json::array();
+    for (int i = 0; i <= lastIncl && i < static_cast<int>(layers.size()); ++i)
+        arr.push_back(layers[i]);
+    j["grainLayers"] = arr;
+    return j.dump();
+}
+
+void MainWindow::rebuildSuffixStack() {
+    json j = stackJson();
+    json layers = j.value("grainLayers", json::array());
+    json arr = json::array();
+    for (int i = lockedLayer_ + 1; i < static_cast<int>(layers.size()); ++i)
+        arr.push_back(layers[i]);
+    json sj;
+    sj["name"] = "locked-suffix";
+    sj["grainLayers"] = arr; // no base: it is baked into the checkpoint
+    suffixStack_ = std::make_shared<GrainStack>(loadStackFromJson(sj.dump()));
+}
+
+std::shared_ptr<ImageDocument> MainWindow::renderDoc() const {
+    return (lockedLayer_ >= 0 && bakedDoc_) ? bakedDoc_ : doc_;
+}
+
+std::shared_ptr<const GrainStack> MainWindow::renderStack() const {
+    return (lockedLayer_ >= 0 && bakedDoc_ && suffixStack_) ? suffixStack_
+                                                            : stack_;
+}
+
+void MainWindow::discardLock(const QString& why) {
+    if (lockedLayer_ < 0 && !bakedDoc_) return;
+    lockedLayer_ = -1;
+    lockedPrefixJson_.clear();
+    bakedDoc_.reset();
+    suffixStack_.reset();
+    if (!why.isEmpty()) statusBar()->showMessage(why, 6000);
+}
+
+void MainWindow::toggleLockAt(int layerIndex) {
+    if (lockedLayer_ == layerIndex && bakedDoc_) {
+        discardLock(QStringLiteral("Render lock removed"));
+        ++stackRev_;
+        previewCache_.clear();
+        updateFlowDiagram();
+        schedulePreview();
+        return;
+    }
+    if (!doc_ || !doc_->isLoaded() || baking_.load() || exporting_.load())
+        return;
+    if (layerIndex < 0 || layerIndex >= static_cast<int>(layers_.size()))
+        return;
+    // Bake the stack up to and including this layer: one export-exact
+    // streamed render into a 16-bit checkpoint file.
+    const std::string prefixJson = prefixDumpFor(layerIndex);
+    std::shared_ptr<const GrainStack> bakeStack;
+    try {
+        bakeStack =
+            std::make_shared<GrainStack>(loadStackFromJson(prefixJson));
+    } catch (const std::exception&) {
+        return;
+    }
+    const QString bakePath =
+        QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) +
+        QStringLiteral("/locked_bake.tif");
+    QDir().mkpath(QFileInfo(bakePath).absolutePath());
+    discardLock({}); // any previous bake is superseded
+    baking_.store(true);
+    setPreviewLight(PreviewLight::Amber,
+                    QStringLiteral("baking locked render…"), 0);
+    auto doc = doc_;
+    busyThreads_.fetch_add(1);
+    std::thread([this, doc, bakeStack, bakePath, prefixJson, layerIndex] {
+        QString err;
+        try {
+            auto reader = openReader(doc->path().toStdString());
+            const ImageInfo& info = reader->info();
+            WriterOptions wopt;
+            wopt.bitDepth = 16;
+            wopt.compression = "zip";
+            wopt.icc = info.icc;
+            auto writer = openWriter(bakePath.toStdString(), info.width,
+                                     info.height, info.channels, wopt);
+            ColorManager cm(info.icc, info.channels);
+            PipelineOptions opt;
+            opt.progress = [this](int64_t done, int64_t total) {
+                int p = static_cast<int>(100 * done /
+                                         std::max<int64_t>(1, total));
+                QMetaObject::invokeMethod(
+                    this,
+                    [this, p] {
+                        setPreviewLight(
+                            PreviewLight::Amber,
+                            QStringLiteral("baking locked render…"), p);
+                    },
+                    Qt::QueuedConnection);
+            };
+            applyGrain(*reader, *writer, *bakeStack, cm, opt);
+            writer->finish();
+        } catch (const std::exception& e) {
+            err = QString::fromUtf8(e.what());
+        }
+        QMetaObject::invokeMethod(
+            this,
+            [this, err, bakePath, prefixJson, layerIndex] {
+                baking_.store(false);
+                if (!err.isEmpty()) {
+                    setPreviewLight(PreviewLight::Red,
+                                    QStringLiteral("lock bake failed"));
+                    statusBar()->showMessage(
+                        QStringLiteral("Lock bake failed: %1").arg(err),
+                        8000);
+                    return;
+                }
+                // The stack may have changed while baking — a stale bake
+                // must never install itself.
+                if (prefixDumpFor(layerIndex) != prefixJson) {
+                    statusBar()->showMessage(
+                        QStringLiteral(
+                            "Layers changed during bake — lock discarded"),
+                        6000);
+                    schedulePreview();
+                    return;
+                }
+                auto baked = std::make_shared<ImageDocument>();
+                QString derr;
+                if (!baked->load(bakePath, &derr)) {
+                    setPreviewLight(PreviewLight::Red,
+                                    QStringLiteral("lock bake failed"));
+                    return;
+                }
+                lockedLayer_ = layerIndex;
+                lockedPrefixJson_ = prefixJson;
+                bakedDoc_ = std::move(baked);
+                rebuildSuffixStack();
+                ++stackRev_;
+                previewCache_.clear();
+                updateFlowDiagram();
+                statusBar()->showMessage(
+                    QStringLiteral(
+                        "Render locked — layers below are baked to disk"),
+                    6000);
+                schedulePreview();
+            },
+            Qt::QueuedConnection);
+        busyThreads_.fetch_sub(1);
+    }).detach();
 }
 
 void MainWindow::rebuildStack() {
     try {
         stack_ = std::make_shared<GrainStack>(loadStackFromJson(stackJson().dump()));
+        if (lockedLayer_ >= 0) {
+            if (lockedLayer_ >= static_cast<int>(layers_.size()) ||
+                prefixDumpFor(lockedLayer_) != lockedPrefixJson_)
+                discardLock(QStringLiteral(
+                    "Render lock discarded — layers at or below it changed"));
+            else
+                rebuildSuffixStack();
+        }
         ++stackRev_;
         previewCache_.clear();
         updateFlowDiagram();
@@ -832,9 +960,14 @@ void MainWindow::addLayer(const std::string& type) {
         l.params["colorMode"] = "image";
         l.opacity = 1.0;
     } else if (type == "inkStipple") {
-        l.params["blurRadius"] = 3;
+        l.params["blurRadius"] = 0; // pre-blur off by default
         l.params["lift"] = 0.35;
         l.params["minRadius"] = 1.5;
+        l.opacity = 1.0;
+    } else if (type == "voronoiStipple") {
+        l.params["spacing"] = 16;
+        l.params["iterations"] = 8;
+        l.params["placement"] = "adaptive"; // LBG: count adapts too
         l.opacity = 1.0;
     } else if (type == "blur") {
         l.params["mode"] = "gaussian";
@@ -891,6 +1024,8 @@ void MainWindow::updateFlowDiagram() {
         it.checkpoint = l.input == "composite";
         it.enabled = l.enabled;
         it.gated = !l.blendIfDefault();
+        it.locked = static_cast<int>(i) == lockedLayer_ && bakedDoc_ != nullptr;
+        it.lockable = l.type == "voronoiStipple";
         it.layerIndex = static_cast<int>(i);
         items.push_back(std::move(it));
     }
@@ -1182,9 +1317,24 @@ void MainWindow::rebuildEditor() {
         form->addRow(QStringLiteral("Paint over photo"), overpaint);
     } else if (l.type == "inkStipple") {
         // Texturelabs-style chain: each row mirrors one smart filter.
-        form->addRow(QStringLiteral("Blur radius (px)"),
-                     sliderRow(0.5, 12, 1, pval(l.params, "blurRadius", 3), 3,
-                               set("blurRadius")));
+        // The pre-blur is optional — off skips both convolution passes
+        // and shrinks the layer's context margin.
+        const bool preBlur = pval(l.params, "blurRadius", 0) > 0;
+        auto* pb = new QCheckBox;
+        pb->setChecked(preBlur);
+        pb->setToolTip(QStringLiteral(
+            "Smooth the source before thresholding (Texturelabs step 1). "
+            "Off skips the blur entirely — faster, crisper dots."));
+        connect(pb, &QCheckBox::toggled, this, [this, &l](bool on) {
+            l.params["blurRadius"] = on ? 3.0 : 0.0;
+            rebuildStack();
+            QTimer::singleShot(0, this, [this] { rebuildEditor(); });
+        });
+        form->addRow(QStringLiteral("Pre-blur"), pb);
+        if (preBlur)
+            form->addRow(QStringLiteral("Blur radius (px)"),
+                         sliderRow(0.5, 12, 1, pval(l.params, "blurRadius", 3),
+                                   3, set("blurRadius")));
         form->addRow(QStringLiteral("Shadow lift"),
                      sliderRow(0, 0.8, 2, pval(l.params, "lift", 0.35), 0.35,
                                set("lift")));
@@ -1284,6 +1434,122 @@ void MainWindow::rebuildEditor() {
             rebuildStack();
         });
         form->addRow(QStringLiteral("Ink over photo"), overpaintInk);
+    } else if (l.type == "voronoiStipple") {
+        // Secord/Bostock weighted Voronoi: dots relax toward darkness and
+        // size themselves by the ink mass their cell captures — spacing
+        // and radius carry tone together.
+        auto svalP = [&l](const char* key, const char* def) {
+            return QString::fromStdString(l.params.value(key, std::string(def)));
+        };
+        auto* placeCombo = new QComboBox;
+        placeCombo->addItems(
+            {QStringLiteral("relax"), QStringLiteral("adaptive")});
+        placeCombo->setCurrentText(svalP("placement", "relax"));
+        placeCombo->setToolTip(QStringLiteral(
+            "relax: fixed dot grid settles toward darkness (Secord).\n"
+            "adaptive: Linde-Buzo-Gray — overloaded cells split, starved "
+            "cells vanish; dot COUNT carries tone beyond size."));
+        connect(placeCombo, &QComboBox::currentTextChanged, this,
+                [this, &l](const QString& v) {
+                    l.params["placement"] = v.toStdString();
+                    rebuildStack();
+                    QTimer::singleShot(0, this, [this] { rebuildEditor(); });
+                });
+        form->addRow(QStringLiteral("Placement"), placeCombo);
+        form->addRow(QStringLiteral("Spacing (px)"),
+                     sliderRow(4, 64, 1, pval(l.params, "spacing", 16), 16,
+                               set("spacing")));
+        if (svalP("placement", "relax") == QStringLiteral("adaptive"))
+            form->addRow(QStringLiteral("Hysteresis"),
+                         sliderRow(0.05, 1.5, 2,
+                                   pval(l.params, "hysteresis", 0.6), 0.6,
+                                   set("hysteresis")));
+        form->addRow(QStringLiteral("Max radius (px)"),
+                     sliderRow(0, 24, 1, pval(l.params, "maxRadius", 0), 0,
+                               set("maxRadius")));
+        form->addRow(QStringLiteral("Relax iterations"),
+                     sliderRow(0, 12, 0, pval(l.params, "iterations", 8), 8,
+                               set("iterations")));
+        form->addRow(QStringLiteral("Samples / site"),
+                     sliderRow(8, 96, 0, pval(l.params, "samples", 32), 32,
+                               set("samples")));
+        form->addRow(QStringLiteral("Dot scale"),
+                     sliderRow(0.25, 2, 2, pval(l.params, "dotScale", 1), 1,
+                               set("dotScale")));
+        form->addRow(QStringLiteral("Min radius (px)"),
+                     sliderRow(0, 4, 2, pval(l.params, "minRadius", 0.5), 0.5,
+                               set("minRadius")));
+        form->addRow(QStringLiteral("Jitter"),
+                     sliderRow(0, 1, 2, pval(l.params, "jitter", 1), 1,
+                               set("jitter")));
+        form->addRow(QStringLiteral("Tone gamma"),
+                     sliderRow(0.25, 4, 2, pval(l.params, "gamma", 1), 1,
+                               set("gamma")));
+        auto* invT = new QCheckBox;
+        invT->setChecked(l.params.value("invertTone", false));
+        invT->setToolTip(QStringLiteral(
+            "Dots seek highlights instead of shadows (white-on-black work)."));
+        connect(invT, &QCheckBox::toggled, this, [this, &l](bool on) {
+            l.params["invertTone"] = on;
+            rebuildStack();
+        });
+        form->addRow(QStringLiteral("Invert tone"), invT);
+        auto svalV = [&l](const char* key, const char* def) {
+            return QString::fromStdString(l.params.value(key, std::string(def)));
+        };
+        auto* vMode = new QComboBox;
+        vMode->addItems({QStringLiteral("fixed"), QStringLiteral("image")});
+        vMode->setCurrentText(svalV("inkMode", "fixed"));
+        vMode->setToolTip(QStringLiteral(
+            "image: each dot inherits the photo color under its site."));
+        connect(vMode, &QComboBox::currentTextChanged, this,
+                [this, &l](const QString& s) {
+                    l.params["inkMode"] = s.toStdString();
+                    rebuildStack();
+                    QTimer::singleShot(0, this, [this] { rebuildEditor(); });
+                });
+        form->addRow(QStringLiteral("Ink color mode"), vMode);
+        auto vColorBtn = [this, &l](const char* key, double dr, double dg,
+                                    double db) {
+            auto* btn = new QPushButton;
+            auto current = [&l, key, dr, dg, db]() {
+                if (l.params.contains(key) && l.params[key].is_array())
+                    return QColor::fromRgbF(l.params[key][0].get<double>(),
+                                            l.params[key][1].get<double>(),
+                                            l.params[key][2].get<double>());
+                return QColor::fromRgbF(dr, dg, db);
+            };
+            btn->setStyleSheet(QStringLiteral("background-color: %1; "
+                                              "min-width: 60px;")
+                                   .arg(current().name()));
+            connect(btn, &QPushButton::clicked, this,
+                    [this, &l, key, btn, current] {
+                        QColor picked = QColorDialog::getColor(
+                            current(), this, QStringLiteral("Pick color"));
+                        if (!picked.isValid()) return;
+                        l.params[key] = json::array({picked.redF(),
+                                                     picked.greenF(),
+                                                     picked.blueF()});
+                        btn->setStyleSheet(
+                            QStringLiteral("background-color: %1; "
+                                           "min-width: 60px;")
+                                .arg(picked.name()));
+                        rebuildStack();
+                    });
+            return btn;
+        };
+        if (svalV("inkMode", "fixed") == QStringLiteral("fixed"))
+            form->addRow(QStringLiteral("Ink"),
+                         vColorBtn("ink", 0.06, 0.05, 0.045));
+        form->addRow(QStringLiteral("Paper"),
+                     vColorBtn("paper", 0.97, 0.96, 0.93));
+        auto* overV = new QCheckBox;
+        overV->setChecked(l.params.value("overpaint", false));
+        connect(overV, &QCheckBox::toggled, this, [this, &l](bool on) {
+            l.params["overpaint"] = on;
+            rebuildStack();
+        });
+        form->addRow(QStringLiteral("Dots over photo"), overV);
     } else if (l.type == "saltPepper") {
         form->addRow(QStringLiteral("Amount"),
                      sliderRow(0, 0.25, 3, pval(l.params, "amount", 0.03),
@@ -1554,7 +1820,8 @@ void MainWindow::rebuildEditor() {
     // highlights, and per-channel weighting. Only meaningful for additive
     // grain layers — replacement-style stipples would just ghost.
     const bool replacementStyle =
-        l.type == "pointillist" || l.type == "inkStipple";
+        l.type == "pointillist" || l.type == "inkStipple" ||
+        l.type == "voronoiStipple";
     if (!replacementStyle) {
     form->addRow(QStringLiteral("Shadow grain"),
                  sliderRow(0, 2, 2, l.shadows, 1.0, [this, &l](double v) {
@@ -1853,8 +2120,8 @@ void MainWindow::startRender() {
     }
     rendering_ = true;
 
-    auto doc = doc_;
-    auto stack = stack_;
+    auto doc = renderDoc();
+    auto stack = renderStack();
     const int ch = doc->info().channels;
     const bool enabled = previewEnabled_;
     const uint64_t rev = stackRev_;
@@ -1925,8 +2192,8 @@ void MainWindow::startRender() {
 
 void MainWindow::startAccurateRender(const Viewport::View& v, uint64_t gen,
                                     uint64_t rev) {
-    auto doc = doc_;
-    auto stack = stack_;
+    auto doc = renderDoc();
+    auto stack = renderStack();
     if (!doc || !stack) return;
     renderLog("refine", v);
     busyThreads_.fetch_add(1);
@@ -1958,6 +2225,17 @@ void MainWindow::startAccurateRender(const Viewport::View& v, uint64_t gen,
             int sh = static_cast<int>(std::min<int64_t>(
                 static_cast<int64_t>(oRows) * step, info.height - ys));
             if (sh <= 0) break;
+            {
+                const int pct = static_cast<int>(
+                    100.0 * std::min(outH, oy0 + outRowsPerSlab) / outH);
+                QMetaObject::invokeMethod(
+                    this,
+                    [this, gen, pct] {
+                        if (gen == renderGen_.load())
+                            viewport_->setStatusProgress(pct);
+                    },
+                    Qt::QueuedConnection);
+            }
 
             // Grown crop -> full multi-pass render -> central slab.
             int bw2 = static_cast<int>(fw) + 2 * grow, bh2 = sh + 2 * grow;
@@ -2119,8 +2397,8 @@ void MainWindow::exportImage() {
     progress_->setValue(0);
     statusBar()->showMessage(QStringLiteral("Exporting…"));
 
-    auto stack = stack_;
-    auto doc = doc_;
+    auto stack = renderStack();
+    auto doc = renderDoc(); // a locked bake exports without re-rendering it
     busyThreads_.fetch_add(1);
     std::thread([this, doc, stack, path, wopt, wantPlate, openWhenDone] {
         QString err;

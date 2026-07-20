@@ -14,6 +14,7 @@ endif()
 find_package(TIFF REQUIRED)
 find_package(PNG REQUIRED)
 find_package(JPEG REQUIRED)
+find_package(ZLIB REQUIRED)
 find_package(nlohmann_json REQUIRED)
 
 # FFTW single precision
@@ -60,17 +61,29 @@ add_library(graincore STATIC
   src/grain/high_pass.cpp
   src/grain/blur_layer.cpp
   src/grain/salt_pepper.cpp
+  src/grain/voronoi_stipple.cpp
+  src/io/resample_reader.cpp
+  src/io/pdf_io.cpp
+  src/tile/layout.cpp
+  src/tile/marks.cpp
+  src/tile/sheet_raster.cpp
+  src/screen/screen.cpp
+  src/screen/plane_writer.cpp
 )
 target_include_directories(graincore PUBLIC src ${FFTW_INCLUDE_DIR}
   ${LCMS2_INCLUDE_DIR} ${LIBRAW_INCLUDE_DIR})
 target_link_libraries(graincore PUBLIC
-  TIFF::TIFF PNG::PNG JPEG::JPEG nlohmann_json::nlohmann_json
+  TIFF::TIFF PNG::PNG JPEG::JPEG ZLIB::ZLIB nlohmann_json::nlohmann_json
   ${FFTWF_LIBRARY} ${LCMS2_LIBRARY} ${LIBRAW_LIBRARY}
 )
 target_compile_options(graincore PRIVATE -Wall -Wextra)
 
 add_executable(graingen src/cli/main.cpp)
 target_link_libraries(graingen PRIVATE graincore)
+
+# TileRIP CLI — tiled-poster RIP (separate app on the shared engine)
+add_executable(tilerip src/tilerip/main.cpp)
+target_link_libraries(tilerip PRIVATE graincore)
 
 # Icon generator (renders the app icon with the grain engine itself)
 add_executable(make_icon tools/make_icon.cpp)
@@ -92,6 +105,8 @@ if(Qt6_FOUND)
     src/gui/app_main.cpp
     src/gui/main_window.cpp
     src/gui/main_window.h
+    src/gui/style_kit.cpp
+    src/gui/style_kit.h
     src/gui/viewport.cpp
     src/gui/viewport.h
     src/gui/levels_widget.cpp
@@ -116,7 +131,26 @@ if(Qt6_FOUND)
     MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
     MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}")
   target_link_libraries(GrainStudio PRIVATE graincore Qt6::Widgets)
-  message(STATUS "Qt6 found — building Grain Studio GUI")
+
+  # Tile Studio — the TileRIP GUI, sharing the studio design system.
+  add_executable(TileStudio MACOSX_BUNDLE WIN32
+    src/tilegui/app_main.cpp
+    src/tilegui/tile_window.cpp
+    src/tilegui/tile_window.h
+    src/tilegui/poster_viewport.cpp
+    src/tilegui/poster_viewport.h
+    src/gui/style_kit.cpp
+    src/gui/style_kit.h
+    src/gui/viewport.cpp
+    src/gui/viewport.h
+  )
+  set_target_properties(TileStudio PROPERTIES
+    MACOSX_BUNDLE_BUNDLE_NAME "Tile Studio"
+    MACOSX_BUNDLE_GUI_IDENTIFIER "com.graintexturegenerator.tilestudio"
+    MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
+    MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}")
+  target_link_libraries(TileStudio PRIVATE graincore Qt6::Widgets)
+  message(STATUS "Qt6 found — building Grain Studio + Tile Studio GUIs")
 else()
   message(STATUS "Qt6 not found — building CLI only")
 endif()
@@ -125,3 +159,7 @@ enable_testing()
 add_executable(grain_tests tests/grain_tests.cpp)
 target_link_libraries(grain_tests PRIVATE graincore)
 add_test(NAME grain_tests COMMAND grain_tests)
+
+add_executable(tile_tests tests/tile_tests.cpp)
+target_link_libraries(tile_tests PRIVATE graincore)
+add_test(NAME tile_tests COMMAND tile_tests)
