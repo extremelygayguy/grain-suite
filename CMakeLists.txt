@@ -102,6 +102,9 @@ target_link_libraries(tilerip PRIVATE graincore)
 add_executable(make_icon tools/make_icon.cpp)
 target_link_libraries(make_icon PRIVATE graincore)
 
+add_executable(make_tile_icon tools/make_tile_icon.cpp)
+target_link_libraries(make_tile_icon PRIVATE graincore)
+
 # GUI (Grain Studio) — built when Qt 6 is available
 find_package(Qt6 COMPONENTS Widgets QUIET)
 if(Qt6_FOUND)
@@ -146,6 +149,13 @@ if(Qt6_FOUND)
   target_link_libraries(GrainStudio PRIVATE graincore Qt6::Widgets)
 
   # Tile Studio — the TileRIP GUI, sharing the studio design system.
+  if(APPLE)
+    set(TILESTUDIO_ICON "${CMAKE_CURRENT_SOURCE_DIR}/resources/TileStudio.icns")
+  elseif(WIN32)
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/TileStudio.rc"
+         "IDI_ICON1 ICON \"${CMAKE_CURRENT_SOURCE_DIR}/resources/TileStudio.ico\"\n")
+    set(TILESTUDIO_ICON "${CMAKE_CURRENT_BINARY_DIR}/TileStudio.rc")
+  endif()
   add_executable(TileStudio MACOSX_BUNDLE WIN32
     src/tilegui/app_main.cpp
     src/tilegui/tile_window.cpp
@@ -160,10 +170,16 @@ if(Qt6_FOUND)
     src/gui/levels_widget.h
     src/gui/curve_widget.cpp
     src/gui/curve_widget.h
+    ${TILESTUDIO_ICON}
   )
+  if(APPLE)
+    set_source_files_properties(${TILESTUDIO_ICON} PROPERTIES
+      MACOSX_PACKAGE_LOCATION "Resources")
+  endif()
   set_target_properties(TileStudio PROPERTIES
     MACOSX_BUNDLE_BUNDLE_NAME "Tile Studio"
     MACOSX_BUNDLE_GUI_IDENTIFIER "com.graintexturegenerator.tilestudio"
+    MACOSX_BUNDLE_ICON_FILE "TileStudio.icns"
     MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
     MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
     # Custom plist: declares document types so Finder/Dock accept drops.
