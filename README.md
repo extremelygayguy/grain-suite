@@ -1,4 +1,17 @@
-# Grain Texture Generator
+# Grain Suite
+
+Two applications built on one shared C++ engine (`graincore`):
+
+- **Grain Studio** (+ `graingen` CLI) — non-destructive, physically-grounded
+  grain and texture generation for fine-art printing and web delivery.
+- **Tile Studio** (+ `tilerip` CLI) — a tiled-poster print RIP for mono
+  laser printers: screens artwork to 1-bit at device resolution and lays
+  it out across a grid of sheets (see the TileRIP section below).
+
+The rest of this document covers the engine and Grain Studio; Tile Studio
+has its own section further down.
+
+## Grain Texture Generator (engine + Grain Studio)
 
 Non-destructive, physically-grounded grain texture generation for fine-art
 printing and web delivery. This repository contains the **Phase 1 core
