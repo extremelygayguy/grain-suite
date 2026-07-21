@@ -10,9 +10,8 @@
 #include <string>
 #include <vector>
 
-#include "core/color.h"
-#include "core/pipeline.h"
-#include "core/stack.h"
+#include "screen/gray_space.h"
+#include "screen/tone.h"
 #include "io/image_io.h"
 #include "io/pdf_io.h"
 #include "io/resample_reader.h"
@@ -49,10 +48,25 @@ Poster:
   --no-trim --no-reg --no-labels  suppress individual marks
   --dpi N               device resolution (default 600)
 
-Rendering:
-  -p, --preset FILE     grain stack JSON (same schema as graingen)
-  --screen bluenoise|clustered|ed|threshold|gray   (default bluenoise)
+Color (everything downstream is the gray working space):
+  --gray-gamma G        working-space gray gamma (default 2.2)
+  --intent perceptual|relative|saturation|absolute   rendering intent for
+                        the ICC conversion to gray (default relative)
+  --no-bpc              disable black point compensation
+
+Tone (adjusted in 16-bit float, then quantized to 8-bit for screening):
+  --levels IB,IW,G,OB,OW  Photoshop-style levels: input black/white and
+                        output black/white 0..255, mid gamma G (float)
+  --curve "x:y,x:y,…"   PCHIP tone curve control points in 0..1
+
+Screening (8-bit gray in, 1-bit dots out):
+  --screen bluenoise|white|clustered|ed|threshold|gray
+                        (default bluenoise; threshold suits art that is
+                        already dithered)
+  --seed N              noise-mask dot pattern seed (default 1)
   --lpi N --angle DEG   clustered-dot frequency/angle (default 106/45)
+  --dot N               bluenoise/ed: smallest cluster in device px
+                        (default 1; 2+ prints more reliably on toner)
   --threshold F         threshold-mode level (default 0.5)
   --cutoff F            highlight coverage cutoff, no-dot floor (default 0)
   --tile N --threads N  pipeline knobs
@@ -64,9 +78,11 @@ Output:
 )";
 
 struct Args {
-    std::string input, output, preset, preflight, target;
+    std::string input, output, preflight, target;
     tile::PosterSpec spec;
     screen::ScreenParams sp;
+    screen::GraySpace gs;
+    screen::ToneParams tone;
     bool gray = false;
     bool dryRun = false;
     int tileSize = 512, threads = 0;
@@ -91,7 +107,6 @@ Args parseArgs(int argc, char** argv) {
             return argv[++i];
         };
         if (k == "-o" || k == "--output") a.output = need();
-        else if (k == "-p" || k == "--preset") a.preset = need();
         else if (k == "--preflight") a.preflight = need();
         else if (k == "--target") a.target = need();
         else if (k == "--grid") {
@@ -139,14 +154,52 @@ Args parseArgs(int argc, char** argv) {
             const std::string v = need();
             if (v == "gray") a.gray = true;
             else if (v == "bluenoise") a.sp.type = screen::ScreenType::BlueNoise;
+            else if (v == "white") a.sp.type = screen::ScreenType::WhiteNoise;
             else if (v == "clustered") a.sp.type = screen::ScreenType::ClusteredDot;
             else if (v == "ed") a.sp.type = screen::ScreenType::ErrorDiffusion;
             else if (v == "threshold") a.sp.type = screen::ScreenType::Threshold;
             else throw std::runtime_error("unknown screen: " + v);
+        } else if (k == "--gray-gamma") a.gs.gamma = std::stod(need());
+        else if (k == "--intent") {
+            const std::string v = need();
+            a.gs.intent = v == "perceptual" ? 0
+                          : v == "saturation" ? 2
+                          : v == "absolute" ? 3
+                                            : 1;
+        } else if (k == "--no-bpc") a.gs.blackPointComp = false;
+        else if (k == "--levels") {
+            const std::string v = need();
+            float ib, iw, g, ob, ow;
+            if (std::sscanf(v.c_str(), "%f,%f,%f,%f,%f", &ib, &iw, &g, &ob,
+                            &ow) != 5)
+                throw std::runtime_error("--levels wants IB,IW,G,OB,OW");
+            a.tone.levels.inBlack = ib / 255.0f;
+            a.tone.levels.inWhite = iw / 255.0f;
+            a.tone.levels.gamma = g;
+            a.tone.levels.outBlack = ob / 255.0f;
+            a.tone.levels.outWhite = ow / 255.0f;
+        } else if (k == "--curve") {
+            std::vector<CurvePoint> pts;
+            const std::string v = need();
+            size_t pos = 0;
+            while (pos < v.size()) {
+                const size_t next = v.find(',', pos);
+                const std::string pair = v.substr(pos, next - pos);
+                float x, y;
+                if (std::sscanf(pair.c_str(), "%f:%f", &x, &y) != 2)
+                    throw std::runtime_error("--curve wants \"x:y,x:y,…\"");
+                pts.push_back({x, y});
+                if (next == std::string::npos) break;
+                pos = next + 1;
+            }
+            a.tone.curve = Curve(std::move(pts));
         } else if (k == "--lpi") a.sp.lpi = std::stof(need());
         else if (k == "--angle") a.sp.angleDeg = std::stof(need());
         else if (k == "--threshold") a.sp.threshold = std::stof(need());
         else if (k == "--cutoff") a.sp.highlightCutoff = std::stof(need());
+        else if (k == "--dot") a.sp.dotSize = std::stoi(need());
+        else if (k == "--seed")
+            a.sp.seed = static_cast<uint32_t>(std::stoul(need()));
         else if (k == "--tile") a.tileSize = std::stoi(need());
         else if (k == "--threads") a.threads = std::stoi(need());
         else if (k == "--dry-run") a.dryRun = true;
@@ -159,6 +212,7 @@ Args parseArgs(int argc, char** argv) {
         else throw std::runtime_error("unexpected argument: " + k);
     }
     a.sp.dpi = a.spec.dpi;
+    a.sp.grayGamma = static_cast<float>(a.gs.gamma);
     return a;
 }
 
@@ -275,6 +329,7 @@ void addSheetPages(PdfWriter& pdf, const tile::PosterLayout& lo,
             page.data = sheetGray.data();
             page.strideBytes = lo.sheetPxW;
             page.bitsPerComponent = 8;
+            page.calGrayGamma = a.gs.gamma; // tag the working space
         }
         pdf.addImagePage(page);
         std::fprintf(stderr, "  page %d: %s\n", t.pageIndex + 1,
@@ -301,13 +356,14 @@ int runPoster(const Args& a) {
     if (a.output.empty())
         throw std::runtime_error("-o is required (or use --dry-run)");
 
-    GrainStack stack;
-    if (!a.preset.empty()) stack = loadStackFromFile(a.preset);
-
-    // Source -> poster-resolution rows -> grain -> gray plane rows -> sink.
+    // A purely gray pipeline: source -> working gray (ICC, chosen intent)
+    // -> resample (single channel, float) -> tone LUT (16-bit adjust,
+    // one quantize to 8-bit) -> screener / continuous-tone store.
+    // Artistic processing belongs upstream (Grain Studio).
+    auto grayReader = std::make_unique<screen::GrayReader>(
+        std::move(srcReader), a.gs, a.threads);
     auto resampled = std::make_unique<ResampleReader>(
-        std::move(srcReader), lo.artRect.w, lo.artRect.h);
-    ColorManager cm(srcInfo.icc, srcInfo.channels);
+        std::move(grayReader), lo.artRect.w, lo.artRect.h, a.threads);
 
     screen::BitPlane bits;
     Gray8Plane gray;
@@ -316,39 +372,39 @@ int runPoster(const Args& a) {
     if (a.gray) {
         gray.reset(lo.planeW, lo.planeH);
         int64_t y = 0;
-        sink = [&gray, y](const float* row, int64_t count) mutable {
-            for (int64_t r = 0; r < count; ++r, ++y) {
-                uint8_t* dst = gray.row(y);
-                for (int64_t x = 0; x < gray.w; ++x)
-                    dst[x] = static_cast<uint8_t>(
-                        std::clamp(row[r * gray.w + x], 0.0f, 1.0f) * 255.0f +
-                        0.5f);
-            }
+        sink = [&gray, y](const uint8_t* rows, int64_t count) mutable {
+            std::memcpy(gray.row(y), rows,
+                        static_cast<size_t>(count) * gray.w);
+            y += count;
         };
     } else {
-        screener = std::make_unique<screen::PlaneScreener>(lo.planeW, lo.planeH,
-                                                           a.sp, bits);
-        sink = [&screener](const float* row, int64_t count) {
-            screener->pushRows(row, count);
+        screener = std::make_unique<screen::PlaneScreener>(
+            lo.planeW, lo.planeH, a.sp, bits, a.threads);
+        sink = [&screener](const uint8_t* rows, int64_t count) {
+            screener->pushRows(rows, count);
         };
     }
 
     screen::PlaneWriter planeWriter(lo.planeW, lo.planeH, lo.artRect,
-                                    srcInfo.channels, std::move(sink));
-    PipelineOptions opt;
-    opt.tileSize = a.tileSize;
-    opt.threads = a.threads;
-    opt.progress = [](int64_t done, int64_t total) {
-        std::fprintf(stderr, "\r  render %lld / %lld rows (%.0f%%)",
-                     static_cast<long long>(done),
-                     static_cast<long long>(total),
-                     100.0 * static_cast<double>(done) /
-                         static_cast<double>(total));
-        if (done >= total) std::fprintf(stderr, "\n");
-    };
+                                    screen::buildToneLut(a.tone),
+                                    std::move(sink), a.threads);
 
     const auto t0 = std::chrono::steady_clock::now();
-    applyGrain(*resampled, planeWriter, stack, cm, opt);
+    const int band = std::clamp(a.tileSize, 64, 1024);
+    std::vector<float> buf(static_cast<size_t>(band) * lo.artRect.w);
+    for (int64_t done = 0; done < lo.artRect.h;) {
+        const int n =
+            static_cast<int>(std::min<int64_t>(band, lo.artRect.h - done));
+        resampled->readRows(n, buf.data());
+        planeWriter.writeRows(n, buf.data());
+        done += n;
+        std::fprintf(stderr, "\r  render %lld / %lld rows (%.0f%%)",
+                     static_cast<long long>(done),
+                     static_cast<long long>(lo.artRect.h),
+                     100.0 * static_cast<double>(done) /
+                         static_cast<double>(lo.artRect.h));
+    }
+    std::fprintf(stderr, "\n");
     planeWriter.finish();
     const auto dt =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0);
@@ -418,14 +474,20 @@ int runTarget(const Args& a) {
         bits.reset(lo.sheetPxW, lo.sheetPxH);
         drawPixelGrid(bits);
     } else if (a.target == "wedge") {
-        // 21-step wedge, screened with the chosen screen.
-        screen::PlaneScreener sc(lo.sheetPxW, lo.sheetPxH, a.sp, bits);
-        std::vector<float> row(static_cast<size_t>(lo.sheetPxW));
+        // 21-step wedge, screened with the chosen screen. Steps are exact
+        // coverage steps 0, 0.05, … 1 (encoded into working gray, so the
+        // screener's own decode lands back on the intended coverage) —
+        // what the calibration loop wants to measure.
+        screen::PlaneScreener sc(lo.sheetPxW, lo.sheetPxH, a.sp, bits,
+                                 a.threads);
+        std::vector<uint8_t> row(static_cast<size_t>(lo.sheetPxW));
         for (int64_t y = 0; y < lo.sheetPxH; ++y) {
             for (int64_t x = 0; x < lo.sheetPxW; ++x) {
                 const int step = static_cast<int>(x * 21 / lo.sheetPxW);
-                row[static_cast<size_t>(x)] =
-                    1.0f - static_cast<float>(step) / 20.0f;
+                const double coverage = step / 20.0;
+                row[static_cast<size_t>(x)] = static_cast<uint8_t>(
+                    std::pow(1.0 - coverage, 1.0 / a.gs.gamma) * 255.0 +
+                    0.5);
             }
             sc.pushRows(row.data(), 1);
         }

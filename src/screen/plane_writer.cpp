@@ -3,48 +3,54 @@
 #include <algorithm>
 #include <stdexcept>
 
-#include "core/color.h"
+#include "core/parallel.h"
+#include "screen/tone.h"
 
 namespace grain::screen {
 
 PlaneWriter::PlaneWriter(int64_t planeW, int64_t planeH,
-                         const tile::Rect64& artRect, int channels,
-                         RowSink sink)
-    : planeW_(planeW), planeH_(planeH), art_(artRect), ch_(channels),
-      sink_(std::move(sink)) {
-    rowBuf_.assign(static_cast<size_t>(planeW_), 1.0f); // paper
+                         const tile::Rect64& artRect,
+                         std::vector<uint8_t> toneLut, RowSink sink,
+                         int threads)
+    : planeW_(planeW), planeH_(planeH), art_(artRect),
+      toneLut_(std::move(toneLut)), sink_(std::move(sink)),
+      threads_(threads) {
+    if (toneLut_.empty()) toneLut_ = buildToneLut(ToneParams{});
+    if (toneLut_.size() != 65536)
+        throw std::runtime_error("PlaneWriter: tone LUT must have 2^16 entries");
 }
 
 void PlaneWriter::emitPaperRows(int64_t count) {
-    std::fill(rowBuf_.begin(), rowBuf_.end(), 1.0f);
-    for (int64_t i = 0; i < count; ++i) {
-        sink_(rowBuf_.data(), 1);
-        ++emitted_;
+    if (count <= 0) return;
+    constexpr int64_t kBatch = 256;
+    while (count > 0) {
+        const int64_t n = std::min(kBatch, count);
+        batchBuf_.assign(static_cast<size_t>(n) * planeW_, 255);
+        sink_(batchBuf_.data(), n);
+        emitted_ += n;
+        count -= n;
     }
 }
 
 void PlaneWriter::writeRows(int count, const float* src) {
     if (artSeen_ == 0 && count > 0) emitPaperRows(art_.y);
-    for (int r = 0; r < count; ++r) {
-        const float* px = src + static_cast<size_t>(r) * art_.w * ch_;
-        std::fill(rowBuf_.begin(), rowBuf_.begin() + art_.x, 1.0f);
-        std::fill(rowBuf_.begin() + art_.right(), rowBuf_.end(), 1.0f);
-        float* dst = rowBuf_.data() + art_.x;
-        if (ch_ == 1) {
-            std::copy(px, px + art_.w, dst);
-        } else {
-            // Encoded RGB -> linear luma -> encoded gray.
+    batchBuf_.assign(static_cast<size_t>(count) * planeW_, 255); // paper
+    const uint8_t* lut = toneLut_.data();
+    parallelFor(count, threads_, [this, src, lut](int64_t b, int64_t e) {
+        for (int64_t r = b; r < e; ++r) {
+            const float* px = src + static_cast<size_t>(r) * art_.w;
+            uint8_t* dst =
+                batchBuf_.data() + static_cast<size_t>(r) * planeW_ + art_.x;
             for (int64_t x = 0; x < art_.w; ++x) {
-                const float* p = px + x * ch_;
-                const float y = luma(srgbToLinear(p[0]), srgbToLinear(p[1]),
-                                     srgbToLinear(p[2]));
-                dst[x] = linearToSrgb(y);
+                const float v =
+                    px[x] < 0.0f ? 0.0f : (px[x] > 1.0f ? 1.0f : px[x]);
+                dst[x] = lut[static_cast<int>(v * 65535.0f + 0.5f)];
             }
         }
-        sink_(rowBuf_.data(), 1);
-        ++emitted_;
-        ++artSeen_;
-    }
+    });
+    sink_(batchBuf_.data(), count);
+    emitted_ += count;
+    artSeen_ += count;
 }
 
 void PlaneWriter::finish() {

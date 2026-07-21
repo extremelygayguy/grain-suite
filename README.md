@@ -131,21 +131,29 @@ bit-identical output, on any machine, at any tile size.
 
 A separate application pair on the same engine for printing larger-than-A4
 artwork on mono laser printers as a tiled grid of sheets (design doc:
-`docs/tilerip-plan.md`). The poster plane at device resolution is the
-master coordinate system: the source is Lanczos-resampled to print scale
-*before* the grain stack runs, screening (blue-noise / clustered-dot /
-error-diffusion / threshold) produces the exact 1-bit dot pattern the
-printer will lay down, and sheets are crops of that one plane — so grain
-and dither are continuous across sheet seams and overlap zones are
-bit-identical on both sheets. Overlap, page order, margins, trim/
+`docs/tilerip-plan.md`). It is strictly a **print utility**: it takes a
+finished image — author any grain/stipple treatment in Grain Studio first
+and export it — and handles layout, screening, and paging. It is a purely
+**gray environment all the way down**: sources of any color space are
+ICC-converted once, up front, into a Gray Gamma working space (2.2 by
+default; rendering intent and black point compensation selectable), tone
+adjustments (Photoshop-style levels + PCHIP curve, the same editors as
+Grain Studio) are applied in 16-bit float and quantized to 8-bit exactly
+once, and the 8-bit plane is screened to 1-bit dots. The poster plane at
+device resolution is the master coordinate system: the source is
+Lanczos-resampled to print scale, screening (seedable blue / white noise,
+clustered-dot, error-diffusion, and threshold for already-dithered art)
+produces the exact 1-bit dot pattern the printer will lay down, and
+sheets are crops of that one plane — dither continuous across sheet seams, overlap zones
+bit-identical on both sheets. Continuous-tone exports tag their pages
+CalGray with the working gamma. Overlap, page order, margins, trim/
 registration marks and sheet labels are all explicit parameters. Output is
 a multi-page PDF (exact pixel placement, driver halftoning is a no-op on
 pre-screened pages).
 
 ```sh
 # 2x3 A4 poster, blue-noise screen, preflight contact sheet
-./build/tilerip photo.tif --grid 2x3 --overlap 10 \
-    -p presets/texturelabs_ink.json --screen threshold \
+./build/tilerip artwork.tif --grid 2x3 --overlap 10 \
     -o poster.pdf --preflight preflight.png
 
 # Layout report only / physical validation targets
@@ -162,8 +170,13 @@ pre-screened pages).
 sheet overlay (amber boundaries, shaded overlaps, page order labels)
 center, instant continuous-tone draft while editing, and ⌘R renders the
 pixel-exact screened preflight in the background (green pill when the
-viewport shows the true dots). Grain presets are authored in Grain Studio
-and loaded read-only. Direct print submission (IPP/`lp`) is stage 3 —
+viewport shows the true dots). Multiple images open as document tabs —
+each job keeps its own layout/color/tone/screen settings (new images
+inherit the current ones), Batch → Apply Current Settings pushes one
+setup to every open image, File → Save/Load Layout Preset stores the
+full print setup as JSON (drag a preset .json onto the window to load
+it), and Export All PDFs batch-renders every job into a folder as
+`<name>_poster.pdf`. Direct print submission (IPP/`lp`) is stage 3 —
 export prints through any standard PDF workflow meanwhile.
 
 ## Architecture

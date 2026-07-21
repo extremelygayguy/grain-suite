@@ -23,6 +23,10 @@ struct PdfImagePage {
     int64_t strideBytes = 0;
     int bitsPerComponent = 8; // 1 or 8
     bool invertOneBit = true; // 1-bit: set bit = ink (Decode [1 0])
+    // 8-bit pages: tag the samples as CalGray with this gamma (the RIP's
+    // gray working space) so viewers/printers interpret tone correctly.
+    // 0 = plain DeviceGray.
+    double calGrayGamma = 0.0;
 };
 
 class PdfWriter {

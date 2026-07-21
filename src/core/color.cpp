@@ -22,6 +22,26 @@ cmsHPROFILE makeLinearSrgbProfile() {
 
 } // namespace
 
+const float* srgbToLinearLut() {
+    static const std::vector<float> lut = [] {
+        std::vector<float> t(65536);
+        for (int i = 0; i < 65536; ++i)
+            t[static_cast<size_t>(i)] = srgbToLinear(i / 65535.0f);
+        return t;
+    }();
+    return lut.data();
+}
+
+const float* linearToSrgbLut() {
+    static const std::vector<float> lut = [] {
+        std::vector<float> t(65536);
+        for (int i = 0; i < 65536; ++i)
+            t[static_cast<size_t>(i)] = linearToSrgb(i / 65535.0f);
+        return t;
+    }();
+    return lut.data();
+}
+
 ColorManager::ColorManager(const std::vector<uint8_t>& iccProfile, int channels)
     : channels_(channels) {
     // ICC transforms only for color images; gray sources use the sRGB curve,

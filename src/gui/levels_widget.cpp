@@ -110,6 +110,13 @@ void LevelsWidget::setValues(int channel, const Values& v) {
     update();
 }
 
+void LevelsWidget::setMonochrome() {
+    while (tabs_->count() > 1) tabs_->removeTab(tabs_->count() - 1);
+    tabs_->setTabText(0, QStringLiteral("Gray"));
+    channel_ = 0;
+    update();
+}
+
 void LevelsWidget::resetAll() {
     for (Values& v : vals_) v = Values{};
     syncSpins();

@@ -35,6 +35,9 @@ public:
     void setValues(int channel, const Values& v);
     Values values(int channel) const { return vals_[channel]; }
     void resetAll();
+    // Single-channel mode (Tile Studio's gray pipeline): collapses the
+    // channel tabs to one "Gray" tab; only channel 0 is meaningful.
+    void setMonochrome();
 
 signals:
     void valuesChanged();

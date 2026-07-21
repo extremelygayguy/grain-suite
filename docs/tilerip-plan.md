@@ -14,6 +14,14 @@ CLI, Tile Studio GUI (`src/tilegui/`, shared design system in
 submission, capability probe, calibration profiles) is deliberately not
 built yet — pending the physical validation experiment in §1.
 
+**Scope decision (2026-07-20)**: grain-stack integration was removed from
+the RIP. TileRIP is a print utility: it consumes a *finished* image
+(artistic processing — grain, stipple — happens in Grain Studio, which
+exports the file the RIP tiles and screens). References to running the
+grain stack inside the RIP elsewhere in this document are superseded; the
+"stack is the screen" idea survives as the Threshold screen applied to
+already-dithered artwork.
+
 ---
 
 ## 1. Target hardware — findings (verified 2026-07-19)

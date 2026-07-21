@@ -13,8 +13,10 @@
 #include "core/color.h"
 #include "io/pdf_io.h"
 #include "io/resample_reader.h"
+#include "screen/gray_space.h"
 #include "screen/plane_writer.h"
 #include "screen/screen.h"
+#include "screen/tone.h"
 #include "tile/layout.h"
 #include "tile/marks.h"
 #include "tile/sheet_raster.h"
@@ -211,22 +213,74 @@ void testResampler() {
 }
 
 void testScreenTone() {
-    // Each screen must reproduce mean coverage 1 - linear(g) over a flat
-    // field (ED tightly; masks within a couple of percent).
+    // Plane rows are 8-bit working gray (gamma 2.2): each screen must
+    // reproduce mean coverage 1 - (v/255)^2.2 over a flat field (ED
+    // tightly; masks within a couple of percent).
     const int64_t W = 512, H = 512;
-    const float grays[] = {0.15f, 0.5f, 0.85f};
-    const ScreenType types[] = {ScreenType::BlueNoise,
-                                ScreenType::ClusteredDot,
-                                ScreenType::ErrorDiffusion};
-    const double tols[] = {0.02, 0.03, 0.005};
-    for (int ti = 0; ti < 3; ++ti) {
-        for (float g : grays) {
+    const uint8_t grays[] = {38, 128, 217};
+    // Plane sizes scale with each screen's feature size: pink/brown carry
+    // structure up to 256px, so their mean-coverage estimate needs many
+    // more independent patches to converge.
+    const struct {
+        ScreenType type;
+        int64_t size;
+        double tol;
+    } cases[] = {
+        {ScreenType::BlueNoise, 512, 0.02},
+        {ScreenType::ClusteredDot, 512, 0.03},
+        {ScreenType::ErrorDiffusion, 512, 0.005},
+        {ScreenType::WhiteNoise, 512, 0.02},
+        {ScreenType::ValueNoise, 512, 0.03},
+        {ScreenType::PinkNoise, 1536, 0.04},
+        {ScreenType::BrownNoise, 2560, 0.05},
+    };
+    // Blue-mixed pink: the blend + CDF must also hold tone.
+    {
+        ScreenParams p;
+        p.type = ScreenType::PinkNoise;
+        p.blueMix = 0.5f;
+        p.dpi = 600;
+        BitPlane bp;
+        PlaneScreener sc(1024, 1024, p, bp);
+        std::vector<uint8_t> row(1024, 128);
+        for (int64_t y = 0; y < 1024; ++y) sc.pushRows(row.data(), 1);
+        int64_t ink = 0;
+        for (int64_t y = 0; y < 1024; ++y)
+            for (int64_t x = 0; x < 1024; ++x)
+                if (bp.ink(x, y)) ++ink;
+        CHECK_NEAR(static_cast<double>(ink) / (1024.0 * 1024.0),
+                   1.0 - std::pow(128 / 255.0, 2.2), 0.03);
+    }
+    for (const auto& tc : cases) {
+        for (uint8_t g : grays) {
             ScreenParams p;
-            p.type = types[ti];
+            p.type = tc.type;
             p.dpi = 600;
             BitPlane bp;
+            PlaneScreener sc(tc.size, tc.size, p, bp);
+            std::vector<uint8_t> row(static_cast<size_t>(tc.size), g);
+            for (int64_t y = 0; y < tc.size; ++y) sc.pushRows(row.data(), 1);
+            int64_t ink = 0;
+            for (int64_t y = 0; y < tc.size; ++y)
+                for (int64_t x = 0; x < tc.size; ++x)
+                    if (bp.ink(x, y)) ++ink;
+            const double got = static_cast<double>(ink) /
+                               static_cast<double>(tc.size * tc.size);
+            const double want = 1.0 - std::pow(g / 255.0, 2.2);
+            CHECK_NEAR(got, want, tc.tol);
+        }
+    }
+    // Dot size keeps tone and enforces the cluster guarantee.
+    {
+        const int dot = 2;
+        for (ScreenType ty :
+             {ScreenType::BlueNoise, ScreenType::ErrorDiffusion}) {
+            ScreenParams p;
+            p.type = ty;
+            p.dotSize = dot;
+            BitPlane bp;
             PlaneScreener sc(W, H, p, bp);
-            std::vector<float> row(static_cast<size_t>(W), g);
+            std::vector<uint8_t> row(static_cast<size_t>(W), 128);
             for (int64_t y = 0; y < H; ++y) sc.pushRows(row.data(), 1);
             int64_t ink = 0;
             for (int64_t y = 0; y < H; ++y)
@@ -234,17 +288,25 @@ void testScreenTone() {
                     if (bp.ink(x, y)) ++ink;
             const double got =
                 static_cast<double>(ink) / static_cast<double>(W * H);
-            const double want = 1.0 - srgbToLinear(g);
-            CHECK_NEAR(got, want, tols[ti]);
+            CHECK_NEAR(got, 1.0 - std::pow(128 / 255.0, 2.2), 0.03);
+            // Flat field: every dot x dot cell is uniform ink or paper.
+            for (int64_t y = 0; y + dot <= H; y += dot)
+                for (int64_t x = 0; x + dot <= W; x += dot) {
+                    const bool v = bp.ink(x, y);
+                    CHECK(bp.ink(x + 1, y) == v);
+                    CHECK(bp.ink(x, y + 1) == v);
+                    CHECK(bp.ink(x + 1, y + 1) == v);
+                }
         }
     }
+
     // Threshold mode: pure black and pure white are exact.
     {
         ScreenParams p;
         p.type = ScreenType::Threshold;
         BitPlane bp;
         PlaneScreener sc(16, 2, p, bp);
-        std::vector<float> black(16, 0.0f), white(16, 1.0f);
+        std::vector<uint8_t> black(16, 0), white(16, 255);
         sc.pushRows(black.data(), 1);
         sc.pushRows(white.data(), 1);
         for (int64_t x = 0; x < 16; ++x) {
@@ -259,7 +321,7 @@ void testScreenTone() {
         p.highlightCutoff = 0.10f;
         BitPlane bp;
         PlaneScreener sc(256, 256, p, bp);
-        std::vector<float> row(256, 0.985f); // coverage ~0.03 -> cut to 0
+        std::vector<uint8_t> row(256, 250); // coverage ~0.04 -> cut to 0
         for (int64_t y = 0; y < 256; ++y) sc.pushRows(row.data(), 1);
         int64_t ink = 0;
         for (int64_t y = 0; y < 256; ++y)
@@ -267,6 +329,72 @@ void testScreenTone() {
                 if (bp.ink(x, y)) ++ink;
         CHECK(ink == 0);
     }
+}
+
+void testToneLut() {
+    // Identity params = the plain 16 -> 8 quantize.
+    const std::vector<uint8_t> id = buildToneLut(ToneParams{});
+    CHECK(id.size() == 65536);
+    CHECK(id[0] == 0 && id[65535] == 255);
+    for (int i = 0; i < 65536; i += 257)
+        CHECK(id[static_cast<size_t>(i)] ==
+              static_cast<uint8_t>(i / 65535.0f * 255.0f + 0.5f));
+
+    // Levels: raising the input black point crushes shadows to 0 and the
+    // mapping stays monotone.
+    ToneParams t;
+    t.levels.inBlack = 0.25f;
+    const std::vector<uint8_t> lut = buildToneLut(t);
+    CHECK(lut[16000] == 0); // 16000/65535 ~ 0.244 < inBlack
+    for (int i = 1; i < 65536; ++i)
+        CHECK(lut[static_cast<size_t>(i)] >= lut[static_cast<size_t>(i) - 1]);
+
+    // Curve: an s-point below the diagonal darkens mids.
+    ToneParams tc;
+    tc.curve = Curve({{0.0f, 0.0f}, {0.5f, 0.4f}, {1.0f, 1.0f}});
+    const std::vector<uint8_t> clut = buildToneLut(tc);
+    CHECK(clut[32768] < id[32768]);
+    CHECK(clut[0] == 0 && clut[65535] == 255);
+}
+
+void testGraySpace() {
+    // Untagged RGB is assumed sRGB and converted to gray gamma 2.2:
+    // endpoints exact, neutral axis close to the input value (the sRGB
+    // tone curve is near gamma 2.2), and monotone.
+    GraySpace gs;
+    GrayConverter conv({}, 3, gs);
+    float prev = -1.0f;
+    for (int i = 0; i <= 20; ++i) {
+        const float v = i / 20.0f;
+        const float rgb[3] = {v, v, v};
+        float g = -1.0f;
+        conv.toGray(rgb, &g, 1);
+        CHECK(g > prev);
+        prev = g;
+        CHECK_NEAR(g, v, 0.035);
+    }
+    float black[3] = {0, 0, 0}, white[3] = {1, 1, 1}, g = -1;
+    conv.toGray(black, &g, 1);
+    CHECK_NEAR(g, 0.0, 0.005);
+    conv.toGray(white, &g, 1);
+    CHECK_NEAR(g, 1.0, 0.005);
+
+    // Untagged single-channel input passes through as working gray.
+    GrayConverter grayConv({}, 1, gs);
+    const float in = 0.37f;
+    float out = 0.0f;
+    grayConv.toGray(&in, &out, 1);
+    CHECK_NEAR(out, 0.37, 1e-6);
+
+    // GrayReader adapts a reader to 1 channel with identical dims.
+    auto rd = std::make_unique<SynthReader>(64, 8, 3, true);
+    GrayReader gr(std::move(rd), gs);
+    CHECK(gr.info().channels == 1);
+    CHECK(gr.info().width == 64 && gr.info().height == 8);
+    std::vector<float> row(64);
+    gr.readRows(1, row.data());
+    for (int x = 1; x < 64; ++x)
+        CHECK(row[static_cast<size_t>(x)] >= row[static_cast<size_t>(x) - 1]);
 }
 
 void testBlueNoiseMask() {
@@ -279,6 +407,65 @@ void testBlueNoiseMask() {
     for (size_t i = 1; i < sorted.size(); ++i) CHECK(sorted[i] > sorted[i - 1]);
     // Deterministic across calls.
     CHECK(&blueNoiseMask() == &m);
+}
+
+void testMaskSeeds() {
+    // Blue noise: same seed is the identical cached mask, different seed
+    // differs.
+    {
+        const auto a = blueNoiseMask(7u);
+        const auto b = blueNoiseMask(7u);
+        CHECK(a.get() == b.get());
+        const auto c = blueNoiseMask(8u);
+        CHECK(a.get() != c.get());
+    }
+    // Procedural noises: screening a plane twice with the same seed is
+    // bit-identical; a different seed produces different dots; and no
+    // 256px repetition (the old tiled masks repeated at 256): compare a
+    // row against itself shifted by 256 in a flat field.
+    for (ScreenType t : {ScreenType::WhiteNoise, ScreenType::PinkNoise,
+                         ScreenType::BrownNoise, ScreenType::ValueNoise}) {
+        // Window must comfortably hold many of the largest features
+        // (256px for brown/pink), or a flat field is one solid state and
+        // the repeat check is vacuous.
+        const int64_t W = 4096, H = t == ScreenType::BrownNoise ||
+                                              t == ScreenType::PinkNoise
+                                          ? 768
+                                          : 128;
+        std::vector<uint8_t> row(static_cast<size_t>(W), 128);
+        ScreenParams p;
+        p.type = t;
+        p.seed = 7;
+        BitPlane a, b, c;
+        {
+            PlaneScreener sc(W, H, p, a);
+            for (int64_t y = 0; y < H; ++y) sc.pushRows(row.data(), 1);
+        }
+        {
+            PlaneScreener sc(W, H, p, b);
+            for (int64_t y = 0; y < H; ++y) sc.pushRows(row.data(), 1);
+        }
+        CHECK(a.bits == b.bits);
+        p.seed = 8;
+        {
+            PlaneScreener sc(W, H, p, c);
+            for (int64_t y = 0; y < H; ++y) sc.pushRows(row.data(), 1);
+        }
+        CHECK(a.bits != c.bits);
+        // Both states must be present, or the check below proves nothing.
+        int64_t ink = 0;
+        for (int64_t y = 0; y < H; ++y)
+            for (int64_t x = 0; x < W; ++x)
+                if (a.ink(x, y)) ++ink;
+        CHECK(ink > 0 && ink < W * H);
+        // A tiled mask repeats EXACTLY at its period (the old 256px tile
+        // matched 100.0%); unbounded noise cannot.
+        int64_t repeatMatches = 0, total = 0;
+        for (int64_t y = 0; y < H; ++y)
+            for (int64_t x = 0; x + 256 < W; ++x, ++total)
+                if (a.ink(x, y) == a.ink(x + 256, y)) ++repeatMatches;
+        CHECK(repeatMatches < total);
+    }
 }
 
 void testPlaneWriterAndSeams() {
@@ -295,8 +482,9 @@ void testPlaneWriterAndSeams() {
     p.dpi = lo.dpi;
     BitPlane plane;
     PlaneScreener sc(lo.planeW, lo.planeH, p, plane);
-    PlaneWriter pw(lo.planeW, lo.planeH, lo.artRect, 1,
-                   [&sc](const float* row, int64_t n) { sc.pushRows(row, n); });
+    PlaneWriter pw(
+        lo.planeW, lo.planeH, lo.artRect, {},
+        [&sc](const uint8_t* rows, int64_t n) { sc.pushRows(rows, n); });
     std::vector<float> art(static_cast<size_t>(lo.artRect.w));
     for (int64_t y = 0; y < lo.artRect.h; ++y) {
         for (int64_t x = 0; x < lo.artRect.w; ++x)
@@ -411,7 +599,10 @@ int main() {
     testOrdering();
     testResampler();
     testScreenTone();
+    testToneLut();
+    testGraySpace();
     testBlueNoiseMask();
+    testMaskSeeds();
     testPlaneWriterAndSeams();
     testMarks();
     testPdfSmoke();

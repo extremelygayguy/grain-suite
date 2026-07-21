@@ -67,6 +67,13 @@ void CurveWidget::setPoints(int channel, const std::vector<QPointF>& pts) {
     update();
 }
 
+void CurveWidget::setMonochrome() {
+    while (tabs_->count() > 1) tabs_->removeTab(tabs_->count() - 1);
+    tabs_->setTabText(0, QStringLiteral("Gray"));
+    channel_ = 0;
+    update();
+}
+
 void CurveWidget::resetAll() {
     for (auto& pts : pts_) pts = {QPointF(0, 0), QPointF(1, 1)};
     update();

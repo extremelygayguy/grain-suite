@@ -28,6 +28,18 @@ inline float luma(float r, float g, float b) {
     return 0.2126f * r + 0.7152f * g + 0.0722f * b;
 }
 
+// 65536-entry LUT versions of the sRGB curves for per-pixel hot paths
+// (the RIP touches every plane pixel; pow() per sample dominates there).
+// Index = input in [0,1] quantized to 16 bits; worst-case error is far
+// below one 8-bit step in both directions (both curves have bounded
+// slope on [0,1]). Built once, thread-safe.
+const float* srgbToLinearLut();
+const float* linearToSrgbLut();
+inline float lutCurve(const float* lut, float v) {
+    v = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+    return lut[static_cast<int>(v * 65535.0f + 0.5f)];
+}
+
 // Converts between encoded source values and the linear working space for
 // interleaved float rows. channels is 1 (gray), 3 (RGB) or 4 (RGBA; alpha is
 // passed through untouched).

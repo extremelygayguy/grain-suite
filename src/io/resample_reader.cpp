@@ -4,6 +4,8 @@
 #include <cmath>
 #include <stdexcept>
 
+#include "core/parallel.h"
+
 namespace grain {
 
 namespace {
@@ -26,8 +28,8 @@ double lanczos3(double t, double scale) {
 } // namespace
 
 ResampleReader::ResampleReader(std::unique_ptr<ImageReader> src, int64_t outW,
-                               int64_t outH)
-    : src_(std::move(src)) {
+                               int64_t outH, int threads)
+    : src_(std::move(src)), threads_(threads) {
     if (outW <= 0 || outH <= 0)
         throw std::runtime_error("resample target has no pixels");
     info_ = src_->info();
@@ -42,7 +44,6 @@ ResampleReader::ResampleReader(std::unique_ptr<ImageReader> src, int64_t outW,
     scaleY_ = std::max(1.0, ratioY_);
     supportX_ = 3.0 * scaleX_;
     supportY_ = 3.0 * scaleY_;
-    srcRowBuf_.resize(static_cast<size_t>(srcW_) * ch_);
     buildXContribs();
 }
 
@@ -90,42 +91,42 @@ ResampleReader::Contrib ResampleReader::yContrib(int64_t y) const {
 
 void ResampleReader::ensureSourceRows(int64_t upTo) {
     upTo = std::min(upTo, srcH_ - 1);
+    // Read raw source rows in gulps and run the horizontal pass across
+    // the gulp in parallel; only the resampled rows are kept.
+    constexpr int64_t kGulp = 128;
     while (srcNext_ <= upTo) {
-        src_->readRows(1, srcRowBuf_.data());
-        // Horizontal pass immediately; only the resampled row is kept.
-        std::vector<float> out(static_cast<size_t>(info_.width) * ch_, 0.0f);
-        for (int64_t x = 0; x < info_.width; ++x) {
-            const Contrib& ct = xContribs_[static_cast<size_t>(x)];
-            float acc[4] = {0, 0, 0, 0};
-            for (size_t k = 0; k < ct.weights.size(); ++k) {
-                const int64_t sx = std::clamp<int64_t>(
-                    ct.start + static_cast<int64_t>(k), 0, srcW_ - 1);
-                const float* px = srcRowBuf_.data() + sx * ch_;
-                const float w = ct.weights[k];
-                for (int c = 0; c < ch_; ++c) acc[c] += w * px[c];
+        const int64_t n = std::min(kGulp, upTo - srcNext_ + 1);
+        srcBatchBuf_.resize(static_cast<size_t>(n) * srcW_ * ch_);
+        src_->readRows(static_cast<int>(n), srcBatchBuf_.data());
+        const size_t base = rows_.size();
+        for (int64_t r = 0; r < n; ++r)
+            rows_.emplace_back(static_cast<size_t>(info_.width) * ch_, 0.0f);
+        parallelFor(n, threads_, [this, base](int64_t rb, int64_t re) {
+            for (int64_t r = rb; r < re; ++r) {
+                const float* srcRow =
+                    srcBatchBuf_.data() + static_cast<size_t>(r) * srcW_ * ch_;
+                float* out = rows_[base + static_cast<size_t>(r)].data();
+                for (int64_t x = 0; x < info_.width; ++x) {
+                    const Contrib& ct = xContribs_[static_cast<size_t>(x)];
+                    float acc[4] = {0, 0, 0, 0};
+                    for (size_t k = 0; k < ct.weights.size(); ++k) {
+                        const int64_t sx = std::clamp<int64_t>(
+                            ct.start + static_cast<int64_t>(k), 0, srcW_ - 1);
+                        const float* px = srcRow + sx * ch_;
+                        const float w = ct.weights[k];
+                        for (int c = 0; c < ch_; ++c) acc[c] += w * px[c];
+                    }
+                    float* dst = out + x * ch_;
+                    for (int c = 0; c < ch_; ++c) dst[c] = acc[c];
+                }
             }
-            float* dst = out.data() + x * ch_;
-            for (int c = 0; c < ch_; ++c) dst[c] = acc[c];
-        }
-        rows_.push_back(std::move(out));
-        ++srcNext_;
+        });
+        srcNext_ += n;
     }
 }
 
-void ResampleReader::produceRow(int64_t y, float* dst) {
+void ResampleReader::combineRow(int64_t y, float* dst) const {
     const Contrib ct = yContrib(y);
-    const int64_t last =
-        ct.start + static_cast<int64_t>(ct.weights.size()) - 1;
-    ensureSourceRows(last);
-
-    // Evict rows no future output row will need. Output rows are produced
-    // in order, so the low edge of the needed window is monotone.
-    const int64_t needFrom = std::clamp<int64_t>(ct.start, 0, srcH_ - 1);
-    while (rowsBase_ < needFrom && !rows_.empty()) {
-        rows_.pop_front();
-        ++rowsBase_;
-    }
-
     const int64_t outW = info_.width;
     std::fill(dst, dst + outW * ch_, 0.0f);
     for (size_t k = 0; k < ct.weights.size(); ++k) {
@@ -141,12 +142,30 @@ void ResampleReader::produceRow(int64_t y, float* dst) {
 }
 
 void ResampleReader::readRows(int count, float* dst) {
-    for (int i = 0; i < count; ++i) {
-        if (outNext_ >= info_.height)
-            throw std::runtime_error("ResampleReader: read past end");
-        produceRow(outNext_, dst + static_cast<size_t>(i) * info_.width * ch_);
-        ++outNext_;
+    if (count <= 0) return;
+    if (outNext_ + count > info_.height)
+        throw std::runtime_error("ResampleReader: read past end");
+    const int64_t first = outNext_, last = outNext_ + count - 1;
+
+    // Source rows needed by the whole batch; the window's low edge is
+    // monotone in y, so evicting for `first` is safe for every row.
+    const Contrib firstCt = yContrib(first);
+    const Contrib lastCt = yContrib(last);
+    ensureSourceRows(lastCt.start +
+                     static_cast<int64_t>(lastCt.weights.size()) - 1);
+    const int64_t needFrom =
+        std::clamp<int64_t>(firstCt.start, 0, srcH_ - 1);
+    while (rowsBase_ < needFrom && !rows_.empty()) {
+        rows_.pop_front();
+        ++rowsBase_;
     }
+
+    parallelFor(count, threads_, [this, first, dst](int64_t b, int64_t e) {
+        for (int64_t i = b; i < e; ++i)
+            combineRow(first + i,
+                       dst + static_cast<size_t>(i) * info_.width * ch_);
+    });
+    outNext_ += count;
 }
 
 } // namespace grain

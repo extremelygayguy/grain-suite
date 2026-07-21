@@ -24,6 +24,9 @@ public:
     std::vector<QPointF> points(int channel) const { return pts_[channel]; }
     static bool isIdentity(const std::vector<QPointF>& pts);
     void resetAll();
+    // Single-channel mode (Tile Studio's gray pipeline): collapses the
+    // channel tabs to one "Gray" tab; only channel 0 is meaningful.
+    void setMonochrome();
 
 signals:
     void pointsChanged();

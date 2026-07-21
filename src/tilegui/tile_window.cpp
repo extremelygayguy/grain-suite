@@ -17,25 +17,30 @@
 #include <QMimeData>
 #include <QPainter>
 #include <QProgressBar>
-#include <QPushButton>
+#include <QRandomGenerator>
 #include <QScrollArea>
 #include <QSettings>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QStatusBar>
+#include <QTabBar>
 #include <QTimer>
 #include <QToolBar>
+#include <QToolButton>
 #include <QUrl>
 
 #include <fstream>
+#include <nlohmann/json.hpp>
 #include <thread>
 
-#include "core/color.h"
-#include "core/pipeline.h"
-#include "core/stack.h"
+#include "core/parallel.h"
+#include "gui/curve_widget.h"
+#include "gui/levels_widget.h"
 #include "gui/style_kit.h"
 #include "io/image_io.h"
+#include "io/mem_reader.h"
 #include "io/pdf_io.h"
 #include "io/resample_reader.h"
 #include "screen/plane_writer.h"
@@ -47,16 +52,272 @@ namespace grain {
 
 namespace {
 
-QString droppedImage(const QMimeData* mime) {
-    if (!mime->hasUrls()) return {};
+using nlohmann::json;
+
+// SCREEN combo order <-> engine type (gray mode is the last combo entry).
+// Pink/brown/value noise are parked for now: the engine and tests keep
+// them alive, but they are not exposed here or in the CLI.
+constexpr screen::ScreenType kScreenTypes[] = {
+    screen::ScreenType::BlueNoise, screen::ScreenType::WhiteNoise,
+    screen::ScreenType::ClusteredDot, screen::ScreenType::ErrorDiffusion,
+    screen::ScreenType::Threshold,
+};
+constexpr int kScreenCount = 5;
+constexpr int kGrayIdx = kScreenCount;
+
+int screenIndexFor(screen::ScreenType t, bool grayMode) {
+    if (grayMode) return kGrayIdx;
+    for (int i = 0; i < kScreenCount; ++i)
+        if (kScreenTypes[i] == t) return i;
+    return 0;
+}
+
+bool isImageFile(const QString& p) {
+    const QString ext = QFileInfo(p).suffix().toLower();
+    return ext == "tif" || ext == "tiff" || ext == "png" || ext == "jpg" ||
+           ext == "jpeg" || isRawExtension(ext.toStdString());
+}
+
+QStringList droppedFiles(const QMimeData* mime) {
+    QStringList out;
+    if (!mime->hasUrls()) return out;
     for (const QUrl& url : mime->urls()) {
         const QString p = url.toLocalFile();
-        const QString ext = QFileInfo(p).suffix().toLower();
-        if (ext == "tif" || ext == "tiff" || ext == "png" || ext == "jpg" ||
-            ext == "jpeg" || isRawExtension(ext.toStdString()))
-            return p;
+        if (isImageFile(p) || QFileInfo(p).suffix().toLower() == "json")
+            out << p;
     }
-    return {};
+    return out;
+}
+
+// ---------------------------------------------------------------- pipeline
+
+// The purely gray render: source -> working gray (ICC, intent) ->
+// resample -> tone LUT -> 8-bit plane -> screen (or gray store). Free
+// function so the interactive preflight and the batch exporter share it.
+struct PlaneResult {
+    std::shared_ptr<screen::BitPlane> bits;
+    std::shared_ptr<std::vector<uint8_t>> gray8;
+};
+
+PlaneResult renderPlane(const std::string& path,
+                        std::shared_ptr<std::vector<uint16_t>> cache,
+                        const ImageInfo& cacheInfo,
+                        const tile::PosterLayout& lo,
+                        const screen::ScreenParams& sp,
+                        const screen::GraySpace& gs,
+                        const screen::ToneParams& tone, bool gray,
+                        const std::function<void(int)>& progressPermille) {
+    std::unique_ptr<ImageReader> src =
+        cache ? std::make_unique<MemReader>(cache, cacheInfo)
+              : openReader(path);
+    auto grayRd = std::make_unique<screen::GrayReader>(std::move(src), gs);
+    auto resampled = std::make_unique<ResampleReader>(
+        std::move(grayRd), lo.artRect.w, lo.artRect.h);
+
+    PlaneResult res;
+    res.bits = std::make_shared<screen::BitPlane>();
+    res.gray8 = std::make_shared<std::vector<uint8_t>>();
+    std::unique_ptr<screen::PlaneScreener> screener;
+    screen::PlaneWriter::RowSink sink;
+    if (gray) {
+        res.gray8->assign(static_cast<size_t>(lo.planeW) * lo.planeH, 255);
+        int64_t y = 0;
+        auto* g = res.gray8.get();
+        const int64_t w = lo.planeW;
+        sink = [g, w, y](const uint8_t* rows, int64_t count) mutable {
+            std::memcpy(g->data() + static_cast<size_t>(y) * w, rows,
+                        static_cast<size_t>(count) * w);
+            y += count;
+        };
+        res.bits.reset();
+    } else {
+        screener = std::make_unique<screen::PlaneScreener>(
+            lo.planeW, lo.planeH, sp, *res.bits);
+        auto* sc = screener.get();
+        sink = [sc](const uint8_t* rows, int64_t count) {
+            sc->pushRows(rows, count);
+        };
+        res.gray8.reset();
+    }
+    screen::PlaneWriter pw(lo.planeW, lo.planeH, lo.artRect,
+                           screen::buildToneLut(tone), std::move(sink));
+    constexpr int kBand = 512;
+    std::vector<float> buf(static_cast<size_t>(kBand) * lo.artRect.w);
+    for (int64_t done = 0; done < lo.artRect.h;) {
+        const int n =
+            static_cast<int>(std::min<int64_t>(kBand, lo.artRect.h - done));
+        resampled->readRows(n, buf.data());
+        pw.writeRows(n, buf.data());
+        done += n;
+        if (progressPermille)
+            progressPermille(static_cast<int>(1000 * done / lo.artRect.h));
+    }
+    pw.finish();
+    return res;
+}
+
+// Sheet extraction + marks + PDF, from a finished plane.
+void writePosterPdf(const tile::PosterLayout& lo,
+                    const tile::PosterSpec& spec, double grayGamma,
+                    const screen::BitPlane* bits,
+                    const std::vector<uint8_t>* gray8, const QString& path) {
+    tile::MarkOptions marks;
+    marks.trim = spec.trimMarks;
+    marks.reg = spec.regMarks;
+    marks.label = spec.labels;
+    marks.totalPages = static_cast<int>(lo.sheets.size());
+    PdfWriter pdf(path.toStdString());
+    screen::BitPlane sheetBits;
+    std::vector<uint8_t> sheetGray;
+    for (const tile::SheetTile& t : lo.sheets) {
+        PdfImagePage page;
+        page.pageWmm = lo.paperWmm;
+        page.pageHmm = lo.paperHmm;
+        page.imgXmm = page.imgYmm = lo.contentOriginMm;
+        page.imgWmm = tile::pxToMm(static_cast<double>(lo.sheetPxW), lo.dpi);
+        page.imgHmm = tile::pxToMm(static_cast<double>(lo.sheetPxH), lo.dpi);
+        page.w = lo.sheetPxW;
+        page.h = lo.sheetPxH;
+        if (bits) {
+            tile::extractSheetBits(*bits, lo, t, marks, sheetBits);
+            page.data = sheetBits.bits.data();
+            page.strideBytes = sheetBits.stride;
+            page.bitsPerComponent = 1;
+        } else {
+            sheetGray.assign(
+                static_cast<size_t>(lo.sheetPxW) * lo.sheetPxH, 255);
+            for (int64_t y = 0; y < t.plane.h; ++y)
+                std::memcpy(sheetGray.data() +
+                                static_cast<size_t>(y) * lo.sheetPxW,
+                            gray8->data() +
+                                static_cast<size_t>(t.plane.y + y) *
+                                    lo.planeW +
+                                t.plane.x,
+                            static_cast<size_t>(t.plane.w));
+            const auto setter = [&](int64_t x, int64_t y) {
+                if (x >= 0 && y >= 0 && x < lo.sheetPxW && y < lo.sheetPxH)
+                    sheetGray[static_cast<size_t>(y) * lo.sheetPxW + x] = 0;
+            };
+            tile::drawSheetMarks(lo, t, marks, setter);
+            page.data = sheetGray.data();
+            page.strideBytes = lo.sheetPxW;
+            page.bitsPerComponent = 8;
+            page.calGrayGamma = grayGamma;
+        }
+        pdf.addImagePage(page);
+    }
+    pdf.finish();
+}
+
+// ------------------------------------------------------- preset (de)serial
+
+json settingsToJson(const tile::PosterSpec& spec,
+                    const screen::ScreenParams& sp,
+                    const screen::GraySpace& gs,
+                    const screen::ToneParams& tone, bool grayMode) {
+    json j;
+    j["tileStudioLayout"] = 1;
+    j["sheet"] = {{"paperW", spec.sheet.paperW},
+                  {"paperH", spec.sheet.paperH},
+                  {"landscape", spec.sheet.landscape},
+                  {"hardwareMargin", spec.sheet.hardwareMargin},
+                  {"extraMargin", spec.sheet.extraMargin}};
+    j["poster"] = {{"mode", static_cast<int>(spec.mode)},
+                   {"gridCols", spec.gridCols},
+                   {"gridRows", spec.gridRows},
+                   {"targetW", spec.targetW},
+                   {"targetH", spec.targetH},
+                   {"scale", spec.scale},
+                   {"overlap", spec.overlap},
+                   {"outerMargin", spec.outerMargin},
+                   {"order", static_cast<int>(spec.order)},
+                   {"dpi", spec.dpi},
+                   {"trimMarks", spec.trimMarks},
+                   {"regMarks", spec.regMarks},
+                   {"labels", spec.labels}};
+    j["color"] = {{"gamma", gs.gamma},
+                  {"intent", gs.intent},
+                  {"blackPointComp", gs.blackPointComp}};
+    json curvePts = json::array();
+    for (const CurvePoint& p : tone.curve.points())
+        curvePts.push_back({p.x, p.y});
+    j["tone"] = {{"levels",
+                  {{"inBlack", tone.levels.inBlack},
+                   {"inWhite", tone.levels.inWhite},
+                   {"gamma", tone.levels.gamma},
+                   {"outBlack", tone.levels.outBlack},
+                   {"outWhite", tone.levels.outWhite}}},
+                 {"curve", curvePts}};
+    j["screen"] = {{"type", static_cast<int>(sp.type)},
+                   {"grayMode", grayMode},
+                   {"threshold", sp.threshold},
+                   {"lpi", sp.lpi},
+                   {"angle", sp.angleDeg},
+                   {"dotSize", sp.dotSize},
+                   {"seed", sp.seed},
+                   {"blueMix", sp.blueMix},
+                   {"highlightCutoff", sp.highlightCutoff}};
+    return j;
+}
+
+void settingsFromJson(const json& j, tile::PosterSpec& spec,
+                      screen::ScreenParams& sp, screen::GraySpace& gs,
+                      screen::ToneParams& tone, bool& grayMode) {
+    if (!j.contains("tileStudioLayout"))
+        throw std::runtime_error("not a Tile Studio layout preset");
+    const json& sh = j.at("sheet");
+    spec.sheet.paperW = sh.value("paperW", 210.0);
+    spec.sheet.paperH = sh.value("paperH", 297.0);
+    spec.sheet.landscape = sh.value("landscape", false);
+    spec.sheet.hardwareMargin = sh.value("hardwareMargin", 4.23);
+    spec.sheet.extraMargin = sh.value("extraMargin", 0.0);
+    const json& po = j.at("poster");
+    spec.mode = static_cast<tile::SizeMode>(po.value("mode", 0));
+    spec.gridCols = po.value("gridCols", 2);
+    spec.gridRows = po.value("gridRows", 2);
+    spec.targetW = po.value("targetW", 400.0);
+    spec.targetH = po.value("targetH", 600.0);
+    spec.scale = po.value("scale", 1.0);
+    spec.overlap = po.value("overlap", 10.0);
+    spec.outerMargin = po.value("outerMargin", 0.0);
+    spec.order = static_cast<tile::SheetOrder>(po.value("order", 0));
+    spec.dpi = po.value("dpi", 600);
+    spec.trimMarks = po.value("trimMarks", true);
+    spec.regMarks = po.value("regMarks", true);
+    spec.labels = po.value("labels", true);
+    const json& co = j.at("color");
+    gs.gamma = co.value("gamma", 2.2);
+    gs.intent = co.value("intent", 1);
+    gs.blackPointComp = co.value("blackPointComp", true);
+    const json& to = j.at("tone");
+    const json& lv = to.at("levels");
+    tone.levels.inBlack = lv.value("inBlack", 0.0f);
+    tone.levels.inWhite = lv.value("inWhite", 1.0f);
+    tone.levels.gamma = lv.value("gamma", 1.0f);
+    tone.levels.outBlack = lv.value("outBlack", 0.0f);
+    tone.levels.outWhite = lv.value("outWhite", 1.0f);
+    std::vector<CurvePoint> pts;
+    for (const json& p : to.value("curve", json::array()))
+        pts.push_back({p.at(0).get<float>(), p.at(1).get<float>()});
+    tone.curve = pts.empty() ? Curve() : Curve(std::move(pts));
+    const json& sc = j.at("screen");
+    sp.type = static_cast<screen::ScreenType>(sc.value("type", 1));
+    // Pink/brown/value are parked: presets referencing them fall back to
+    // blue noise until they return.
+    if (sp.type == screen::ScreenType::PinkNoise ||
+        sp.type == screen::ScreenType::BrownNoise ||
+        sp.type == screen::ScreenType::ValueNoise)
+        sp.type = screen::ScreenType::BlueNoise;
+    grayMode = sc.value("grayMode", false);
+    sp.threshold = sc.value("threshold", 0.5f);
+    sp.lpi = sc.value("lpi", 106.0f);
+    sp.angleDeg = sc.value("angle", 45.0f);
+    sp.dotSize = sc.value("dotSize", 1);
+    sp.seed = sc.value("seed", 1u);
+    sp.blueMix = sc.value("blueMix", 0.0f);
+    sp.highlightCutoff = sc.value("highlightCutoff", 0.0f);
+    sp.dpi = spec.dpi;
+    sp.grayGamma = static_cast<float>(gs.gamma);
 }
 
 } // namespace
@@ -66,16 +327,47 @@ TileWindow::TileWindow() {
     resize(1280, 840);
     setAcceptDrops(true);
 
+    // Default layout: 2 x 2 sheets, A4 landscape.
+    spec_.gridCols = 2;
+    spec_.gridRows = 2;
+    spec_.sheet.landscape = true;
+    spec_.targetW = 400;
+    spec_.targetH = 600;
+
     viewport_ = new PosterViewport;
 
-    auto* controlScroll = new QScrollArea;
-    controlScroll->setWidget(buildControls());
-    controlScroll->setWidgetResizable(true);
-    controlScroll->setFrameShape(QFrame::NoFrame);
+    // Document tabs above the viewport: one job per open image.
+    docTabs_ = new QTabBar;
+    docTabs_->setDocumentMode(true);
+    docTabs_->setExpanding(false);
+    docTabs_->setTabsClosable(true);
+    docTabs_->setUsesScrollButtons(true);
+    docTabs_->setVisible(false);
+    connect(docTabs_, &QTabBar::currentChanged, this, [this](int i) {
+        if (loadingJob_ || i < 0 || i == cur_ ||
+            i >= static_cast<int>(jobs_.size()))
+            return;
+        stashJob();
+        loadJob(i);
+    });
+    connect(docTabs_, &QTabBar::tabCloseRequested, this,
+            [this](int i) { closeJob(i); });
+
+    auto* center = new QWidget;
+    auto* centerLay = new QVBoxLayout(center);
+    centerLay->setContentsMargins(0, 0, 0, 0);
+    centerLay->setSpacing(0);
+    centerLay->addWidget(docTabs_);
+    centerLay->addWidget(viewport_, 1);
+
+    controlScroll_ = new QScrollArea;
+    controlScroll_->setWidget(buildControls());
+    controlScroll_->setWidgetResizable(true);
+    controlScroll_->setFrameShape(QFrame::NoFrame);
 
     auto* split = new QSplitter;
-    split->addWidget(controlScroll);
-    split->addWidget(viewport_);
+    split->addWidget(controlScroll_);
+    split->addWidget(center);
     split->setStretchFactor(1, 1);
     split->setSizes({340, 940});
     setCentralWidget(split);
@@ -83,16 +375,31 @@ TileWindow::TileWindow() {
     // --- toolbar ---
     auto* tb = addToolBar(QStringLiteral("Main"));
     tb->setMovable(false);
-    tb->addAction(QStringLiteral("Open Image…"), this, &TileWindow::openImage);
-    tb->addAction(QStringLiteral("Load Grain Preset…"), this,
-                  &TileWindow::loadPreset);
+    tb->addAction(QStringLiteral("Open Images…"), this,
+                  &TileWindow::openImages);
     tb->addSeparator();
+    auto* liveAct = tb->addAction(QStringLiteral("Live Preflight"));
+    liveAct->setCheckable(true);
+    liveAct->setChecked(true);
+    liveAct->setShortcut(Qt::Key_Space);
+    liveAct->setToolTip(
+        QStringLiteral("Re-render the exact screened preflight after every "
+                       "change (Space toggles)"));
+    connect(liveAct, &QAction::toggled, this, [this](bool on) {
+        autoPreflight_ = on;
+        if (on)
+            renderDebounce_->start();
+        else
+            updatePreview();
+    });
     tb->addAction(QStringLiteral("Render Preflight"),
                   QKeySequence(QStringLiteral("Ctrl+R")), this,
                   &TileWindow::renderPreflight);
     tb->addAction(QStringLiteral("Export PDF…"),
                   QKeySequence(QStringLiteral("Ctrl+E")), this,
                   &TileWindow::exportPdf);
+    tb->addAction(QStringLiteral("Export All…"), this,
+                  &TileWindow::exportAllPdfs);
     tb->addSeparator();
     tb->addWidget(new QLabel(QStringLiteral(" Zoom: ")));
     zoomBox_ = new QComboBox;
@@ -106,14 +413,28 @@ TileWindow::TileWindow() {
 
     // --- menus ---
     auto* fileMenu = menuBar()->addMenu(QStringLiteral("File"));
-    fileMenu->addAction(QStringLiteral("Open Image…"), QKeySequence::Open,
-                        this, &TileWindow::openImage);
-    fileMenu->addAction(QStringLiteral("Load Grain Preset…"), this,
-                        &TileWindow::loadPreset);
+    fileMenu->addAction(QStringLiteral("Open Images…"), QKeySequence::Open,
+                        this, &TileWindow::openImages);
+    fileMenu->addSeparator();
+    fileMenu->addAction(QStringLiteral("Load Layout Preset…"), this,
+                        &TileWindow::loadLayoutPreset);
+    fileMenu->addAction(QStringLiteral("Save Layout Preset…"),
+                        QKeySequence::Save, this,
+                        &TileWindow::saveLayoutPreset);
     fileMenu->addSeparator();
     fileMenu->addAction(QStringLiteral("Export PDF…"),
                         QKeySequence(QStringLiteral("Ctrl+E")), this,
                         &TileWindow::exportPdf);
+    fileMenu->addAction(QStringLiteral("Export All PDFs…"),
+                        QKeySequence(QStringLiteral("Ctrl+Shift+E")), this,
+                        &TileWindow::exportAllPdfs);
+
+    auto* batchMenu = menuBar()->addMenu(QStringLiteral("Batch"));
+    batchMenu->addAction(
+        QStringLiteral("Apply Current Settings to All Images"), this,
+        &TileWindow::applySettingsToAll);
+    batchMenu->addAction(QStringLiteral("Export All PDFs…"), this,
+                         &TileWindow::exportAllPdfs);
 
     auto* viewMenu = menuBar()->addMenu(QStringLiteral("View"));
     viewMenu->addAction(QStringLiteral("Zoom to 100%"),
@@ -148,6 +469,14 @@ TileWindow::TileWindow() {
     connect(openAfter, &QAction::toggled, this, [](bool on) {
         QSettings().setValue(QStringLiteral("openExportedPdf"), on);
     });
+    auto* reopen =
+        settingsMenu->addAction(QStringLiteral("Reopen images at launch"));
+    reopen->setCheckable(true);
+    reopen->setChecked(
+        QSettings().value(QStringLiteral("reopenSession"), true).toBool());
+    connect(reopen, &QAction::toggled, this, [](bool on) {
+        QSettings().setValue(QStringLiteral("reopenSession"), on);
+    });
 
     // --- status bar ---
     statusInfo_ = new QLabel(QStringLiteral("No image loaded"));
@@ -164,6 +493,24 @@ TileWindow::TileWindow() {
     connect(debounce_, &QTimer::timeout, this, &TileWindow::updatePreview);
     connect(viewport_, &Viewport::viewChanged, this,
             &TileWindow::schedulePreview);
+
+    // Live preflight: after edits settle, re-render the exact screen. If
+    // a render is already in flight, check back shortly; the completion
+    // handler also re-arms this when its result landed stale.
+    renderDebounce_ = new QTimer(this);
+    renderDebounce_->setSingleShot(true);
+    renderDebounce_->setInterval(250);
+    connect(renderDebounce_, &QTimer::timeout, this, [this] {
+        if (!autoPreflight_ || exporting_ || !layoutValid_ ||
+            imagePath_.isEmpty())
+            return;
+        if (resultCurrent()) return;
+        if (rendering_) {
+            renderDebounce_->start();
+            return;
+        }
+        renderPreflight();
+    });
 }
 
 TileWindow::~TileWindow() = default;
@@ -175,31 +522,35 @@ QWidget* TileWindow::buildControls() {
     auto* lay = new QVBoxLayout(host);
     lay->setContentsMargins(10, 4, 10, 10);
 
-    const auto onChange = [this] { specChanged(); };
-
     // --- SHEET ---
     auto* sheetBox = new QGroupBox(QStringLiteral("SHEET"));
     auto* sheetForm = new QFormLayout(sheetBox);
     paperBox_ = new QComboBox;
     paperBox_->addItems({QStringLiteral("A4"), QStringLiteral("Letter"),
                          QStringLiteral("Custom")});
+    const bool isA4 =
+        spec_.sheet.paperW == 210.0 && spec_.sheet.paperH == 297.0;
+    const bool isLetter =
+        spec_.sheet.paperW == 215.9 && spec_.sheet.paperH == 279.4;
+    paperBox_->setCurrentIndex(isA4 ? 0 : isLetter ? 1 : 2);
     sheetForm->addRow(QStringLiteral("Paper"), paperBox_);
     paperW_ = new QDoubleSpinBox;
     paperW_->setRange(50, 500);
-    paperW_->setValue(210);
+    paperW_->setValue(spec_.sheet.paperW);
     paperW_->setSuffix(QStringLiteral(" mm"));
-    paperW_->setEnabled(false);
+    paperW_->setEnabled(!isA4 && !isLetter);
     paperH_ = new QDoubleSpinBox;
     paperH_->setRange(50, 500);
-    paperH_->setValue(297);
+    paperH_->setValue(spec_.sheet.paperH);
     paperH_->setSuffix(QStringLiteral(" mm"));
-    paperH_->setEnabled(false);
+    paperH_->setEnabled(!isA4 && !isLetter);
     sheetForm->addRow(QStringLiteral("Width"), paperW_);
     sheetForm->addRow(QStringLiteral("Height"), paperH_);
     connect(paperBox_, &QComboBox::activated, this, [this](int i) {
         const bool custom = i == 2;
         paperW_->setEnabled(custom);
         paperH_->setEnabled(custom);
+        const QSignalBlocker bw(paperW_), bh(paperH_);
         if (i == 0) { paperW_->setValue(210); paperH_->setValue(297); }
         if (i == 1) { paperW_->setValue(215.9); paperH_->setValue(279.4); }
         spec_.sheet.paperW = paperW_->value();
@@ -215,19 +566,24 @@ QWidget* TileWindow::buildControls() {
     connect(paperH_, &QDoubleSpinBox::valueChanged, this, paperEdited);
 
     auto* landscape = new QCheckBox(QStringLiteral("Landscape"));
-    connect(landscape, &QCheckBox::toggled, this, [this, onChange](bool on) {
+    landscape->setChecked(spec_.sheet.landscape);
+    connect(landscape, &QCheckBox::toggled, this, [this](bool on) {
         spec_.sheet.landscape = on;
-        onChange();
+        specChanged();
     });
     sheetForm->addRow(QStringLiteral(""), landscape);
-    sheetForm->addRow(
-        QStringLiteral("Printer margin"),
-        sliderRow(0, 10, 2, spec_.sheet.hardwareMargin, 4.23,
-                  [this](double v) { spec_.sheet.hardwareMargin = v; specChanged(); }));
-    sheetForm->addRow(
-        QStringLiteral("Extra margin"),
-        sliderRow(0, 30, 1, 0, 0,
-                  [this](double v) { spec_.sheet.extraMargin = v; specChanged(); }));
+    sheetForm->addRow(QStringLiteral("Printer margin"),
+                      sliderRow(0, 10, 2, spec_.sheet.hardwareMargin, 4.23,
+                                [this](double v) {
+                                    spec_.sheet.hardwareMargin = v;
+                                    specChanged();
+                                }));
+    sheetForm->addRow(QStringLiteral("Extra margin"),
+                      sliderRow(0, 30, 1, spec_.sheet.extraMargin, 0,
+                                [this](double v) {
+                                    spec_.sheet.extraMargin = v;
+                                    specChanged();
+                                }));
     lay->addWidget(sheetBox);
 
     // --- POSTER ---
@@ -237,6 +593,7 @@ QWidget* TileWindow::buildControls() {
     modeBox->addItems({QStringLiteral("Sheet grid"),
                        QStringLiteral("Physical size"),
                        QStringLiteral("Source scale")});
+    modeBox->setCurrentIndex(static_cast<int>(spec_.mode));
     posterForm->addRow(QStringLiteral("Sizing"), modeBox);
 
     modeStack_ = new QStackedWidget;
@@ -264,14 +621,12 @@ QWidget* TileWindow::buildControls() {
         f->setContentsMargins(0, 0, 0, 0);
         auto* w = new QDoubleSpinBox;
         w->setRange(50, 5000);
-        w->setValue(400);
+        w->setValue(spec_.targetW);
         w->setSuffix(QStringLiteral(" mm"));
         auto* h = new QDoubleSpinBox;
         h->setRange(50, 5000);
-        h->setValue(600);
+        h->setValue(spec_.targetH);
         h->setSuffix(QStringLiteral(" mm"));
-        spec_.targetW = 400;
-        spec_.targetH = 600;
         connect(w, &QDoubleSpinBox::valueChanged, this,
                 [this](double v) { spec_.targetW = v; specChanged(); });
         connect(h, &QDoubleSpinBox::valueChanged, this,
@@ -285,12 +640,13 @@ QWidget* TileWindow::buildControls() {
         auto* f = new QFormLayout(page);
         f->setContentsMargins(0, 0, 0, 0);
         f->addRow(QStringLiteral("Print px / source px"),
-                  sliderRow(0.25, 8, 2, 1.0, 1.0, [this](double v) {
+                  sliderRow(0.25, 8, 2, spec_.scale, 1.0, [this](double v) {
                       spec_.scale = v;
                       specChanged();
                   }));
         modeStack_->addWidget(page);
     }
+    modeStack_->setCurrentIndex(static_cast<int>(spec_.mode));
     posterForm->addRow(modeStack_);
     connect(modeBox, &QComboBox::activated, this, [this](int i) {
         spec_.mode = i == 0   ? tile::SizeMode::Grid
@@ -304,14 +660,17 @@ QWidget* TileWindow::buildControls() {
         QStringLiteral("Overlap"),
         sliderRow(0, 30, 1, spec_.overlap, 10,
                   [this](double v) { spec_.overlap = v; specChanged(); }));
-    posterForm->addRow(
-        QStringLiteral("Outer margin"),
-        sliderRow(0, 50, 1, 0, 0,
-                  [this](double v) { spec_.outerMargin = v; specChanged(); }));
+    posterForm->addRow(QStringLiteral("Outer margin"),
+                       sliderRow(0, 50, 1, spec_.outerMargin, 0,
+                                 [this](double v) {
+                                     spec_.outerMargin = v;
+                                     specChanged();
+                                 }));
     auto* orderBox = new QComboBox;
     orderBox->addItems({QStringLiteral("Rows first"),
                         QStringLiteral("Columns first"),
                         QStringLiteral("Serpentine")});
+    orderBox->setCurrentIndex(static_cast<int>(spec_.order));
     connect(orderBox, &QComboBox::activated, this, [this](int i) {
         spec_.order = i == 0   ? tile::SheetOrder::RowMajor
                       : i == 1 ? tile::SheetOrder::ColumnMajor
@@ -322,7 +681,7 @@ QWidget* TileWindow::buildControls() {
     auto* dpiBox = new QComboBox;
     dpiBox->addItems({QStringLiteral("300 dpi"), QStringLiteral("600 dpi"),
                       QStringLiteral("1200 dpi")});
-    dpiBox->setCurrentIndex(1);
+    dpiBox->setCurrentIndex(spec_.dpi <= 300 ? 0 : spec_.dpi <= 600 ? 1 : 2);
     connect(dpiBox, &QComboBox::activated, this, [this](int i) {
         spec_.dpi = i == 0 ? 300 : i == 1 ? 600 : 1200;
         sp_.dpi = spec_.dpi;
@@ -331,11 +690,11 @@ QWidget* TileWindow::buildControls() {
     posterForm->addRow(QStringLiteral("Resolution"), dpiBox);
 
     auto* trim = new QCheckBox(QStringLiteral("Trim cut lines"));
-    trim->setChecked(true);
+    trim->setChecked(spec_.trimMarks);
     auto* reg = new QCheckBox(QStringLiteral("Registration crosses"));
-    reg->setChecked(true);
+    reg->setChecked(spec_.regMarks);
     auto* labels = new QCheckBox(QStringLiteral("Sheet labels"));
-    labels->setChecked(true);
+    labels->setChecked(spec_.labels);
     connect(trim, &QCheckBox::toggled, this,
             [this](bool on) { spec_.trimMarks = on; specChanged(); });
     connect(reg, &QCheckBox::toggled, this,
@@ -347,130 +706,458 @@ QWidget* TileWindow::buildControls() {
     posterForm->addRow(QStringLiteral(""), labels);
     lay->addWidget(posterBox);
 
+    // --- COLOR (source -> gray working space) ---
+    auto* colorBox = new QGroupBox(QStringLiteral("COLOR → GRAY"));
+    auto* colorForm = new QFormLayout(colorBox);
+    auto* intentBox = new QComboBox;
+    intentBox->addItems({QStringLiteral("Perceptual"),
+                         QStringLiteral("Relative colorimetric"),
+                         QStringLiteral("Saturation"),
+                         QStringLiteral("Absolute colorimetric")});
+    intentBox->setCurrentIndex(std::clamp(gs_.intent, 0, 3));
+    intentBox->setToolTip(
+        QStringLiteral("Rendering intent for the ICC conversion into the "
+                       "gray working space. Matrix profiles (sRGB) treat "
+                       "perceptual as colorimetric; LUT profiles honor all "
+                       "four."));
+    connect(intentBox, &QComboBox::activated, this, [this](int i) {
+        gs_.intent = i;
+        specChanged();
+    });
+    colorForm->addRow(QStringLiteral("Intent"), intentBox);
+    auto* bpc = new QCheckBox(QStringLiteral("Black point compensation"));
+    bpc->setChecked(gs_.blackPointComp);
+    connect(bpc, &QCheckBox::toggled, this, [this](bool on) {
+        gs_.blackPointComp = on;
+        specChanged();
+    });
+    colorForm->addRow(QStringLiteral(""), bpc);
+    auto* gammaBox = new QComboBox;
+    gammaBox->addItems({QStringLiteral("Gray Gamma 1.0 (linear)"),
+                        QStringLiteral("Gray Gamma 1.8"),
+                        QStringLiteral("Gray Gamma 2.2"),
+                        QStringLiteral("Gray Gamma 2.4")});
+    gammaBox->setCurrentIndex(gs_.gamma <= 1.0   ? 0
+                              : gs_.gamma <= 1.8 ? 1
+                              : gs_.gamma <= 2.2 ? 2
+                                                 : 3);
+    connect(gammaBox, &QComboBox::activated, this, [this](int i) {
+        const double gammas[] = {1.0, 1.8, 2.2, 2.4};
+        gs_.gamma = gammas[i];
+        sp_.grayGamma = static_cast<float>(gs_.gamma);
+        specChanged();
+    });
+    colorForm->addRow(QStringLiteral("Working space"), gammaBox);
+    lay->addWidget(colorBox);
+
+    // --- TONE (16-bit adjustments before the 8-bit screen quantize) ---
+    auto* toneBox = new QGroupBox(QStringLiteral("TONE"));
+    auto* toneLay = new QVBoxLayout(toneBox);
+    levels_ = new LevelsWidget;
+    levels_->setMonochrome();
+    {
+        LevelsWidget::Values v;
+        v.inBlack = tone_.levels.inBlack;
+        v.inWhite = tone_.levels.inWhite;
+        v.gamma = tone_.levels.gamma;
+        v.outBlack = tone_.levels.outBlack;
+        v.outWhite = tone_.levels.outWhite;
+        levels_->setValues(0, v);
+    }
+    connect(levels_, &LevelsWidget::valuesChanged, this, [this] {
+        const LevelsWidget::Values v = levels_->values(0);
+        tone_.levels.inBlack = static_cast<float>(v.inBlack);
+        tone_.levels.inWhite = static_cast<float>(v.inWhite);
+        tone_.levels.gamma = static_cast<float>(v.gamma);
+        tone_.levels.outBlack = static_cast<float>(v.outBlack);
+        tone_.levels.outWhite = static_cast<float>(v.outWhite);
+        specChanged();
+    });
+    toneLay->addWidget(levels_);
+    curve_ = new CurveWidget;
+    curve_->setMonochrome();
+    if (!tone_.curve.empty()) {
+        std::vector<QPointF> pts;
+        for (const CurvePoint& p : tone_.curve.points())
+            pts.emplace_back(p.x, p.y);
+        curve_->setPoints(0, pts);
+    }
+    connect(curve_, &CurveWidget::pointsChanged, this, [this] {
+        const std::vector<QPointF> pts = curve_->points(0);
+        if (CurveWidget::isIdentity(pts)) {
+            tone_.curve = Curve();
+        } else {
+            std::vector<CurvePoint> cp;
+            cp.reserve(pts.size());
+            for (const QPointF& p : pts)
+                cp.push_back({static_cast<float>(p.x()),
+                              static_cast<float>(p.y())});
+            tone_.curve = Curve(std::move(cp));
+        }
+        specChanged();
+    });
+    toneLay->addWidget(curve_);
+    lay->addWidget(toneBox);
+
     // --- SCREEN ---
     auto* screenBox = new QGroupBox(QStringLiteral("SCREEN"));
     auto* screenForm = new QFormLayout(screenBox);
+    screenForm_ = screenForm;
     auto* typeBox = new QComboBox;
     typeBox->addItems({QStringLiteral("Blue noise (stochastic)"),
+                       QStringLiteral("White noise"),
                        QStringLiteral("Clustered dot (halftone)"),
                        QStringLiteral("Error diffusion"),
-                       QStringLiteral("Threshold (stack is the screen)"),
+                       QStringLiteral("Threshold (pre-dithered art)"),
                        QStringLiteral("Continuous gray (printer dithers)")});
+    const int screenIdx = screenIndexFor(sp_.type, grayMode_);
+    typeBox->setCurrentIndex(screenIdx);
     screenForm->addRow(QStringLiteral("Screen"), typeBox);
-    lpiRow_ = sliderRow(40, 200, 0, sp_.lpi, 106,
-                        [this](double v) { sp_.lpi = static_cast<float>(v);
-                                           specChanged(); });
-    angleRow_ = sliderRow(0, 90, 0, sp_.angleDeg, 45,
-                          [this](double v) { sp_.angleDeg =
-                                                 static_cast<float>(v);
-                                             specChanged(); });
-    thresholdRow_ = sliderRow(0.05, 0.95, 2, sp_.threshold, 0.5,
-                              [this](double v) { sp_.threshold =
-                                                     static_cast<float>(v);
-                                                 specChanged(); });
-    screenForm->addRow(QStringLiteral("Frequency (lpi)"), lpiRow_);
-    screenForm->addRow(QStringLiteral("Angle"), angleRow_);
-    screenForm->addRow(QStringLiteral("Threshold"), thresholdRow_);
-    screenForm->addRow(
-        QStringLiteral("Highlight cutoff"),
-        sliderRow(0, 0.2, 2, 0, 0, [this](double v) {
-            sp_.highlightCutoff = static_cast<float>(v);
-            specChanged();
-        }));
-    const auto syncScreenRows = [this](int i) {
-        lpiRow_->setEnabled(i == 1);
-        angleRow_->setEnabled(i == 1);
-        thresholdRow_->setEnabled(i == 3);
-    };
-    syncScreenRows(0);
-    connect(typeBox, &QComboBox::activated, this, [this, syncScreenRows](int i) {
-        grayMode_ = i == 4;
-        sp_.type = i == 1   ? screen::ScreenType::ClusteredDot
-                   : i == 2 ? screen::ScreenType::ErrorDiffusion
-                   : i == 3 ? screen::ScreenType::Threshold
-                            : screen::ScreenType::BlueNoise;
-        syncScreenRows(i);
+    lpiRow_ = sliderRow(40, 200, 0, sp_.lpi, 106, [this](double v) {
+        sp_.lpi = static_cast<float>(v);
         specChanged();
     });
-    lay->addWidget(screenBox);
+    angleRow_ = sliderRow(0, 90, 0, sp_.angleDeg, 45, [this](double v) {
+        sp_.angleDeg = static_cast<float>(v);
+        specChanged();
+    });
+    thresholdRow_ =
+        sliderRow(0.05, 0.95, 2, sp_.threshold, 0.5, [this](double v) {
+            sp_.threshold = static_cast<float>(v);
+            specChanged();
+        });
+    dotRow_ = sliderRow(1, 6, 0, sp_.dotSize, 1, [this](double v) {
+        sp_.dotSize = static_cast<int>(v + 0.5);
+        specChanged();
+    });
+    dotRow_->setToolTip(
+        QStringLiteral("Smallest printed cluster in device pixels. Lasers "
+                       "often can't develop isolated single dots — 2 px "
+                       "prints more reliably at 1200 dpi."));
+    // Seed: locked to a repeatable pattern by default; unlock to re-roll
+    // or type one in.
+    auto* seedRow = new QWidget;
+    auto* seedLay = new QHBoxLayout(seedRow);
+    seedLay->setContentsMargins(0, 0, 0, 0);
+    seedLay->setSpacing(4);
+    auto* seedSpin = new QSpinBox;
+    seedSpin->setRange(1, 2000000000);
+    seedSpin->setValue(static_cast<int>(sp_.seed));
+    seedSpin->setEnabled(false);
+    auto* lockBtn = new QToolButton;
+    lockBtn->setCheckable(true);
+    lockBtn->setChecked(true);
+    lockBtn->setText(QStringLiteral("🔒"));
+    lockBtn->setToolTip(
+        QStringLiteral("Seed locked: the dot pattern is identical on every "
+                       "render. Unlock to randomize or enter a seed."));
+    auto* diceBtn = new QToolButton;
+    diceBtn->setText(QStringLiteral("🎲"));
+    diceBtn->setToolTip(QStringLiteral("Randomize the dot pattern"));
+    diceBtn->setEnabled(false);
+    connect(lockBtn, &QToolButton::toggled, this,
+            [lockBtn, seedSpin, diceBtn](bool locked) {
+                lockBtn->setText(locked ? QStringLiteral("🔒")
+                                        : QStringLiteral("🔓"));
+                seedSpin->setEnabled(!locked);
+                diceBtn->setEnabled(!locked);
+            });
+    connect(seedSpin, &QSpinBox::valueChanged, this, [this](int v) {
+        sp_.seed = static_cast<uint32_t>(v);
+        specChanged();
+    });
+    connect(diceBtn, &QToolButton::clicked, this, [seedSpin] {
+        seedSpin->setValue(
+            QRandomGenerator::global()->bounded(1, 2000000000));
+    });
+    seedLay->addWidget(lockBtn);
+    seedLay->addWidget(seedSpin, 1);
+    seedLay->addWidget(diceBtn);
 
-    // --- GRAIN ---
-    auto* grainBox = new QGroupBox(QStringLiteral("GRAIN STACK"));
-    auto* grainLay = new QVBoxLayout(grainBox);
-    presetLabel_ = new QLabel(QStringLiteral("None — image prints as-is"));
-    presetLabel_->setWordWrap(true);
-    grainLay->addWidget(presetLabel_);
-    auto* btnRow = new QWidget;
-    auto* btnLay = new QHBoxLayout(btnRow);
-    btnLay->setContentsMargins(0, 0, 0, 0);
-    auto* loadBtn = new QPushButton(QStringLiteral("Load Preset…"));
-    auto* clearBtn = new QPushButton(QStringLiteral("Clear"));
-    connect(loadBtn, &QPushButton::clicked, this, &TileWindow::loadPreset);
-    connect(clearBtn, &QPushButton::clicked, this, &TileWindow::clearPreset);
-    btnLay->addWidget(loadBtn);
-    btnLay->addWidget(clearBtn);
-    btnLay->addStretch(1);
-    grainLay->addWidget(btnRow);
-    auto* hint = new QLabel(
-        QStringLiteral("Presets are authored in Grain Studio; grain is "
-                       "rendered at print resolution, continuous across "
-                       "sheets."));
-    hint->setWordWrap(true);
-    hint->setStyleSheet(QStringLiteral("color: #8a8a8a; font-size: 11px;"));
-    grainLay->addWidget(hint);
-    lay->addWidget(grainBox);
+    screenForm->addRow(QStringLiteral("Frequency (lpi)"), lpiRow_);
+    screenForm->addRow(QStringLiteral("Angle"), angleRow_);
+    screenForm->addRow(QStringLiteral("Dot size (px)"), dotRow_);
+    screenForm->addRow(QStringLiteral("Seed"), seedRow);
+    screenForm->addRow(QStringLiteral("Threshold"), thresholdRow_);
+    screenForm->addRow(QStringLiteral("Highlight cutoff"),
+                       sliderRow(0, 0.2, 2, sp_.highlightCutoff, 0,
+                                 [this](double v) {
+                                     sp_.highlightCutoff =
+                                         static_cast<float>(v);
+                                     specChanged();
+                                 }));
+    auto* screenHint = new QLabel;
+    screenHint->setWordWrap(true);
+    screenHint->setStyleSheet(
+        QStringLiteral("color: #8a8a8a; font-size: 11px;"));
+    screenForm->addRow(screenHint);
+    // Each screen shows exactly its own parameters, plus a line saying
+    // what character the screen has.
+    const auto syncScreenRows = [this, screenHint, seedRow](int i) {
+        const bool mask = i <= 1;
+        screenForm_->setRowVisible(lpiRow_, i == 2);
+        screenForm_->setRowVisible(angleRow_, i == 2);
+        screenForm_->setRowVisible(dotRow_, mask || i == 3);
+        screenForm_->setRowVisible(seedRow, mask);
+        screenForm_->setRowVisible(thresholdRow_, i == 4);
+        static const char* kHints[] = {
+            "Stochastic FM screen: even, grainless texture. Dot size sets "
+            "the smallest printed cluster.",
+            "Uncorrelated noise — coarse, sandpaper-like grain. The "
+            "roughest texture.",
+            "Classic AM halftone: dots grow from centers — the most "
+            "toner-reliable screen. Size comes from frequency (lpi).",
+            "Sharpest detail rendition. Dot size > 1 trades detail for "
+            "toner reliability.",
+            "No screening — thresholds the image directly. For artwork "
+            "that is already dithered (stipples from Grain Studio).",
+            "Continuous 8-bit pages; the printer driver does its own "
+            "dithering. For comparison proofs.",
+        };
+        screenHint->setText(QString::fromUtf8(kHints[i]));
+    };
+    syncScreenRows(screenIdx);
+    connect(typeBox, &QComboBox::activated, this,
+            [this, syncScreenRows](int i) {
+                grayMode_ = i == kGrayIdx;
+                if (!grayMode_) sp_.type = kScreenTypes[i];
+                syncScreenRows(i);
+                specChanged();
+            });
+    lay->addWidget(screenBox);
 
     lay->addStretch(1);
     return host;
 }
 
+void TileWindow::rebuildControls() {
+    if (QWidget* old = controlScroll_->takeWidget()) old->deleteLater();
+    controlScroll_->setWidget(buildControls());
+}
+
+// ------------------------------------------------------------ job plumbing
+
+TileWindow::Job* TileWindow::currentJob() {
+    return (cur_ >= 0 && cur_ < static_cast<int>(jobs_.size()))
+               ? jobs_[static_cast<size_t>(cur_)].get()
+               : nullptr;
+}
+
+TileWindow::Job* TileWindow::jobById(uint64_t id) {
+    for (auto& j : jobs_)
+        if (j->id == id) return j.get();
+    return nullptr;
+}
+
+void TileWindow::stashJob() {
+    Job* j = currentJob();
+    if (!j) return;
+    j->path = imagePath_;
+    j->srcW = srcW_;
+    j->srcH = srcH_;
+    j->thumb = thumb_;
+    j->cache = srcCache_;
+    j->cacheInfo = srcCacheInfo_;
+    j->spec = spec_;
+    j->sp = sp_;
+    j->gs = gs_;
+    j->tone = tone_;
+    j->grayMode = grayMode_;
+    j->layoutValid = layoutValid_;
+    j->lo = lo_;
+    j->bits = bits_;
+    j->gray8 = gray8_;
+    j->resultGray = resultGray_;
+    j->paramRev = paramRev_;
+    j->resultRev = resultRev_;
+}
+
+void TileWindow::loadJob(int index) {
+    if (index < 0 || index >= static_cast<int>(jobs_.size())) return;
+    loadingJob_ = true;
+    cur_ = index;
+    const Job& j = *jobs_[static_cast<size_t>(index)];
+    curJobId_ = j.id;
+    imagePath_ = j.path;
+    srcW_ = j.srcW;
+    srcH_ = j.srcH;
+    thumb_ = j.thumb;
+    srcCache_ = j.cache;
+    srcCacheInfo_ = j.cacheInfo;
+    spec_ = j.spec;
+    sp_ = j.sp;
+    gs_ = j.gs;
+    tone_ = j.tone;
+    grayMode_ = j.grayMode;
+    layoutValid_ = j.layoutValid;
+    lo_ = j.lo;
+    bits_ = j.bits;
+    gray8_ = j.gray8;
+    resultGray_ = j.resultGray;
+    paramRev_ = j.paramRev;
+    resultRev_ = j.resultRev;
+
+    rebuildControls();
+    computeHistogram();
+    resolveLayout();
+    if (layoutValid_) {
+        viewport_->setImageSize(lo_.planeW, lo_.planeH);
+        viewport_->fitAndCenter();
+        zoomBox_->setCurrentIndex(0);
+    }
+    {
+        const QSignalBlocker b(docTabs_);
+        docTabs_->setCurrentIndex(index);
+    }
+    loadingJob_ = false;
+    saveSession(); // remember the active tab
+    schedulePreview();
+    if (autoPreflight_) renderDebounce_->start();
+}
+
+void TileWindow::closeJob(int index) {
+    if (index < 0 || index >= static_cast<int>(jobs_.size())) return;
+    if (exporting_) return; // batch is walking the job list
+    if (index == cur_) stashJob();
+    {
+        const QSignalBlocker b(docTabs_);
+        docTabs_->removeTab(index);
+    }
+    jobs_.erase(jobs_.begin() + index);
+    if (jobs_.empty()) {
+        cur_ = -1;
+        curJobId_ = 0;
+        resetToEmpty();
+        saveSession();
+        return;
+    }
+    if (index < cur_) {
+        --cur_;
+        const QSignalBlocker b(docTabs_);
+        docTabs_->setCurrentIndex(cur_);
+    } else if (index == cur_) {
+        cur_ = -1;
+        loadJob(std::min(index, static_cast<int>(jobs_.size()) - 1));
+    }
+    docTabs_->setVisible(!jobs_.empty());
+    saveSession();
+}
+
+void TileWindow::saveSession() {
+    QStringList paths;
+    for (const auto& j : jobs_) paths << j->path;
+    // The current job's path lives in the members between stashes.
+    if (cur_ >= 0 && cur_ < paths.size()) paths[cur_] = imagePath_;
+    QSettings s;
+    s.setValue(QStringLiteral("session/openImages"), paths);
+    s.setValue(QStringLiteral("session/currentIndex"), cur_);
+}
+
+void TileWindow::restoreSession() {
+    if (!QSettings()
+             .value(QStringLiteral("reopenSession"), true)
+             .toBool())
+        return;
+    const QStringList paths =
+        QSettings()
+            .value(QStringLiteral("session/openImages"))
+            .toStringList();
+    for (const QString& p : paths)
+        if (QFileInfo::exists(p)) openImagePath(p);
+    const int idx =
+        QSettings().value(QStringLiteral("session/currentIndex"), -1).toInt();
+    if (idx >= 0 && idx < static_cast<int>(jobs_.size()) && idx != cur_) {
+        stashJob();
+        loadJob(idx);
+    }
+}
+
+void TileWindow::resetToEmpty() {
+    imagePath_.clear();
+    srcW_ = srcH_ = 0;
+    thumb_ = QImage();
+    srcCache_.reset();
+    bits_.reset();
+    gray8_.reset();
+    layoutValid_ = false;
+    paramRev_ = 1;
+    resultRev_ = 0;
+    docTabs_->setVisible(false);
+    viewport_->clearLayout();
+    viewport_->setImageSize(0, 0);
+    rebuildControls();
+    computeHistogram();
+    statusInfo_->setText(QStringLiteral("No image loaded"));
+    setLight(Light::Red, QStringLiteral("no image"));
+}
+
 // ---------------------------------------------------------------- actions
 
-void TileWindow::openImage() {
-    const QString path = QFileDialog::getOpenFileName(
-        this, QStringLiteral("Open Image"), QString(),
+void TileWindow::openImages() {
+    const QStringList paths = QFileDialog::getOpenFileNames(
+        this, QStringLiteral("Open Images"), QString(),
         QStringLiteral("Images (*.tif *.tiff *.png *.jpg *.jpeg *.dng *.nef "
                        "*.cr2 *.cr3 *.arw *.raf *.orf *.rw2)"));
-    if (!path.isEmpty()) openImagePath(path);
+    for (const QString& p : paths) openImagePath(p);
 }
 
 bool TileWindow::openImagePath(const QString& path) {
+    if (exporting_) return false;
+    stashJob();
     QApplication::setOverrideCursor(Qt::WaitCursor);
+    // New job: inherits the current settings (spec_/sp_/gs_/tone_ stay as
+    // they are); only per-image state is replaced below.
+    QImage thumb;
+    std::shared_ptr<std::vector<uint16_t>> cache;
+    ImageInfo cacheInfo;
+    int64_t srcW = 0, srcH = 0;
     try {
         auto reader = openReader(path.toStdString());
         const ImageInfo& info = reader->info();
-        srcW_ = info.width;
-        srcH_ = info.height;
-        // Grayscale draft thumb, nearest-decimated while streaming.
+        srcW = info.width;
+        srcH = info.height;
         const int64_t longSide = std::max(info.width, info.height);
         const int step =
             static_cast<int>(std::max<int64_t>(1, longSide / 1600));
         const int tw = static_cast<int>(info.width / step);
         const int th = static_cast<int>(info.height / step);
-        thumb_ = QImage(tw, th, QImage::Format_Grayscale8);
+        thumb = QImage(tw, th, QImage::Format_Grayscale8);
+        // Cache slow-to-decode sources (camera RAW) while we stream for
+        // the thumbnail, so preflight renders skip the decode entirely.
+        const QString ext = QFileInfo(path).suffix().toLower();
+        const size_t samples = static_cast<size_t>(info.width) *
+                               info.height * info.channels;
+        const bool cacheSource =
+            isRawExtension(ext.toStdString()) &&
+            samples * sizeof(uint16_t) <= (3UL << 30) / 2; // ~1.5 GB cap
+        if (cacheSource)
+            cache = std::make_shared<std::vector<uint16_t>>(samples);
+        cacheInfo = info;
+        // Thumb pixels go through the same source -> working-gray
+        // conversion as the render (the cache stays pre-conversion, so
+        // intent/gamma changes re-render correctly from it).
+        const screen::GrayConverter conv(info.icc, info.channels, gs_);
         std::vector<float> row(static_cast<size_t>(info.width) *
                                info.channels);
+        std::vector<float> rowGray(static_cast<size_t>(info.width));
+        const size_t rowN = static_cast<size_t>(info.width) * info.channels;
         for (int64_t y = 0, ty = 0; y < info.height; ++y) {
             reader->readRows(1, row.data());
+            if (cache) {
+                uint16_t* c = cache->data() + static_cast<size_t>(y) * rowN;
+                for (size_t i = 0; i < rowN; ++i)
+                    c[i] = static_cast<uint16_t>(
+                        std::clamp(row[i], 0.0f, 1.0f) * 65535.0f + 0.5f);
+            }
             if (y % step != 0 || ty >= th) continue;
-            uchar* dst = thumb_.scanLine(static_cast<int>(ty++));
+            conv.toGray(row.data(), rowGray.data(), info.width);
+            uchar* dst = thumb.scanLine(static_cast<int>(ty++));
             for (int x = 0; x < tw; ++x) {
-                const float* p =
-                    row.data() +
-                    static_cast<size_t>(x) * step * info.channels;
-                float g;
-                if (info.channels == 1) {
-                    g = p[0];
-                } else {
-                    g = linearToSrgb(luma(srgbToLinear(p[0]),
-                                          srgbToLinear(p[1]),
-                                          srgbToLinear(p[2])));
-                }
-                dst[x] = static_cast<uchar>(
-                    std::clamp(g, 0.0f, 1.0f) * 255.0f + 0.5f);
+                const float g = std::clamp(
+                    rowGray[static_cast<size_t>(x) * step], 0.0f, 1.0f);
+                dst[x] = static_cast<uchar>(g * 255.0f + 0.5f);
             }
         }
-        imagePath_ = path;
         QApplication::restoreOverrideCursor();
     } catch (const std::exception& e) {
         QApplication::restoreOverrideCursor();
@@ -478,7 +1165,36 @@ bool TileWindow::openImagePath(const QString& path) {
                              QString::fromUtf8(e.what()));
         return false;
     }
-    ++paramRev_; // any previous result is for another image
+
+    // Adopt as current-job state.
+    imagePath_ = path;
+    srcW_ = srcW;
+    srcH_ = srcH;
+    thumb_ = thumb;
+    srcCache_ = cache;
+    srcCacheInfo_ = cacheInfo;
+    bits_.reset();
+    gray8_.reset();
+    paramRev_ = 1;
+    resultRev_ = 0;
+
+    auto job = std::make_unique<Job>();
+    job->id = nextJobId_++;
+    curJobId_ = job->id;
+    jobs_.push_back(std::move(job));
+    cur_ = static_cast<int>(jobs_.size()) - 1;
+    stashJob();
+
+    {
+        const QSignalBlocker b(docTabs_);
+        docTabs_->addTab(QFileInfo(path).fileName());
+        docTabs_->setTabToolTip(cur_, path);
+        docTabs_->setCurrentIndex(cur_);
+    }
+    docTabs_->setVisible(true);
+    saveSession();
+
+    computeHistogram();
     resolveLayout();
     if (layoutValid_) {
         viewport_->setImageSize(lo_.planeW, lo_.planeH);
@@ -486,47 +1202,99 @@ bool TileWindow::openImagePath(const QString& path) {
         zoomBox_->setCurrentIndex(0);
     }
     schedulePreview();
+    if (autoPreflight_) renderDebounce_->start();
     return true;
 }
 
-void TileWindow::loadPreset() {
-    const QString path = QFileDialog::getOpenFileName(
-        this, QStringLiteral("Load Grain Preset"), QString(),
-        QStringLiteral("Grain presets (*.json)"));
+void TileWindow::applySettingsToAll() {
+    if (jobs_.size() < 2) return;
+    stashJob();
+    int applied = 0;
+    for (auto& j : jobs_) {
+        if (j->id == curJobId_) continue;
+        j->spec = spec_;
+        j->sp = sp_;
+        j->gs = gs_;
+        j->tone = tone_;
+        j->grayMode = grayMode_;
+        ++j->paramRev; // previous result no longer matches
+        try {
+            j->lo = tile::solveLayout(j->spec, j->srcW, j->srcH);
+            j->layoutValid = true;
+        } catch (const std::exception&) {
+            j->layoutValid = false;
+        }
+        ++applied;
+    }
+    statusBar()->showMessage(
+        QStringLiteral("Applied current settings to %1 other image(s)")
+            .arg(applied),
+        5000);
+}
+
+void TileWindow::saveLayoutPreset() {
+    const QString defDir =
+        QSettings().value(QStringLiteral("lastPresetDir")).toString();
+    const QString path = QFileDialog::getSaveFileName(
+        this, QStringLiteral("Save Layout Preset"),
+        defDir + QStringLiteral("/layout.json"),
+        QStringLiteral("Tile Studio layouts (*.json)"));
     if (path.isEmpty()) return;
+    QSettings().setValue(QStringLiteral("lastPresetDir"),
+                         QFileInfo(path).absolutePath());
     try {
-        // Parse now so errors surface immediately.
-        GrainStack stack = loadStackFromFile(path.toStdString());
+        const json j = settingsToJson(spec_, sp_, gs_, tone_, grayMode_);
+        std::ofstream f(path.toStdString());
+        f << j.dump(2) << "\n";
+        if (!f) throw std::runtime_error("write failed");
+        statusBar()->showMessage(
+            QStringLiteral("Saved layout preset %1").arg(path), 5000);
+    } catch (const std::exception& e) {
+        QMessageBox::warning(this, QStringLiteral("Save failed"),
+                             QString::fromUtf8(e.what()));
+    }
+}
+
+void TileWindow::loadLayoutPreset() {
+    const QString defDir =
+        QSettings().value(QStringLiteral("lastPresetDir")).toString();
+    const QString path = QFileDialog::getOpenFileName(
+        this, QStringLiteral("Load Layout Preset"), defDir,
+        QStringLiteral("Tile Studio layouts (*.json)"));
+    if (!path.isEmpty()) loadLayoutPresetFile(path);
+}
+
+bool TileWindow::loadLayoutPresetFile(const QString& path) {
+    try {
         std::ifstream f(path.toStdString());
-        presetText_.assign(std::istreambuf_iterator<char>(f),
-                           std::istreambuf_iterator<char>());
-        presetPath_ = path;
-        presetLabel_->setText(
-            QStringLiteral("%1 — %2 layer(s)")
-                .arg(QFileInfo(path).fileName())
-                .arg(stack.layers.size()));
+        if (!f) throw std::runtime_error("cannot open " + path.toStdString());
+        const json j = json::parse(f);
+        settingsFromJson(j, spec_, sp_, gs_, tone_, grayMode_);
+        QSettings().setValue(QStringLiteral("lastPresetDir"),
+                             QFileInfo(path).absolutePath());
     } catch (const std::exception& e) {
         QMessageBox::warning(this, QStringLiteral("Preset error"),
                              QString::fromUtf8(e.what()));
-        return;
+        return false;
     }
+    rebuildControls();
     specChanged();
-}
-
-void TileWindow::clearPreset() {
-    if (presetText_.empty()) return;
-    presetText_.clear();
-    presetPath_.clear();
-    presetLabel_->setText(QStringLiteral("None — image prints as-is"));
-    specChanged();
+    statusBar()->showMessage(
+        QStringLiteral("Loaded layout preset %1 — Batch menu applies it to "
+                       "all images")
+            .arg(QFileInfo(path).fileName()),
+        6000);
+    return true;
 }
 
 // ------------------------------------------------------------------ model
 
 void TileWindow::specChanged() {
+    if (loadingJob_) return;
     ++paramRev_;
     resolveLayout();
     schedulePreview();
+    if (autoPreflight_) renderDebounce_->start();
 }
 
 void TileWindow::resolveLayout() {
@@ -565,9 +1333,15 @@ void TileWindow::updatePreview() {
                           : QStringLiteral("preflight: pixel-exact dots"));
     } else {
         viewport_->setPreview(draftView(), v);
-        if (!rendering_)
+        if (rendering_) {
+            setLight(Light::Amber, QStringLiteral("rendering preflight…"));
+        } else if (!exporting_) {
             setLight(Light::Amber,
-                     QStringLiteral("draft — ⌘R renders the exact preflight"));
+                     autoPreflight_
+                         ? QStringLiteral("draft — updating…")
+                         : QStringLiteral(
+                               "draft — preflight off (Space re-enables)"));
+        }
     }
 }
 
@@ -576,12 +1350,30 @@ QImage TileWindow::draftView() const {
     QImage img(v.outW, v.outH, QImage::Format_Grayscale8);
     img.fill(255);
     if (!thumb_.isNull() && lo_.artRect.w > 0) {
+        // Tone-map the draft through the same levels/curve as the render
+        // so adjustments preview instantly.
+        QImage shown = thumb_;
+        if (!tone_.isIdentity()) {
+            shown = thumb_.copy();
+            uint8_t lut[256];
+            for (int i = 0; i < 256; ++i) {
+                float t = static_cast<float>(i) / 255.0f;
+                t = tone_.levels.apply(t);
+                if (!tone_.curve.empty()) t = tone_.curve.eval(t);
+                lut[i] = static_cast<uint8_t>(
+                    std::clamp(t, 0.0f, 1.0f) * 255.0f + 0.5f);
+            }
+            for (int y = 0; y < shown.height(); ++y) {
+                uchar* row = shown.scanLine(y);
+                for (int x = 0; x < shown.width(); ++x) row[x] = lut[row[x]];
+            }
+        }
         QPainter p(&img);
         p.setRenderHint(QPainter::SmoothPixmapTransform, true);
         const double s = 1.0 / v.step;
         QRectF target((lo_.artRect.x - v.x0) * s, (lo_.artRect.y - v.y0) * s,
                       lo_.artRect.w * s, lo_.artRect.h * s);
-        p.drawImage(target, thumb_);
+        p.drawImage(target, shown);
     }
     return img;
 }
@@ -591,28 +1383,49 @@ QImage TileWindow::exactView() const {
     QImage img(v.outW, v.outH, QImage::Format_Grayscale8);
     img.fill(255);
     const int64_t step = v.step;
-    for (int oy = 0; oy < v.outH; ++oy) {
-        uchar* dst = img.scanLine(oy);
-        const int64_t y0 = v.y0 + static_cast<int64_t>(oy) * step;
-        const int64_t y1 = std::min<int64_t>(y0 + step, lo_.planeH);
-        for (int ox = 0; ox < v.outW; ++ox) {
-            const int64_t x0 = v.x0 + static_cast<int64_t>(ox) * step;
-            const int64_t x1 = std::min<int64_t>(x0 + step, lo_.planeW);
-            if (x0 >= lo_.planeW || y0 >= lo_.planeH) continue;
-            double sum = 0.0;
-            int64_t n = 0;
-            for (int64_t y = y0; y < y1; ++y)
-                for (int64_t x = x0; x < x1; ++x, ++n)
-                    sum += resultGray_
-                               ? (*gray8_)[static_cast<size_t>(y) *
-                                               lo_.planeW +
-                                           x] /
-                                     255.0
-                               : (bits_->ink(x, y) ? 0.0 : 1.0);
-            dst[ox] = n ? static_cast<uchar>(sum / n * 255.0 + 0.5) : 255;
+    parallelFor(v.outH, 0, [&](int64_t oyb, int64_t oye) {
+        for (int64_t oy = oyb; oy < oye; ++oy) {
+            uchar* dst = img.scanLine(static_cast<int>(oy));
+            const int64_t y0 = v.y0 + oy * step;
+            const int64_t y1 = std::min<int64_t>(y0 + step, lo_.planeH);
+            for (int ox = 0; ox < v.outW; ++ox) {
+                const int64_t x0 = v.x0 + static_cast<int64_t>(ox) * step;
+                const int64_t x1 = std::min<int64_t>(x0 + step, lo_.planeW);
+                if (x0 >= lo_.planeW || y0 >= lo_.planeH) continue;
+                double sum = 0.0;
+                int64_t n = 0;
+                for (int64_t y = y0; y < y1; ++y)
+                    for (int64_t x = x0; x < x1; ++x, ++n)
+                        sum += resultGray_
+                                   ? (*gray8_)[static_cast<size_t>(y) *
+                                                   lo_.planeW +
+                                               x] /
+                                         255.0
+                                   : (bits_->ink(x, y) ? 0.0 : 1.0);
+                dst[ox] =
+                    n ? static_cast<uchar>(sum / n * 255.0 + 0.5) : 255;
+            }
         }
-    }
+    });
     return img;
+}
+
+void TileWindow::computeHistogram() {
+    std::array<std::vector<float>, 4> hist;
+    hist[0].assign(128, 0.0f);
+    if (!thumb_.isNull()) {
+        for (int y = 0; y < thumb_.height(); ++y) {
+            const uchar* row = thumb_.constScanLine(y);
+            for (int x = 0; x < thumb_.width(); ++x)
+                hist[0][static_cast<size_t>(row[x] / 2)] += 1.0f;
+        }
+        float mx = 0.0f;
+        for (float v : hist[0]) mx = std::max(mx, v);
+        if (mx > 0.0f)
+            for (float& v : hist[0]) v = std::sqrt(v / mx);
+    }
+    if (levels_) levels_->setHistograms(hist);
+    if (curve_) curve_->setHistograms(hist);
 }
 
 void TileWindow::setLight(Light l, const QString& text) {
@@ -625,93 +1438,64 @@ void TileWindow::setLight(Light l, const QString& text) {
 // ----------------------------------------------------------------- render
 
 void TileWindow::renderPreflight() {
-    if (imagePath_.isEmpty() || !layoutValid_ || rendering_) return;
+    if (imagePath_.isEmpty() || !layoutValid_ || rendering_ || exporting_)
+        return;
     rendering_ = true;
     setLight(Light::Amber, QStringLiteral("rendering preflight…"));
     progress_->setVisible(true);
     progress_->setRange(0, 1000);
     progress_->setValue(0);
 
-    // Snapshot everything the worker needs.
+    // Snapshot everything the worker needs; results are routed back by
+    // job id (the user may switch or close tabs while it runs).
+    const uint64_t jobId = curJobId_;
     const std::string path = imagePath_.toStdString();
-    const std::string preset = presetText_;
     const tile::PosterLayout lo = lo_;
     const screen::ScreenParams sp = sp_;
+    const screen::GraySpace gs = gs_;
+    const screen::ToneParams tone = tone_;
     const bool gray = grayMode_;
     const uint64_t rev = paramRev_;
+    const std::shared_ptr<std::vector<uint16_t>> cache = srcCache_;
+    const ImageInfo cacheInfo = srcCacheInfo_;
 
-    std::thread([this, path, preset, lo, sp, gray, rev] {
+    std::thread([this, jobId, path, lo, sp, gs, tone, gray, rev, cache,
+                 cacheInfo] {
         try {
-            GrainStack stack;
-            if (!preset.empty()) stack = loadStackFromJson(preset);
-            auto src = openReader(path);
-            const ImageInfo srcInfo = src->info();
-            auto resampled = std::make_unique<ResampleReader>(
-                std::move(src), lo.artRect.w, lo.artRect.h);
-            ColorManager cm(srcInfo.icc, srcInfo.channels);
-
-            auto bits = std::make_shared<screen::BitPlane>();
-            auto gray8 = std::make_shared<std::vector<uint8_t>>();
-            std::unique_ptr<screen::PlaneScreener> screener;
-            screen::PlaneWriter::RowSink sink;
-            if (gray) {
-                gray8->assign(
-                    static_cast<size_t>(lo.planeW) * lo.planeH, 255);
-                int64_t y = 0;
-                auto* g = gray8.get();
-                const int64_t w = lo.planeW;
-                sink = [g, w, y](const float* row, int64_t count) mutable {
-                    for (int64_t r = 0; r < count; ++r, ++y) {
-                        uint8_t* dst =
-                            g->data() + static_cast<size_t>(y) * w;
-                        for (int64_t x = 0; x < w; ++x)
-                            dst[x] = static_cast<uint8_t>(
-                                std::clamp(row[r * w + x], 0.0f, 1.0f) *
-                                    255.0f +
-                                0.5f);
-                    }
-                };
-            } else {
-                screener = std::make_unique<screen::PlaneScreener>(
-                    lo.planeW, lo.planeH, sp, *bits);
-                auto* sc = screener.get();
-                sink = [sc](const float* row, int64_t count) {
-                    sc->pushRows(row, count);
-                };
-            }
-            screen::PlaneWriter pw(lo.planeW, lo.planeH, lo.artRect,
-                                   srcInfo.channels, std::move(sink));
-            PipelineOptions opt;
-            opt.progress = [this](int64_t done, int64_t total) {
-                const int v = static_cast<int>(1000 * done /
-                                               std::max<int64_t>(1, total));
-                QMetaObject::invokeMethod(
-                    this, [this, v] { progress_->setValue(v); },
-                    Qt::QueuedConnection);
-            };
-            applyGrain(*resampled, pw, stack, cm, opt);
-            pw.finish();
-
+            const PlaneResult res = renderPlane(
+                path, cache, cacheInfo, lo, sp, gs, tone, gray, [this](int v) {
+                    QMetaObject::invokeMethod(
+                        this, [this, v] { progress_->setValue(v); },
+                        Qt::QueuedConnection);
+                });
             QMetaObject::invokeMethod(
                 this,
-                [this, bits, gray8, gray, rev] {
+                [this, jobId, res, gray, rev] {
                     rendering_ = false;
                     progress_->setVisible(false);
-                    bits_ = gray ? nullptr : bits;
-                    gray8_ = gray ? gray8 : nullptr;
-                    resultGray_ = gray;
-                    resultRev_ = rev;
-                    updatePreview();
-                    if (pendingExport_ && resultCurrent()) {
-                        pendingExport_ = false;
-                        exportPdf();
-                    } else if (!resultCurrent()) {
-                        // Parameters moved while rendering; back to draft.
-                        setLight(Light::Amber,
-                                 QStringLiteral(
-                                     "draft — settings changed during render"));
+                    if (jobId == curJobId_) {
+                        bits_ = res.bits;
+                        gray8_ = res.gray8;
+                        resultGray_ = gray;
+                        resultRev_ = rev;
+                        updatePreview();
+                        if (pendingExport_ && resultCurrent()) {
+                            pendingExport_ = false;
+                            exportPdf();
+                        } else if (!resultCurrent()) {
+                            // Settings moved while rendering; go again.
+                            if (autoPreflight_) renderDebounce_->start();
+                        }
+                        emit preflightFinished(resultCurrent());
+                    } else if (Job* j = jobById(jobId)) {
+                        j->bits = res.bits;
+                        j->gray8 = res.gray8;
+                        j->resultGray = gray;
+                        j->resultRev = rev;
+                        emit preflightFinished(j->resultRev == j->paramRev);
+                    } else {
+                        emit preflightFinished(false); // job was closed
                     }
-                    emit preflightFinished(resultCurrent());
                 },
                 Qt::QueuedConnection);
         } catch (const std::exception& e) {
@@ -735,7 +1519,7 @@ void TileWindow::renderPreflight() {
 // ----------------------------------------------------------------- export
 
 void TileWindow::exportPdf() {
-    if (imagePath_.isEmpty() || !layoutValid_) return;
+    if (imagePath_.isEmpty() || !layoutValid_ || exporting_) return;
     if (!resultCurrent()) {
         // Render first, then export lands automatically.
         pendingExport_ = true;
@@ -763,55 +1547,8 @@ bool TileWindow::exportPdfTo(const QString& path) {
     if (!layoutValid_ || !resultCurrent()) return false;
     QApplication::setOverrideCursor(Qt::WaitCursor);
     try {
-        tile::MarkOptions marks;
-        marks.trim = spec_.trimMarks;
-        marks.reg = spec_.regMarks;
-        marks.label = spec_.labels;
-        marks.totalPages = static_cast<int>(lo_.sheets.size());
-        PdfWriter pdf(path.toStdString());
-        screen::BitPlane sheetBits;
-        std::vector<uint8_t> sheetGray;
-        for (const tile::SheetTile& t : lo_.sheets) {
-            PdfImagePage page;
-            page.pageWmm = lo_.paperWmm;
-            page.pageHmm = lo_.paperHmm;
-            page.imgXmm = page.imgYmm = lo_.contentOriginMm;
-            page.imgWmm =
-                tile::pxToMm(static_cast<double>(lo_.sheetPxW), lo_.dpi);
-            page.imgHmm =
-                tile::pxToMm(static_cast<double>(lo_.sheetPxH), lo_.dpi);
-            page.w = lo_.sheetPxW;
-            page.h = lo_.sheetPxH;
-            if (!resultGray_) {
-                tile::extractSheetBits(*bits_, lo_, t, marks, sheetBits);
-                page.data = sheetBits.bits.data();
-                page.strideBytes = sheetBits.stride;
-                page.bitsPerComponent = 1;
-            } else {
-                sheetGray.assign(
-                    static_cast<size_t>(lo_.sheetPxW) * lo_.sheetPxH, 255);
-                for (int64_t y = 0; y < t.plane.h; ++y)
-                    std::memcpy(
-                        sheetGray.data() +
-                            static_cast<size_t>(y) * lo_.sheetPxW,
-                        gray8_->data() +
-                            static_cast<size_t>(t.plane.y + y) * lo_.planeW +
-                            t.plane.x,
-                        static_cast<size_t>(t.plane.w));
-                const auto setter = [&](int64_t x, int64_t y) {
-                    if (x >= 0 && y >= 0 && x < lo_.sheetPxW &&
-                        y < lo_.sheetPxH)
-                        sheetGray[static_cast<size_t>(y) * lo_.sheetPxW + x] =
-                            0;
-                };
-                tile::drawSheetMarks(lo_, t, marks, setter);
-                page.data = sheetGray.data();
-                page.strideBytes = lo_.sheetPxW;
-                page.bitsPerComponent = 8;
-            }
-            pdf.addImagePage(page);
-        }
-        pdf.finish();
+        writePosterPdf(lo_, spec_, gs_.gamma, resultGray_ ? nullptr : bits_.get(),
+                       resultGray_ ? gray8_.get() : nullptr, path);
         QApplication::restoreOverrideCursor();
         statusBar()->showMessage(
             QStringLiteral("Exported %1 (%2 pages)")
@@ -827,15 +1564,151 @@ bool TileWindow::exportPdfTo(const QString& path) {
     }
 }
 
+void TileWindow::exportAllPdfs() {
+    if (jobs_.empty() || rendering_ || exporting_) return;
+    const QString dir = QFileDialog::getExistingDirectory(
+        this, QStringLiteral("Export All PDFs To…"),
+        QSettings().value(QStringLiteral("lastExportDir")).toString());
+    if (dir.isEmpty()) return;
+    QSettings().setValue(QStringLiteral("lastExportDir"), dir);
+    exportAllPdfsTo(dir);
+}
+
+void TileWindow::exportAllPdfsTo(const QString& dir) {
+    if (jobs_.empty() || rendering_ || exporting_) return;
+    stashJob();
+
+    // Snapshot every job with a solvable layout.
+    struct BatchItem {
+        uint64_t id;
+        std::string path;
+        QString out;
+        std::shared_ptr<std::vector<uint16_t>> cache;
+        ImageInfo cacheInfo;
+        tile::PosterLayout lo;
+        tile::PosterSpec spec;
+        screen::ScreenParams sp;
+        screen::GraySpace gs;
+        screen::ToneParams tone;
+        bool gray;
+        uint64_t rev;
+    };
+    auto items = std::make_shared<std::vector<BatchItem>>();
+    for (auto& j : jobs_) {
+        try {
+            BatchItem it;
+            it.lo = tile::solveLayout(j->spec, j->srcW, j->srcH);
+            it.id = j->id;
+            it.path = j->path.toStdString();
+            it.out = dir + QStringLiteral("/") +
+                     QFileInfo(j->path).completeBaseName() +
+                     QStringLiteral("_poster.pdf");
+            it.cache = j->cache;
+            it.cacheInfo = j->cacheInfo;
+            it.spec = j->spec;
+            it.sp = j->sp;
+            it.gs = j->gs;
+            it.tone = j->tone;
+            it.gray = j->grayMode;
+            it.rev = j->paramRev;
+            items->push_back(std::move(it));
+        } catch (const std::exception&) {
+            // unsolvable layout: skip this job
+        }
+    }
+    if (items->empty()) {
+        statusBar()->showMessage(
+            QStringLiteral("Nothing to export — no valid layouts"), 5000);
+        emit batchExportFinished(0, 0);
+        return;
+    }
+
+    exporting_ = true;
+    progress_->setVisible(true);
+    progress_->setRange(0, static_cast<int>(items->size()) * 1000);
+    progress_->setValue(0);
+    setLight(Light::Amber, QStringLiteral("batch export…"));
+
+    std::thread([this, items, dir] {
+        int done = 0, failed = 0;
+        for (size_t i = 0; i < items->size(); ++i) {
+            const BatchItem& it = (*items)[i];
+            const int base = static_cast<int>(i) * 1000;
+            try {
+                const PlaneResult res = renderPlane(
+                    it.path, it.cache, it.cacheInfo, it.lo, it.sp, it.gs,
+                    it.tone, it.gray, [this, base](int v) {
+                        QMetaObject::invokeMethod(
+                            this,
+                            [this, base, v] { progress_->setValue(base + v); },
+                            Qt::QueuedConnection);
+                    });
+                writePosterPdf(it.lo, it.spec, it.gs.gamma,
+                               it.gray ? nullptr : res.bits.get(),
+                               it.gray ? res.gray8.get() : nullptr, it.out);
+                ++done;
+                // Park the result on the job so its tab turns green too.
+                QMetaObject::invokeMethod(
+                    this,
+                    [this, it, res] {
+                        if (it.id == curJobId_) {
+                            bits_ = res.bits;
+                            gray8_ = res.gray8;
+                            resultGray_ = it.gray;
+                            resultRev_ = it.rev;
+                            updatePreview();
+                        } else if (Job* j = jobById(it.id)) {
+                            j->bits = res.bits;
+                            j->gray8 = res.gray8;
+                            j->resultGray = it.gray;
+                            j->resultRev = it.rev;
+                        }
+                    },
+                    Qt::QueuedConnection);
+            } catch (const std::exception&) {
+                ++failed;
+            }
+        }
+        QMetaObject::invokeMethod(
+            this,
+            [this, done, failed, dir] {
+                exporting_ = false;
+                progress_->setVisible(false);
+                updatePreview();
+                statusBar()->showMessage(
+                    failed == 0
+                        ? QStringLiteral("Batch export: %1 PDF(s) written")
+                              .arg(done)
+                        : QStringLiteral(
+                              "Batch export: %1 written, %2 failed")
+                              .arg(done)
+                              .arg(failed),
+                    8000);
+                if (done > 0 &&
+                    QSettings()
+                        .value(QStringLiteral("openExportedPdf"), true)
+                        .toBool())
+                    QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
+                emit batchExportFinished(done, failed);
+            },
+            Qt::QueuedConnection);
+    }).detach();
+}
+
 // ------------------------------------------------------------- drag & drop
 
 void TileWindow::dragEnterEvent(QDragEnterEvent* e) {
-    if (!droppedImage(e->mimeData()).isEmpty()) e->acceptProposedAction();
+    if (!droppedFiles(e->mimeData()).isEmpty()) e->acceptProposedAction();
 }
 
 void TileWindow::dropEvent(QDropEvent* e) {
-    const QString p = droppedImage(e->mimeData());
-    if (!p.isEmpty()) openImagePath(p);
+    const QStringList files = droppedFiles(e->mimeData());
+    for (const QString& p : files) {
+        if (QFileInfo(p).suffix().toLower() == QStringLiteral("json"))
+            loadLayoutPresetFile(p);
+        else
+            openImagePath(p);
+    }
 }
 
 } // namespace grain

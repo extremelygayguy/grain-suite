@@ -1,4 +1,5 @@
 #include <QApplication>
+#include <QStringList>
 
 #include "gui/style_kit.h"
 #include "tilegui/tile_window.h"
@@ -11,23 +12,31 @@ int main(int argc, char** argv) {
 
     grain::applyStudioTheme(app);
 
-    // Self-test: TileStudio <image> --export-pdf <out.pdf> renders the
-    // preflight and exports headlessly, then quits (exit 0 on success).
-    QString imageArg, exportArg;
-    bool renderArg = false; // --render: kick off the preflight, stay open
+    // Self-test hooks (also handy from scripts):
+    //   TileStudio <images…> --export-pdf <out.pdf>  render current + export
+    //   TileStudio <images…> --export-all <dir>      batch export all jobs
+    //   TileStudio <images…> --render                preflight, stay open
+    QStringList imageArgs;
+    QString exportArg, exportAllArg;
+    bool renderArg = false;
     for (int i = 1; i < argc; ++i) {
-        if (QString::fromLatin1(argv[i]) == QStringLiteral("--export-pdf") &&
-            i + 1 < argc)
+        const QString a = QString::fromLocal8Bit(argv[i]);
+        if (a == QStringLiteral("--export-pdf") && i + 1 < argc)
             exportArg = QString::fromLocal8Bit(argv[++i]);
-        else if (QString::fromLatin1(argv[i]) == QStringLiteral("--render"))
+        else if (a == QStringLiteral("--export-all") && i + 1 < argc)
+            exportAllArg = QString::fromLocal8Bit(argv[++i]);
+        else if (a == QStringLiteral("--render"))
             renderArg = true;
         else
-            imageArg = QString::fromLocal8Bit(argv[i]);
+            imageArgs << a;
     }
 
     grain::TileWindow win;
     win.show();
-    if (!imageArg.isEmpty()) win.openImagePath(imageArg);
+    for (const QString& p : imageArgs) win.openImagePath(p);
+    if (imageArgs.isEmpty() && exportArg.isEmpty() && exportAllArg.isEmpty())
+        win.restoreSession(); // reopen last session's images
+
     if (!exportArg.isEmpty()) {
         int result = 1;
         QObject::connect(&win, &grain::TileWindow::preflightFinished, &win,
@@ -36,6 +45,15 @@ int main(int argc, char** argv) {
                              QApplication::exit(result);
                          });
         win.renderPreflight();
+        return QApplication::exec();
+    }
+    if (!exportAllArg.isEmpty()) {
+        QObject::connect(&win, &grain::TileWindow::batchExportFinished, &win,
+                         [&](int written, int failed) {
+                             QApplication::exit(
+                                 written > 0 && failed == 0 ? 0 : 1);
+                         });
+        win.exportAllPdfsTo(exportAllArg);
         return QApplication::exec();
     }
     if (renderArg) win.renderPreflight();

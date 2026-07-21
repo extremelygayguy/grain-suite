@@ -69,6 +69,8 @@ add_library(graincore STATIC
   src/tile/sheet_raster.cpp
   src/screen/screen.cpp
   src/screen/plane_writer.cpp
+  src/screen/gray_space.cpp
+  src/screen/tone.cpp
 )
 target_include_directories(graincore PUBLIC src ${FFTW_INCLUDE_DIR}
   ${LCMS2_INCLUDE_DIR} ${LIBRAW_INCLUDE_DIR})
@@ -153,6 +155,10 @@ if(Qt6_FOUND)
     src/gui/style_kit.h
     src/gui/viewport.cpp
     src/gui/viewport.h
+    src/gui/levels_widget.cpp
+    src/gui/levels_widget.h
+    src/gui/curve_widget.cpp
+    src/gui/curve_widget.h
   )
   set_target_properties(TileStudio PROPERTIES
     MACOSX_BUNDLE_BUNDLE_NAME "Tile Studio"

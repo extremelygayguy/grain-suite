@@ -23,8 +23,10 @@ namespace grain {
 class ResampleReader : public ImageReader {
 public:
     // Takes ownership of `src`. Output is outW x outH, same channels.
+    // Rows within one readRows() batch are resampled in parallel
+    // (threads: 0 = all cores).
     ResampleReader(std::unique_ptr<ImageReader> src, int64_t outW,
-                   int64_t outH);
+                   int64_t outH, int threads = 0);
 
     const ImageInfo& info() const override { return info_; }
     void readRows(int count, float* dst) override;
@@ -36,7 +38,7 @@ private:
     };
     void buildXContribs();
     Contrib yContrib(int64_t y) const;
-    void produceRow(int64_t y, float* dst);
+    void combineRow(int64_t y, float* dst) const;
     void ensureSourceRows(int64_t upTo);
 
     std::unique_ptr<ImageReader> src_;
@@ -53,7 +55,8 @@ private:
     int64_t rowsBase_ = 0;   // source index of rows_.front()
     int64_t srcNext_ = 0;    // next source row to read
     int64_t outNext_ = 0;    // next output row to produce
-    std::vector<float> srcRowBuf_;
+    int threads_ = 0;
+    std::vector<float> srcBatchBuf_;
 };
 
 } // namespace grain

@@ -78,12 +78,17 @@ void PdfWriter::addImagePage(const PdfImagePage& p) {
 
     // Image XObject.
     const int imgObj = beginObj();
+    std::string colorspace = "/DeviceGray";
+    if (p.bitsPerComponent == 8 && p.calGrayGamma > 0.0)
+        colorspace = fmt("[/CalGray << /WhitePoint [0.9505 1 1.089] "
+                         "/Gamma %.4f >>]",
+                         p.calGrayGamma);
     std::string dict = fmt(
         "<< /Type /XObject /Subtype /Image /Width %lld /Height %lld "
-        "/ColorSpace /DeviceGray /BitsPerComponent %d /Filter /FlateDecode "
+        "/ColorSpace %s /BitsPerComponent %d /Filter /FlateDecode "
         "/Length %zu",
         static_cast<long long>(p.w), static_cast<long long>(p.h),
-        p.bitsPerComponent, z.size());
+        colorspace.c_str(), p.bitsPerComponent, z.size());
     if (p.bitsPerComponent == 1 && p.invertOneBit)
         dict += " /Decode [1 0]";
     dict += " >>\nstream\n";
