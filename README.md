@@ -144,7 +144,18 @@ bit-identical output, on any machine, at any tile size.
 
 A separate application pair on the same engine for printing larger-than-A4
 artwork on mono laser printers as a tiled grid of sheets (design doc:
-`docs/tilerip-plan.md`). It is strictly a **print utility**: it takes a
+`docs/tilerip-plan.md`).
+
+**Design goal — no printer driver, pixel-perfect from the preview.**
+TileRIP does its own screening: it produces the final 1-bit raster at the
+printer's device resolution and never lets a printer driver resample or
+re-halftone the image. The aim is the most direct access to the target
+Brother HL-L2xxx laser possible — feed it pre-screened, device-resolution
+pixels so the printer's own processing is a mathematical no-op, and what
+lands on paper is exactly the dot pattern the on-screen preflight shows.
+The preview is the print. (Direct driverless submission is stage 3; until
+then the pre-screened pages print pixel-exact through any standard PDF
+workflow, since the dots are already final.) It is strictly a **print utility**: it takes a
 finished image — author any grain/stipple treatment in Grain Studio first
 and export it — and handles layout, screening, and paging. It is a purely
 **gray environment all the way down**: sources of any color space are

@@ -7,6 +7,18 @@ sheet count, overlap, page ordering, margins — plus the two things no
 consumer tool offers at all: **our own screening (dither) with a pixel-exact
 preflight**, and **per-job media/print settings without a driver dialog**.
 
+**Guiding principle — no printer driver in the pipeline; the preview is
+the print.** TileRIP screens the image itself and emits the final 1-bit
+raster at the printer's device resolution; it never hands a printer
+driver a continuous-tone image to resample or re-halftone. The goal is
+the most direct access to the target Brother HL-L2xxx laser attainable:
+give the engine pre-screened, device-resolution pixels so any processing
+on the printer's side is a mathematical no-op, and the dots on paper are
+exactly the dots the on-screen preflight shows — pixel-perfect by
+construction. Everything below (device-resolution poster plane,
+1-bit screening, the §1 pixel-grid validation, stage-3 driverless
+submission) serves that one goal.
+
 Status: stages 1+2 and the GUI are **built** (2026-07-20): `src/tile/`,
 `src/screen/`, `src/io/resample_reader.*`, `src/io/pdf_io.*`, `tilerip`
 CLI, Tile Studio GUI (`src/tilegui/`, shared design system in
