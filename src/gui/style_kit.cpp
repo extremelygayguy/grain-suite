@@ -1,6 +1,9 @@
 #include "gui/style_kit.h"
 
+#include <QAbstractScrollArea>
+#include <QAbstractSpinBox>
 #include <QApplication>
+#include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -9,11 +12,41 @@
 #include <QSlider>
 #include <QStyleFactory>
 #include <QToolButton>
+#include <QWheelEvent>
 #include <cmath>
 
 namespace grain {
 
 namespace {
+
+// A trackpad/mouse wheel must never change a control's value — it should
+// only scroll the panel. Qt's combo boxes, spin boxes, and sliders grab
+// the wheel by default, so scrolling over one cycles it. This app-wide
+// filter consumes wheel events on those widgets and forwards them to the
+// enclosing scroll area instead, so the value is untouchable by scroll.
+class WheelGuard : public QObject {
+public:
+    using QObject::QObject;
+
+protected:
+    bool eventFilter(QObject* obj, QEvent* ev) override {
+        if (ev->type() != QEvent::Wheel) return false;
+        // QSlider (not QAbstractSlider — that would also catch scroll
+        // bars, which SHOULD scroll on wheel).
+        const bool guarded = qobject_cast<QComboBox*>(obj) ||
+                             qobject_cast<QAbstractSpinBox*>(obj) ||
+                             qobject_cast<QSlider*>(obj);
+        if (!guarded) return false;
+        auto* w = static_cast<QWidget*>(obj);
+        for (QWidget* a = w->parentWidget(); a; a = a->parentWidget()) {
+            if (auto* area = qobject_cast<QAbstractScrollArea*>(a)) {
+                QCoreApplication::sendEvent(area->viewport(), ev);
+                break;
+            }
+        }
+        return true; // never let the control itself act on the wheel
+    }
+};
 
 const char* kAppQss = R"(
 QGroupBox {
@@ -89,6 +122,9 @@ void applyStudioTheme(QApplication& app) {
     pal.setColor(QPalette::Disabled, QPalette::ButtonText, QColor(110, 110, 110));
     QApplication::setPalette(pal);
     app.setStyleSheet(QString::fromLatin1(kAppQss));
+
+    // Wheel scrolling never edits a control (see WheelGuard).
+    app.installEventFilter(new WheelGuard(&app));
 }
 
 QWidget* sliderRow(double min, double max, int decimals, double value,

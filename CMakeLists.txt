@@ -64,6 +64,7 @@ add_library(graincore STATIC
   src/grain/voronoi_stipple.cpp
   src/io/resample_reader.cpp
   src/io/pdf_io.cpp
+  src/io/print_cups.cpp
   src/tile/layout.cpp
   src/tile/marks.cpp
   src/tile/sheet_raster.cpp

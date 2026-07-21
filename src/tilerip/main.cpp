@@ -4,7 +4,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cctype>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -14,6 +16,7 @@
 #include "screen/tone.h"
 #include "io/image_io.h"
 #include "io/pdf_io.h"
+#include "io/print_cups.h"
 #include "io/resample_reader.h"
 #include "screen/plane_writer.h"
 #include "screen/screen.h"
@@ -38,7 +41,7 @@ Geometry (pick one):
 Sheet:
   --sheet A4|letter|WxH paper size (default A4; WxH in mm)
   --landscape           rotate the sheet
-  --hw-margin MM        printer's unprintable border (default 4.23)
+  --hw-margin MM        printer's unprintable border (default 4.32)
   --margin MM           extra margin, all four edges (default 0)
   --margins L,R,T,B     extra margins per edge, mm
 
@@ -71,9 +74,19 @@ Screening (8-bit gray in, 1-bit dots out):
   --tile N --threads N  pipeline knobs
 
 Output:
-  -o, --output FILE     multi-page PDF (required unless --dry-run)
+  -o, --output FILE     multi-page PDF (required unless --dry-run/--print)
   --preflight FILE.png  whole-poster contact sheet with sheet boundaries
   --dry-run             print the resolved layout and exit
+
+Print (submit straight to a CUPS queue; print-scaling=none is forced so
+pre-screened pages land 1:1):
+  --print QUEUE         submit the poster to this printer queue
+  --printers            list available queues and exit
+  --print-caps QUEUE    list a queue's controllable options and exit
+  --quality draft|normal|high      cupsPrintQuality
+  --media-type TYPE     e.g. stationery-heavyweight, stationery-bond
+  --source auto|manual|tray-1      input slot
+  --copies N            number of copies
 )";
 
 struct Args {
@@ -85,6 +98,10 @@ struct Args {
     bool gray = false;
     bool dryRun = false;
     int tileSize = 512, threads = 0;
+    // Print path.
+    std::string printQueue, listCapsQueue, mediaType, source, quality;
+    bool listPrinters = false;
+    int copies = 1;
 };
 
 bool parsePair(const std::string& s, char sep, double& a, double& b) {
@@ -206,6 +223,13 @@ Args parseArgs(int argc, char** argv) {
             a.sp.seed = static_cast<uint32_t>(std::stoul(need()));
         else if (k == "--tile") a.tileSize = std::stoi(need());
         else if (k == "--threads") a.threads = std::stoi(need());
+        else if (k == "--print") a.printQueue = need();
+        else if (k == "--printers") a.listPrinters = true;
+        else if (k == "--print-caps") a.listCapsQueue = need();
+        else if (k == "--quality") a.quality = need();
+        else if (k == "--media-type") a.mediaType = need();
+        else if (k == "--source") a.source = need();
+        else if (k == "--copies") a.copies = std::stoi(need());
         else if (k == "--dry-run") a.dryRun = true;
         else if (k == "-h" || k == "--help") {
             std::fputs(kUsage, stdout);
@@ -357,8 +381,14 @@ int runPoster(const Args& a) {
                          static_cast<long long>(t.plane.h));
         return 0;
     }
-    if (a.output.empty())
-        throw std::runtime_error("-o is required (or use --dry-run)");
+    // Printing needs a file to submit; if none was named, use a temp PDF.
+    std::string outPath = a.output;
+    if (outPath.empty()) {
+        if (a.printQueue.empty())
+            throw std::runtime_error(
+                "-o is required (or use --dry-run / --print)");
+        outPath = "/tmp/tilerip_print.pdf";
+    }
 
     // A purely gray pipeline: source -> working gray (ICC, chosen intent)
     // -> resample (single channel, float) -> tone LUT (16-bit adjust,
@@ -418,49 +448,128 @@ int runPoster(const Args& a) {
         writePreflight(a.preflight, a.gray ? nullptr : &bits,
                        a.gray ? &gray : nullptr, lo);
 
-    PdfWriter pdf(a.output);
-    addSheetPages(pdf, lo, a, a.gray ? nullptr : &bits, a.gray ? &gray : nullptr);
-    pdf.finish();
-    std::fprintf(stderr, "wrote %s (%zu pages)\n", a.output.c_str(),
+    {
+        PdfWriter pdf(outPath);
+        addSheetPages(pdf, lo, a, a.gray ? nullptr : &bits,
+                      a.gray ? &gray : nullptr);
+        pdf.finish();
+    }
+    std::fprintf(stderr, "wrote %s (%zu pages)\n", outPath.c_str(),
                  lo.sheets.size());
+
+    if (!a.printQueue.empty()) {
+        std::vector<std::pair<std::string, std::string>> opts;
+        opts.emplace_back("print-scaling", "none"); // 1:1, never resample
+        opts.emplace_back("ColorModel", "Gray");
+        if (!a.quality.empty()) {
+            std::string q = a.quality;
+            q[0] = static_cast<char>(std::toupper(q[0])); // Draft/Normal/High
+            opts.emplace_back("cupsPrintQuality", q);
+        }
+        if (!a.mediaType.empty()) opts.emplace_back("MediaType", a.mediaType);
+        if (!a.source.empty()) opts.emplace_back("InputSlot", a.source);
+        if (a.copies > 1) opts.emplace_back("copies", std::to_string(a.copies));
+        std::string msg;
+        const bool ok = submitPrintJob(a.printQueue, outPath, opts, msg);
+        std::fprintf(stderr, "%s %s\n", ok ? "submitted:" : "print FAILED:",
+                     msg.c_str());
+        return ok ? 0 : 1;
+    }
     return 0;
 }
 
 // --- physical validation targets --------------------------------------
 
-// Pixel grid: does the print path deliver our pixels 1:1? Checkerboards,
-// line pairs, and the isolated-dot ladder (1/2/4/9 px clusters).
+// Pixel grid: does the print path deliver our pixels 1:1? A titled column
+// of labeled, bordered swatches — checkerboards, 1px line pairs, the
+// isolated-dot ladder, and a solid patch — so the printed sheet says
+// exactly what each area is and what a clean 1:1 result looks like.
 void drawPixelGrid(screen::BitPlane& b) {
     const int64_t w = b.w, h = b.h;
-    const int64_t band = h / 6;
-    // Band 0: single-pixel checkerboard. Band 1: 2px checker.
-    for (int64_t y = 0; y < band; ++y)
-        for (int64_t x = 0; x < w; ++x)
-            if (((x + y) & 1) == 0) b.setInk(x, y);
-    for (int64_t y = band; y < 2 * band; ++y)
-        for (int64_t x = 0; x < w; ++x)
-            if ((((x / 2) + (y / 2)) & 1) == 0) b.setInk(x, y);
-    // Band 2: vertical 1px line pairs; band 3: horizontal.
-    for (int64_t y = 2 * band; y < 3 * band; ++y)
-        for (int64_t x = 0; x < w; x += 2) b.setInk(x, y);
-    for (int64_t y = 3 * band; y < 4 * band; y += 2)
-        for (int64_t x = 0; x < w; ++x) b.setInk(x, y);
-    // Band 4: dot ladder — isolated clusters of 1, 2x1, 2x2, 3x3 px on a
-    // 40px pitch, one cluster size per quarter of the band.
-    const int64_t y4 = 4 * band;
-    const struct { int cw, chh; } sizes[] = {{1, 1}, {2, 1}, {2, 2}, {3, 3}};
-    for (int s = 0; s < 4; ++s) {
-        const int64_t x0 = w * s / 4;
-        const int64_t x1 = w * (s + 1) / 4;
-        for (int64_t y = y4 + 20; y < 5 * band; y += 40)
-            for (int64_t x = x0 + 20; x < x1 - 4; x += 40)
-                for (int dy = 0; dy < sizes[s].chh; ++dy)
-                    for (int dx = 0; dx < sizes[s].cw; ++dx)
-                        b.setInk(x + dx, y + dy);
-    }
-    // Band 5: solid black (fuser/toner uniformity).
-    for (int64_t y = 5 * band; y < h; ++y)
-        for (int64_t x = 0; x < w; ++x) b.setInk(x, y);
+    auto ink = [&b, w, h](int64_t x, int64_t y) {
+        if (x >= 0 && y >= 0 && x < w && y < h) b.setInk(x, y);
+    };
+    auto fill = [&ink](int64_t x, int64_t y, int64_t rw, int64_t rh) {
+        for (int64_t yy = y; yy < y + rh; ++yy)
+            for (int64_t xx = x; xx < x + rw; ++xx) ink(xx, yy);
+    };
+    auto border = [&fill](int64_t x, int64_t y, int64_t rw, int64_t rh,
+                          int64_t t) {
+        fill(x, y, rw, t);              // top
+        fill(x, y + rh - t, rw, t);     // bottom
+        fill(x, y, t, rh);              // left
+        fill(x + rw - t, y, t, rh);     // right
+    };
+
+    const int64_t margin = 90;          // ~3.8mm
+    const int64_t cx = margin;
+    const int64_t cw = w - 2 * margin;  // content width
+    const int64_t bt = 3;               // border thickness
+    const int64_t pad = 24;             // pattern inset inside the border
+    int64_t y = margin;
+
+    // Title + one-line legend (drawText returns width; advance y by hand).
+    tile::drawText("TILERIP 1-1 PIXEL TEST - 600 DPI", cx, y, 11, ink);
+    y += 11 * 7 + 24; // glyph height (7 rows) * scale + gap
+    tile::drawText("VIEW WITH A LOUPE - CLEAN EVEN TEXTURE MEANS PIXEL "
+                   "PERFECT",
+                   cx, y, 5, ink);
+    y += 5 * 7 + 46;
+
+    // One labeled, bordered swatch. `paint(x,y,w,h)` fills the inner area.
+    const int64_t boxH = 820;
+    auto swatch = [&](const char* label,
+                      const std::function<void(int64_t, int64_t, int64_t,
+                                               int64_t)>& paint) {
+        tile::drawText(label, cx, y, 9, ink);
+        y += 84;
+        border(cx, y, cw, boxH, bt);
+        const int64_t ix = cx + bt + pad, iy = y + bt + pad;
+        const int64_t iw = cw - 2 * (bt + pad), ih = boxH - 2 * (bt + pad);
+        paint(ix, iy, iw, ih);
+        y += boxH + 70;
+    };
+
+    swatch("1 PX CHECKER",
+           [&](int64_t x, int64_t yy, int64_t rw, int64_t rh) {
+               for (int64_t j = 0; j < rh; ++j)
+                   for (int64_t i = 0; i < rw; ++i)
+                       if (((i + j) & 1) == 0) ink(x + i, yy + j);
+           });
+    swatch("2 PX CHECKER",
+           [&](int64_t x, int64_t yy, int64_t rw, int64_t rh) {
+               for (int64_t j = 0; j < rh; ++j)
+                   for (int64_t i = 0; i < rw; ++i)
+                       if ((((i / 2) + (j / 2)) & 1) == 0) ink(x + i, yy + j);
+           });
+    swatch("1 PX VERTICAL LINES",
+           [&](int64_t x, int64_t yy, int64_t rw, int64_t rh) {
+               for (int64_t i = 0; i < rw; i += 2)
+                   fill(x + i, yy, 1, rh);
+           });
+    swatch("1 PX HORIZONTAL LINES",
+           [&](int64_t x, int64_t yy, int64_t rw, int64_t rh) {
+               for (int64_t j = 0; j < rh; j += 2)
+                   fill(x, yy + j, rw, 1);
+           });
+    swatch("ISOLATED DOTS - 1PX 2PX 2X2 3X3 - MIN STABLE DOT",
+           [&](int64_t x, int64_t yy, int64_t rw, int64_t rh) {
+               const struct { const char* t; int cw, ch; } z[] = {
+                   {"1PX", 1, 1}, {"2PX", 2, 1}, {"2X2", 2, 2}, {"3X3", 3, 3}};
+               for (int s = 0; s < 4; ++s) {
+                   const int64_t zx = x + rw * s / 4;
+                   const int64_t zw = rw / 4;
+                   tile::drawText(z[s].t, zx + 8, yy, 6, ink);
+                   if (s > 0) fill(x + rw * s / 4 - 1, yy, 1, rh); // divider
+                   for (int64_t j = 70; j < rh; j += 40)
+                       for (int64_t i = 12; i < zw - 6; i += 40)
+                           fill(zx + i, yy + j, z[s].cw, z[s].ch);
+               }
+           });
+    swatch("SOLID BLACK - FUSER AND TONER UNIFORMITY",
+           [&](int64_t x, int64_t yy, int64_t rw, int64_t rh) {
+               fill(x, yy, rw, rh);
+           });
 }
 
 int runTarget(const Args& a) {
@@ -478,22 +587,36 @@ int runTarget(const Args& a) {
         bits.reset(lo.sheetPxW, lo.sheetPxH);
         drawPixelGrid(bits);
     } else if (a.target == "wedge") {
-        // 21-step wedge, screened with the chosen screen. Steps are exact
-        // coverage steps 0, 0.05, … 1 (encoded into working gray, so the
-        // screener's own decode lands back on the intended coverage) —
-        // what the calibration loop wants to measure.
-        screen::PlaneScreener sc(lo.sheetPxW, lo.sheetPxH, a.sp, bits,
-                                 a.threads);
-        std::vector<uint8_t> row(static_cast<size_t>(lo.sheetPxW));
-        for (int64_t y = 0; y < lo.sheetPxH; ++y) {
-            for (int64_t x = 0; x < lo.sheetPxW; ++x) {
-                const int step = static_cast<int>(x * 21 / lo.sheetPxW);
-                const double coverage = step / 20.0;
-                row[static_cast<size_t>(x)] = static_cast<uint8_t>(
-                    std::pow(1.0 - coverage, 1.0 / a.gs.gamma) * 255.0 +
-                    0.5);
-            }
+        // 21-step tone wedge: horizontal bands 0%..100% coverage, each
+        // labeled with its intended coverage in a white strip so you can
+        // read where the print crushes and build the transfer curve.
+        // Screened with the chosen screen (use the one you'll work in).
+        const int steps = 21;
+        const int64_t W = lo.sheetPxW, H = lo.sheetPxH;
+        const int64_t labelW = 460;   // white label column, ~19mm
+        screen::PlaneScreener sc(W, H, a.sp, bits, a.threads);
+        std::vector<uint8_t> row(static_cast<size_t>(W));
+        for (int64_t y = 0; y < H; ++y) {
+            const int step = std::min<int>(
+                steps - 1, static_cast<int>(y * steps / H));
+            const double coverage = step / static_cast<double>(steps - 1);
+            const uint8_t g = static_cast<uint8_t>(
+                std::pow(1.0 - coverage, 1.0 / a.gs.gamma) * 255.0 + 0.5);
+            // Label strip stays paper-white (coverage 0 -> no ink).
+            for (int64_t x = 0; x < W; ++x)
+                row[static_cast<size_t>(x)] = x < labelW ? 255 : g;
             sc.pushRows(row.data(), 1);
+        }
+        // Black "NN%" label in each band's white strip.
+        auto ink = [&bits, W, H](int64_t x, int64_t y) {
+            if (x >= 0 && y >= 0 && x < W && y < H) bits.setInk(x, y);
+        };
+        for (int s = 0; s < steps; ++s) {
+            const int64_t bandTop = s * H / steps;
+            const int pct = static_cast<int>(std::lround(
+                s / static_cast<double>(steps - 1) * 100.0));
+            tile::drawText((std::to_string(pct) + "%").c_str(), 40,
+                           bandTop + (H / steps) / 2 - 35, 10, ink);
         }
     } else {
         throw std::runtime_error("unknown target: " + a.target +
@@ -522,9 +645,40 @@ int runTarget(const Args& a) {
 
 } // namespace
 
+int runListPrinters() {
+    const std::vector<PrinterInfo> ps = listPrinters();
+    if (ps.empty()) {
+        std::fprintf(stderr, "no printers found\n");
+        return 1;
+    }
+    for (const PrinterInfo& p : ps)
+        std::fprintf(stdout, "%s%-28s  %s\n", p.isDefault ? "* " : "  ",
+                     p.name.c_str(), p.state.c_str());
+    return 0;
+}
+
+int runPrintCaps(const std::string& queue) {
+    const PrinterCaps caps = queryPrinterCaps(queue);
+    if (caps.options.empty()) {
+        std::fprintf(stderr, "no options for '%s' (unknown queue?)\n",
+                     queue.c_str());
+        return 1;
+    }
+    std::fprintf(stdout, "%s controllable options:\n", queue.c_str());
+    for (const PrintOption& o : caps.options) {
+        std::fprintf(stdout, "  %-16s (%s):", o.key.c_str(), o.label.c_str());
+        for (const std::string& c : o.choices)
+            std::fprintf(stdout, " %s%s", c == o.dflt ? "*" : "", c.c_str());
+        std::fprintf(stdout, "\n");
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     try {
         Args a = parseArgs(argc, argv);
+        if (a.listPrinters) return runListPrinters();
+        if (!a.listCapsQueue.empty()) return runPrintCaps(a.listCapsQueue);
         if (!a.target.empty()) return runTarget(a);
         if (a.input.empty())
             throw std::runtime_error("an input image is required");

@@ -98,6 +98,7 @@ private:
     void openImages();
     void exportPdf();
     void exportAllPdfs();
+    void printPoster(); // direct submission to a CUPS queue
     void applySettingsToAll();
     void saveLayoutPreset();
     void loadLayoutPreset();
@@ -159,6 +160,7 @@ private:
     bool rendering_ = false;
     bool exporting_ = false;  // batch export in flight
     bool pendingExport_ = false;
+    bool pendingPrint_ = false;
     bool loadingJob_ = false; // suppress specChanged during loadJob
     // Live preflight: the exact screened render re-runs automatically
     // (debounced) after every change; Space toggles it off.

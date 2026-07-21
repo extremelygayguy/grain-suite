@@ -3,6 +3,11 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QLineEdit>
+#include <QPushButton>
+#include <QDir>
 #include <QDesktopServices>
 #include <QDoubleSpinBox>
 #include <QDragEnterEvent>
@@ -50,6 +55,7 @@
 #include "io/image_io.h"
 #include "io/mem_reader.h"
 #include "io/pdf_io.h"
+#include "io/print_cups.h"
 #include "io/resample_reader.h"
 #include "screen/plane_writer.h"
 #include "tile/marks.h"
@@ -527,7 +533,7 @@ void settingsFromJson(const json& j, tile::PosterSpec& spec,
     spec.sheet.paperW = sh.value("paperW", 210.0);
     spec.sheet.paperH = sh.value("paperH", 297.0);
     spec.sheet.landscape = sh.value("landscape", false);
-    spec.sheet.hardwareMargin = sh.value("hardwareMargin", 4.23);
+    spec.sheet.hardwareMargin = sh.value("hardwareMargin", 4.32);
     // Legacy presets carried one uniform extra margin.
     const double legacy = sh.value("extraMargin", 0.0);
     spec.marginLeft = sh.value("marginLeft", legacy);
@@ -662,6 +668,10 @@ TileWindow::TileWindow() {
                   &TileWindow::exportPdf);
     tb->addAction(QStringLiteral("Export All…"), this,
                   &TileWindow::exportAllPdfs);
+    tb->addSeparator();
+    tb->addAction(QStringLiteral("Print…"),
+                  QKeySequence(QStringLiteral("Ctrl+P")), this,
+                  &TileWindow::printPoster);
     tb->addSeparator();
     tb->addWidget(new QLabel(QStringLiteral(" Zoom: ")));
     zoomBox_ = new QComboBox;
@@ -887,7 +897,7 @@ QWidget* TileWindow::buildControls() {
     sheetForm->addRow(QStringLiteral(""), landscape);
     sheetForm->addRow(QStringLiteral("Printer margin"),
                       dimensionRow(u, 0, 10, spec_.sheet.hardwareMargin,
-                                   4.23, [this](double mm) {
+                                   4.32, [this](double mm) {
                                        spec_.sheet.hardwareMargin = mm;
                                        specChanged();
                                    }));
@@ -1801,6 +1811,9 @@ void TileWindow::renderPreflight() {
                         if (pendingExport_ && resultCurrent()) {
                             pendingExport_ = false;
                             exportPdf();
+                        } else if (pendingPrint_ && resultCurrent()) {
+                            pendingPrint_ = false;
+                            printPoster();
                         } else if (!resultCurrent()) {
                             // Settings moved while rendering; go again.
                             if (autoPreflight_) renderDebounce_->start();
@@ -2012,6 +2025,123 @@ void TileWindow::exportAllPdfsTo(const QString& dir) {
             },
             Qt::QueuedConnection);
     }).detach();
+}
+
+// ------------------------------------------------------------------ print
+
+void TileWindow::printPoster() {
+    if (imagePath_.isEmpty() || !layoutValid_ || exporting_) return;
+    if (!resultCurrent()) { // render first, then re-enter
+        pendingPrint_ = true;
+        renderPreflight();
+        return;
+    }
+    const std::vector<PrinterInfo> printers = listPrinters();
+    if (printers.empty()) {
+        QMessageBox::warning(this, QStringLiteral("No printers"),
+                             QStringLiteral("No CUPS print queues found."));
+        return;
+    }
+
+    // Build the print dialog live from the selected queue's capabilities.
+    QDialog dlg(this);
+    dlg.setWindowTitle(QStringLiteral("Print Poster"));
+    auto* form = new QFormLayout(&dlg);
+
+    auto* queueBox = new QComboBox;
+    for (const PrinterInfo& p : printers)
+        queueBox->addItem(QString::fromStdString(
+            p.name + (p.state.empty() ? "" : "  (" + p.state + ")")),
+            QString::fromStdString(p.name));
+    form->addRow(QStringLiteral("Printer"), queueBox);
+
+    auto* qualityBox = new QComboBox;
+    auto* mediaTypeBox = new QComboBox;
+    auto* sourceBox = new QComboBox;
+    form->addRow(QStringLiteral("Quality"), qualityBox);
+    form->addRow(QStringLiteral("Media type"), mediaTypeBox);
+    form->addRow(QStringLiteral("Source"), sourceBox);
+
+    auto* copies = new QSpinBox;
+    copies->setRange(1, 999);
+    form->addRow(QStringLiteral("Copies"), copies);
+
+    auto* sheetsEdit = new QLineEdit;
+    sheetsEdit->setPlaceholderText(
+        QStringLiteral("all sheets (or e.g. 1-3,5)"));
+    form->addRow(QStringLiteral("Sheets"), sheetsEdit);
+
+    auto* note = new QLabel(QStringLiteral(
+        "Sent at 1:1 (print-scaling=none) — the printed dots are exactly "
+        "the preflight."));
+    note->setWordWrap(true);
+    note->setStyleSheet(QStringLiteral("color: #8a8a8a; font-size: 11px;"));
+    form->addRow(note);
+
+    // Fill quality/type/source from the chosen queue.
+    const auto reloadCaps = [&](const QString& queue) {
+        const PrinterCaps caps = queryPrinterCaps(queue.toStdString());
+        const auto fill = [&caps](QComboBox* box, const char* key) {
+            box->clear();
+            if (const PrintOption* o = caps.find(key)) {
+                for (const std::string& c : o->choices)
+                    box->addItem(QString::fromStdString(c));
+                box->setCurrentText(QString::fromStdString(o->dflt));
+                box->setEnabled(o->choices.size() > 1);
+            } else {
+                box->setEnabled(false);
+            }
+        };
+        fill(qualityBox, "cupsPrintQuality");
+        fill(mediaTypeBox, "MediaType");
+        fill(sourceBox, "InputSlot");
+    };
+    reloadCaps(queueBox->currentData().toString());
+    connect(queueBox, &QComboBox::activated, &dlg, [&](int) {
+        reloadCaps(queueBox->currentData().toString());
+    });
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok |
+                                         QDialogButtonBox::Cancel);
+    buttons->button(QDialogButtonBox::Ok)->setText(QStringLiteral("Print"));
+    form->addRow(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    if (dlg.exec() != QDialog::Accepted) return;
+
+    // Export the pre-screened poster to a temp PDF, then submit it.
+    const QString tmp = QDir::tempPath() + QStringLiteral("/tilestudio_print.pdf");
+    if (!exportPdfTo(tmp)) return;
+
+    std::vector<std::pair<std::string, std::string>> opts;
+    opts.emplace_back("print-scaling", "none"); // 1:1, never resample
+    opts.emplace_back("ColorModel", "Gray");
+    if (qualityBox->isEnabled())
+        opts.emplace_back("cupsPrintQuality",
+                          qualityBox->currentText().toStdString());
+    if (mediaTypeBox->isEnabled())
+        opts.emplace_back("MediaType",
+                          mediaTypeBox->currentText().toStdString());
+    if (sourceBox->isEnabled())
+        opts.emplace_back("InputSlot", sourceBox->currentText().toStdString());
+    if (copies->value() > 1)
+        opts.emplace_back("copies", std::to_string(copies->value()));
+    const QString sheets = sheetsEdit->text().trimmed();
+    if (!sheets.isEmpty())
+        opts.emplace_back("page-ranges", sheets.toStdString());
+
+    const std::string queue = queueBox->currentData().toString().toStdString();
+    std::string msg;
+    const bool ok = submitPrintJob(queue, tmp.toStdString(), opts, msg);
+    if (ok)
+        statusBar()->showMessage(
+            QStringLiteral("Sent to %1 — %2")
+                .arg(QString::fromStdString(queue),
+                     QString::fromStdString(msg)),
+            8000);
+    else
+        QMessageBox::warning(this, QStringLiteral("Print failed"),
+                             QString::fromStdString(msg));
 }
 
 // ------------------------------------------------------------- drag & drop

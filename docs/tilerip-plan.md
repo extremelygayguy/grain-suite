@@ -22,9 +22,23 @@ submission) serves that one goal.
 Status: stages 1+2 and the GUI are **built** (2026-07-20): `src/tile/`,
 `src/screen/`, `src/io/resample_reader.*`, `src/io/pdf_io.*`, `tilerip`
 CLI, Tile Studio GUI (`src/tilegui/`, shared design system in
-`src/gui/style_kit.*`), tests in `tests/tile_tests.cpp`. Stage 3 (print
-submission, capability probe, calibration profiles) is deliberately not
-built yet — pending the physical validation experiment in §1.
+`src/gui/style_kit.*`), tests in `tests/tile_tests.cpp`.
+
+**Stage 3 partially built (2026-07-21) — direct print submission.** §1
+validated on real hardware: printed to the HL-L2350DW over driverless
+IPP-over-USB; the pixel-grid target confirmed 1:1 pixel delivery (dot
+ladder discriminates 1/2/4/9px cleanly; isolated 1px drops out, 2×2
+reliable → **min dot ≈ 2px**), so `print-scaling=none` + pre-screened
+pages = pixel-perfect. Printer reports **600dpi** max (driverless) and
+**4.32mm** hardware margin (now the default). Submission path built:
+`src/io/print_cups.*` (list queues, read live `lpoptions -l` caps,
+`lp`-submit with forced `print-scaling=none`); `tilerip --print/--printers/
+--print-caps/--quality/--media-type/--source/--copies`; Tile Studio
+**Print…** dialog (⌘P) populated live from the queue's own option set.
+Still to do: PWG-raster `black_1` path (the printer accepts native 1-bit —
+even more direct than PDF), and measured tone calibration (ColorMunki via
+ArgyllCMS spot-reads; the screener's transfer LUT is the target — user
+will likely use ChromIQ strip-read instead of hand spot-reads).
 
 **Scope decision (2026-07-20)**: grain-stack integration was removed from
 the RIP. TileRIP is a print utility: it consumes a *finished* image

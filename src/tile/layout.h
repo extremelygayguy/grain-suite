@@ -32,11 +32,11 @@ struct SheetSpec {
     double paperH = 297.0;
     bool landscape = false;
     // Unprintable border the engine physically cannot reach (Brother
-    // HL-L2xxx nominal 4.23mm; replace with the measured value from the
-    // printer profile). ABSOLUTE: this alone sets the maximum printable
+    // HL-L2xxx reports 4.32mm via IPP media-*-margin). ABSOLUTE: this
+    // alone sets the maximum printable
     // area, and the tiling geometry is built on it. User margins never
     // touch it — they inset the image inside it (see PosterSpec.margin*).
-    double hardwareMargin = 4.23;
+    double hardwareMargin = 4.32;
 
     double orientedW() const { return landscape ? paperH : paperW; }
     double orientedH() const { return landscape ? paperW : paperH; }

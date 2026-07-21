@@ -587,12 +587,12 @@ void testMarginsInsetImageNotSheets() {
     CHECK(a.sheetPxW == b.sheetPxW && a.sheetPxH == b.sheetPxH);
     CHECK(a.planeW == b.planeW && a.planeH == b.planeH);
     // Sheet printable size is paper minus the hardware border only.
-    CHECK_NEAR(pxToMm(b.sheetPxW, b.dpi), 210.0 - 2 * 4.23, 0.05);
-    CHECK_NEAR(pxToMm(b.sheetPxH, b.dpi), 297.0 - 2 * 4.23, 0.05);
+    CHECK_NEAR(pxToMm(b.sheetPxW, b.dpi), 210.0 - 2 * 4.32, 0.05);
+    CHECK_NEAR(pxToMm(b.sheetPxH, b.dpi), 297.0 - 2 * 4.32, 0.05);
     // Content always begins at the hardware margin — user margins are
     // inside the plane, not on the page origin.
-    CHECK_NEAR(b.contentOriginXmm, 4.23, 1e-9);
-    CHECK_NEAR(b.contentOriginYmm, 4.23, 1e-9);
+    CHECK_NEAR(b.contentOriginXmm, 4.32, 1e-9);
+    CHECK_NEAR(b.contentOriginYmm, 4.32, 1e-9);
 
     // The image is inset by the per-edge margins and stays inside them.
     const int64_t mL = std::llround(mmToPx(5, b.dpi));
