@@ -164,7 +164,15 @@ if(Qt6_FOUND)
     MACOSX_BUNDLE_BUNDLE_NAME "Tile Studio"
     MACOSX_BUNDLE_GUI_IDENTIFIER "com.graintexturegenerator.tilestudio"
     MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
-    MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}")
+    MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
+    # Custom plist: declares document types so Finder/Dock accept drops.
+    MACOSX_BUNDLE_INFO_PLIST
+      "${CMAKE_CURRENT_SOURCE_DIR}/resources/TileStudioInfo.plist.in")
+  find_package(Qt6 COMPONENTS Pdf QUIET)
+  if (Qt6Pdf_FOUND)
+    target_link_libraries(TileStudio PRIVATE Qt6::Pdf)
+    target_compile_definitions(TileStudio PRIVATE TILESTUDIO_HAS_QTPDF)
+  endif()
   target_link_libraries(TileStudio PRIVATE graincore Qt6::Widgets)
   message(STATUS "Qt6 found — building Grain Studio + Tile Studio GUIs")
 else()

@@ -15,9 +15,17 @@
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QMimeData>
+#include <QColorDialog>
+#include <QColorSpace>
+#include <QImageReader>
 #include <QPainter>
+#ifdef TILESTUDIO_HAS_QTPDF
+#include <QPdfDocument>
+#endif
 #include <QProgressBar>
 #include <QRandomGenerator>
+#include <QRegularExpression>
+#include <QSlider>
 #include <QScrollArea>
 #include <QSettings>
 #include <QSignalBlocker>
@@ -54,6 +62,176 @@ namespace {
 
 using nlohmann::json;
 
+// ---------------------------------------------------------------- units
+//
+// Physical dimensions are millimetres everywhere in the engine; the UI
+// converts at the edge. Fractional inches get a spinbox that displays
+// and parses "1 3/8" and snaps to sixteenths.
+
+enum class Unit { Mm, Cm, InchDecimal, FeetDecimal, InchFraction };
+constexpr int kUnitCount = 5;
+
+double mmToUnit(double mm, Unit u) {
+    switch (u) {
+    case Unit::Mm: return mm;
+    case Unit::Cm: return mm / 10.0;
+    case Unit::InchDecimal:
+    case Unit::InchFraction: return mm / 25.4;
+    case Unit::FeetDecimal: return mm / 304.8;
+    }
+    return mm;
+}
+
+double unitToMm(double v, Unit u) {
+    switch (u) {
+    case Unit::Mm: return v;
+    case Unit::Cm: return v * 10.0;
+    case Unit::InchDecimal:
+    case Unit::InchFraction: return v * 25.4;
+    case Unit::FeetDecimal: return v * 304.8;
+    }
+    return v;
+}
+
+QString unitSuffix(Unit u) {
+    switch (u) {
+    case Unit::Mm: return QStringLiteral(" mm");
+    case Unit::Cm: return QStringLiteral(" cm");
+    case Unit::InchDecimal:
+    case Unit::InchFraction: return QStringLiteral(" in");
+    case Unit::FeetDecimal: return QStringLiteral(" ft");
+    }
+    return {};
+}
+
+int unitDecimals(Unit u) {
+    switch (u) {
+    case Unit::Mm: return 1;
+    case Unit::Cm: return 2;
+    case Unit::InchDecimal: return 3;
+    case Unit::FeetDecimal: return 4;
+    case Unit::InchFraction: return 4; // internal; text is fractional
+    }
+    return 2;
+}
+
+// QDoubleSpinBox whose value is decimal inches but whose text is a
+// carpenter's fraction ("1 3/8"), snapped to sixteenths.
+class FractionSpinBox : public QDoubleSpinBox {
+public:
+    explicit FractionSpinBox(QWidget* parent = nullptr)
+        : QDoubleSpinBox(parent) {
+        setDecimals(4);
+        setSingleStep(1.0 / 16.0);
+        setSuffix(QStringLiteral(" in"));
+    }
+
+    QString textFromValue(double v) const override {
+        const int sixteenths =
+            static_cast<int>(std::round(std::abs(v) * 16.0));
+        const int whole = sixteenths / 16;
+        int num = sixteenths % 16, den = 16;
+        while (num != 0 && num % 2 == 0) {
+            num /= 2;
+            den /= 2;
+        }
+        QString s = v < 0 ? QStringLiteral("-") : QString();
+        if (num == 0) return s + QString::number(whole);
+        if (whole == 0) return s + QStringLiteral("%1/%2").arg(num).arg(den);
+        return s + QStringLiteral("%1 %2/%3").arg(whole).arg(num).arg(den);
+    }
+
+    double valueFromText(const QString& text) const override {
+        QString t = text;
+        t.remove(suffix());
+        t = t.trimmed();
+        static const QRegularExpression rx(QStringLiteral(
+            R"(^\s*(?:(\d+)\s+)?(\d+)\s*/\s*(\d+)\s*$)"));
+        const QRegularExpressionMatch m = rx.match(t);
+        if (m.hasMatch()) {
+            const double whole = m.captured(1).isEmpty()
+                                     ? 0.0
+                                     : m.captured(1).toDouble();
+            const double den = m.captured(3).toDouble();
+            return whole +
+                   (den > 0 ? m.captured(2).toDouble() / den : 0.0);
+        }
+        return t.toDouble(); // plain decimal entry still accepted
+    }
+
+    QValidator::State validate(QString&, int&) const override {
+        return QValidator::Acceptable; // parsed leniently on commit
+    }
+};
+
+// label + slider + unit-aware spinbox + reset, mirroring the style-kit
+// sliderRow but converting between display units and engine mm.
+QWidget* dimensionRow(Unit u, double minMm, double maxMm, double valueMm,
+                      double defMm,
+                      const std::function<void(double)>& onChangeMm) {
+    auto* host = new QWidget;
+    auto* lay = new QHBoxLayout(host);
+    lay->setContentsMargins(0, 0, 0, 0);
+    lay->setSpacing(4);
+    auto* slider = new QSlider(Qt::Horizontal);
+    slider->setRange(0, 1000);
+    QDoubleSpinBox* spin = u == Unit::InchFraction
+                               ? new FractionSpinBox
+                               : new QDoubleSpinBox;
+    const double minU = mmToUnit(minMm, u), maxU = mmToUnit(maxMm, u);
+    spin->setRange(minU, maxU);
+    if (u != Unit::InchFraction) {
+        spin->setDecimals(unitDecimals(u));
+        spin->setSingleStep(std::pow(0.1, unitDecimals(u)) * 10.0);
+        spin->setSuffix(unitSuffix(u));
+    }
+    spin->setValue(mmToUnit(valueMm, u));
+    const auto toSlider = [minU, maxU](double v) {
+        return static_cast<int>((v - minU) / (maxU - minU) * 1000.0 + 0.5);
+    };
+    slider->setValue(toSlider(spin->value()));
+    QObject::connect(slider, &QSlider::valueChanged, spin, [=](int s) {
+        double v = minU + (maxU - minU) * s / 1000.0;
+        if (u == Unit::InchFraction) v = std::round(v * 16.0) / 16.0;
+        if (std::abs(v - spin->value()) > 1e-9) spin->setValue(v);
+    });
+    QObject::connect(spin, &QDoubleSpinBox::valueChanged, slider,
+                     [=](double v) {
+                         QSignalBlocker block(slider);
+                         slider->setValue(toSlider(v));
+                         onChangeMm(unitToMm(v, u));
+                     });
+    auto* reset = new QToolButton;
+    reset->setText(QStringLiteral("↺"));
+    reset->setToolTip(QStringLiteral("Reset"));
+    reset->setAutoRaise(true);
+    QObject::connect(reset, &QToolButton::clicked, spin, [spin, defMm, u] {
+        spin->setValue(mmToUnit(defMm, u));
+    });
+    lay->addWidget(slider, 1);
+    lay->addWidget(spin);
+    lay->addWidget(reset);
+    return host;
+}
+
+// Unit-aware plain spinbox (no slider) for larger dimensions.
+QDoubleSpinBox* dimensionSpin(Unit u, double minMm, double maxMm,
+                              double valueMm,
+                              const std::function<void(double)>& onChangeMm) {
+    QDoubleSpinBox* spin = u == Unit::InchFraction
+                               ? new FractionSpinBox
+                               : new QDoubleSpinBox;
+    spin->setRange(mmToUnit(minMm, u), mmToUnit(maxMm, u));
+    if (u != Unit::InchFraction) {
+        spin->setDecimals(unitDecimals(u));
+        spin->setSuffix(unitSuffix(u));
+    }
+    spin->setValue(mmToUnit(valueMm, u));
+    QObject::connect(spin, &QDoubleSpinBox::valueChanged, spin,
+                     [u, onChangeMm](double v) { onChangeMm(unitToMm(v, u)); });
+    return spin;
+}
+
 // SCREEN combo order <-> engine type (gray mode is the last combo entry).
 // Pink/brown/value noise are parked for now: the engine and tests keep
 // them alive, but they are not exposed here or in the CLI.
@@ -72,10 +250,87 @@ int screenIndexFor(screen::ScreenType t, bool grayMode) {
     return 0;
 }
 
+// Formats the engine streams natively vs. ones imported through Qt (HEIC
+// via the OS codecs, PDF pages rasterized via QtPdf). Qt imports decode
+// once into the in-memory 16-bit cache; renders then read the cache
+// through MemReader exactly like camera RAW does.
+bool isQtImportFormat(const QString& ext) {
+    return ext == QStringLiteral("heic") || ext == QStringLiteral("heif")
+#ifdef TILESTUDIO_HAS_QTPDF
+           || ext == QStringLiteral("pdf")
+#endif
+        ;
+}
+
 bool isImageFile(const QString& p) {
     const QString ext = QFileInfo(p).suffix().toLower();
     return ext == "tif" || ext == "tiff" || ext == "png" || ext == "jpg" ||
-           ext == "jpeg" || isRawExtension(ext.toStdString());
+           ext == "jpeg" || isQtImportFormat(ext) ||
+           isRawExtension(ext.toStdString());
+}
+
+std::shared_ptr<std::vector<uint16_t>> decodeViaQt(const QString& path,
+                                                   ImageInfo& info) {
+    QImage img;
+    const QString ext = QFileInfo(path).suffix().toLower();
+#ifdef TILESTUDIO_HAS_QTPDF
+    if (ext == QStringLiteral("pdf")) {
+        QPdfDocument doc;
+        if (doc.load(path) != QPdfDocument::Error::None ||
+            doc.pageCount() < 1)
+            throw std::runtime_error("cannot open PDF");
+        // Rasterize page 1 at 600 dpi, capped at ~250 MP.
+        const QSizeF pts = doc.pagePointSize(0);
+        double scale = 600.0 / 72.0;
+        const double mp = pts.width() * pts.height() * scale * scale;
+        if (mp > 250e6) scale *= std::sqrt(250e6 / mp);
+        const QSize px(std::max(1, static_cast<int>(pts.width() * scale)),
+                       std::max(1, static_cast<int>(pts.height() * scale)));
+        const QImage page = doc.render(0, px);
+        if (page.isNull()) throw std::runtime_error("PDF render failed");
+        img = QImage(page.size(), QImage::Format_RGB32);
+        img.fill(Qt::white); // PDFs can be transparent; paper is white
+        QPainter p(&img);
+        p.drawImage(0, 0, page);
+    } else
+#endif
+    {
+        QImageReader r(path);
+        r.setAutoTransform(true); // honor EXIF orientation
+        img = r.read();
+        if (img.isNull())
+            throw std::runtime_error(
+                (QStringLiteral("cannot decode %1: %2")
+                     .arg(path, r.errorString()))
+                    .toStdString());
+    }
+    // Carry the embedded profile (HEICs are often Display P3) into the
+    // gray conversion.
+    const QByteArray icc = img.colorSpace().iccProfile();
+    img.convertTo(QImage::Format_RGBX64);
+    if (img.isNull()) throw std::runtime_error("image conversion failed");
+
+    info = ImageInfo{};
+    info.width = img.width();
+    info.height = img.height();
+    info.channels = 3;
+    info.bitDepth = 16;
+    info.icc.assign(icc.begin(), icc.end());
+    auto cache = std::make_shared<std::vector<uint16_t>>(
+        static_cast<size_t>(info.width) * info.height * 3);
+    for (int64_t y = 0; y < info.height; ++y) {
+        const quint16* src =
+            reinterpret_cast<const quint16*>(img.constScanLine(
+                static_cast<int>(y)));
+        uint16_t* dst =
+            cache->data() + static_cast<size_t>(y) * info.width * 3;
+        for (int64_t x = 0; x < info.width; ++x) {
+            dst[x * 3] = src[x * 4];
+            dst[x * 3 + 1] = src[x * 4 + 1];
+            dst[x * 3 + 2] = src[x * 4 + 2];
+        }
+    }
+    return cache;
 }
 
 QStringList droppedFiles(const QMimeData* mime) {
@@ -173,7 +428,8 @@ void writePosterPdf(const tile::PosterLayout& lo,
         PdfImagePage page;
         page.pageWmm = lo.paperWmm;
         page.pageHmm = lo.paperHmm;
-        page.imgXmm = page.imgYmm = lo.contentOriginMm;
+        page.imgXmm = lo.contentOriginXmm;
+        page.imgYmm = lo.contentOriginYmm;
         page.imgWmm = tile::pxToMm(static_cast<double>(lo.sheetPxW), lo.dpi);
         page.imgHmm = tile::pxToMm(static_cast<double>(lo.sheetPxH), lo.dpi);
         page.w = lo.sheetPxW;
@@ -221,7 +477,10 @@ json settingsToJson(const tile::PosterSpec& spec,
                   {"paperH", spec.sheet.paperH},
                   {"landscape", spec.sheet.landscape},
                   {"hardwareMargin", spec.sheet.hardwareMargin},
-                  {"extraMargin", spec.sheet.extraMargin}};
+                  {"marginLeft", spec.marginLeft},
+                  {"marginRight", spec.marginRight},
+                  {"marginTop", spec.marginTop},
+                  {"marginBottom", spec.marginBottom}};
     j["poster"] = {{"mode", static_cast<int>(spec.mode)},
                    {"gridCols", spec.gridCols},
                    {"gridRows", spec.gridRows},
@@ -229,7 +488,6 @@ json settingsToJson(const tile::PosterSpec& spec,
                    {"targetH", spec.targetH},
                    {"scale", spec.scale},
                    {"overlap", spec.overlap},
-                   {"outerMargin", spec.outerMargin},
                    {"order", static_cast<int>(spec.order)},
                    {"dpi", spec.dpi},
                    {"trimMarks", spec.trimMarks},
@@ -270,7 +528,12 @@ void settingsFromJson(const json& j, tile::PosterSpec& spec,
     spec.sheet.paperH = sh.value("paperH", 297.0);
     spec.sheet.landscape = sh.value("landscape", false);
     spec.sheet.hardwareMargin = sh.value("hardwareMargin", 4.23);
-    spec.sheet.extraMargin = sh.value("extraMargin", 0.0);
+    // Legacy presets carried one uniform extra margin.
+    const double legacy = sh.value("extraMargin", 0.0);
+    spec.marginLeft = sh.value("marginLeft", legacy);
+    spec.marginRight = sh.value("marginRight", legacy);
+    spec.marginTop = sh.value("marginTop", legacy);
+    spec.marginBottom = sh.value("marginBottom", legacy);
     const json& po = j.at("poster");
     spec.mode = static_cast<tile::SizeMode>(po.value("mode", 0));
     spec.gridCols = po.value("gridCols", 2);
@@ -279,7 +542,6 @@ void settingsFromJson(const json& j, tile::PosterSpec& spec,
     spec.targetH = po.value("targetH", 600.0);
     spec.scale = po.value("scale", 1.0);
     spec.overlap = po.value("overlap", 10.0);
-    spec.outerMargin = po.value("outerMargin", 0.0);
     spec.order = static_cast<tile::SheetOrder>(po.value("order", 0));
     spec.dpi = po.value("dpi", 600);
     spec.trimMarks = po.value("trimMarks", true);
@@ -460,6 +722,36 @@ TileWindow::TileWindow() {
     connect(overlayAct, &QAction::toggled, this,
             [this](bool on) { viewport_->setOverlayVisible(on); });
 
+    auto* printableAct =
+        viewMenu->addAction(QStringLiteral("Show Printable Area Border"));
+    printableAct->setCheckable(true);
+    printableAct->setChecked(
+        QSettings().value(QStringLiteral("showPrintable"), true).toBool());
+    printableAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+B")));
+    printableAct->setToolTip(QStringLiteral(
+        "Outline the maximum printable area (paper minus the printer's "
+        "fixed hardware margin)."));
+    viewport_->setPrintableBorderVisible(printableAct->isChecked());
+    connect(printableAct, &QAction::toggled, this, [this](bool on) {
+        QSettings().setValue(QStringLiteral("showPrintable"), on);
+        viewport_->setPrintableBorderVisible(on);
+    });
+    // Guide/border color, default the design-kit amber.
+    const QString savedColor =
+        QSettings()
+            .value(QStringLiteral("guideColor"), QStringLiteral("#e8a33d"))
+            .toString();
+    viewport_->setGuideColor(QColor(savedColor));
+    viewMenu->addAction(QStringLiteral("Guide Color…"), this, [this] {
+        const QColor c = QColorDialog::getColor(
+            viewport_->guideColor(), this,
+            QStringLiteral("Printable Border & Guide Color"));
+        if (c.isValid()) {
+            QSettings().setValue(QStringLiteral("guideColor"), c.name());
+            viewport_->setGuideColor(c);
+        }
+    });
+
     auto* settingsMenu = menuBar()->addMenu(QStringLiteral("Settings"));
     auto* openAfter =
         settingsMenu->addAction(QStringLiteral("Open PDF after export"));
@@ -522,9 +814,32 @@ QWidget* TileWindow::buildControls() {
     auto* lay = new QVBoxLayout(host);
     lay->setContentsMargins(10, 4, 10, 10);
 
+    // Display units: every physical control below renders in this unit
+    // (the engine stays mm). Changing it rebuilds the panel — deferred,
+    // because rebuilding synchronously would delete the emitting combo
+    // inside its own signal.
+    unit_ = std::clamp(
+        QSettings().value(QStringLiteral("units"), 0).toInt(), 0,
+        kUnitCount - 1);
+    const Unit u = static_cast<Unit>(unit_);
+
     // --- SHEET ---
     auto* sheetBox = new QGroupBox(QStringLiteral("SHEET"));
     auto* sheetForm = new QFormLayout(sheetBox);
+    auto* unitsBox = new QComboBox;
+    unitsBox->addItems({QStringLiteral("Millimetres"),
+                        QStringLiteral("Centimetres"),
+                        QStringLiteral("Inches (decimal)"),
+                        QStringLiteral("Feet (decimal)"),
+                        QStringLiteral("Inches (fractional)")});
+    unitsBox->setCurrentIndex(unit_);
+    connect(unitsBox, &QComboBox::activated, this, [this](int i) {
+        QSettings().setValue(QStringLiteral("units"), i);
+        unit_ = i;
+        QTimer::singleShot(0, this, [this] { rebuildControls(); });
+    });
+    sheetForm->addRow(QStringLiteral("Units"), unitsBox);
+
     paperBox_ = new QComboBox;
     paperBox_->addItems({QStringLiteral("A4"), QStringLiteral("Letter"),
                          QStringLiteral("Custom")});
@@ -534,36 +849,34 @@ QWidget* TileWindow::buildControls() {
         spec_.sheet.paperW == 215.9 && spec_.sheet.paperH == 279.4;
     paperBox_->setCurrentIndex(isA4 ? 0 : isLetter ? 1 : 2);
     sheetForm->addRow(QStringLiteral("Paper"), paperBox_);
-    paperW_ = new QDoubleSpinBox;
-    paperW_->setRange(50, 500);
-    paperW_->setValue(spec_.sheet.paperW);
-    paperW_->setSuffix(QStringLiteral(" mm"));
+    paperW_ = dimensionSpin(u, 50, 1000, spec_.sheet.paperW,
+                            [this](double mm) {
+                                spec_.sheet.paperW = mm;
+                                specChanged();
+                            });
     paperW_->setEnabled(!isA4 && !isLetter);
-    paperH_ = new QDoubleSpinBox;
-    paperH_->setRange(50, 500);
-    paperH_->setValue(spec_.sheet.paperH);
-    paperH_->setSuffix(QStringLiteral(" mm"));
+    paperH_ = dimensionSpin(u, 50, 1000, spec_.sheet.paperH,
+                            [this](double mm) {
+                                spec_.sheet.paperH = mm;
+                                specChanged();
+                            });
     paperH_->setEnabled(!isA4 && !isLetter);
     sheetForm->addRow(QStringLiteral("Width"), paperW_);
     sheetForm->addRow(QStringLiteral("Height"), paperH_);
-    connect(paperBox_, &QComboBox::activated, this, [this](int i) {
+    connect(paperBox_, &QComboBox::activated, this, [this, u](int i) {
         const bool custom = i == 2;
         paperW_->setEnabled(custom);
         paperH_->setEnabled(custom);
-        const QSignalBlocker bw(paperW_), bh(paperH_);
-        if (i == 0) { paperW_->setValue(210); paperH_->setValue(297); }
-        if (i == 1) { paperW_->setValue(215.9); paperH_->setValue(279.4); }
-        spec_.sheet.paperW = paperW_->value();
-        spec_.sheet.paperH = paperH_->value();
-        specChanged();
+        // Setting the spins fires their mm-callbacks, which update spec_.
+        if (i == 0) {
+            paperW_->setValue(mmToUnit(210, u));
+            paperH_->setValue(mmToUnit(297, u));
+        }
+        if (i == 1) {
+            paperW_->setValue(mmToUnit(215.9, u));
+            paperH_->setValue(mmToUnit(279.4, u));
+        }
     });
-    const auto paperEdited = [this](double) {
-        spec_.sheet.paperW = paperW_->value();
-        spec_.sheet.paperH = paperH_->value();
-        specChanged();
-    };
-    connect(paperW_, &QDoubleSpinBox::valueChanged, this, paperEdited);
-    connect(paperH_, &QDoubleSpinBox::valueChanged, this, paperEdited);
 
     auto* landscape = new QCheckBox(QStringLiteral("Landscape"));
     landscape->setChecked(spec_.sheet.landscape);
@@ -573,18 +886,31 @@ QWidget* TileWindow::buildControls() {
     });
     sheetForm->addRow(QStringLiteral(""), landscape);
     sheetForm->addRow(QStringLiteral("Printer margin"),
-                      sliderRow(0, 10, 2, spec_.sheet.hardwareMargin, 4.23,
-                                [this](double v) {
-                                    spec_.sheet.hardwareMargin = v;
-                                    specChanged();
-                                }));
-    sheetForm->addRow(QStringLiteral("Extra margin"),
-                      sliderRow(0, 30, 1, spec_.sheet.extraMargin, 0,
-                                [this](double v) {
-                                    spec_.sheet.extraMargin = v;
-                                    specChanged();
-                                }));
+                      dimensionRow(u, 0, 10, spec_.sheet.hardwareMargin,
+                                   4.23, [this](double mm) {
+                                       spec_.sheet.hardwareMargin = mm;
+                                       specChanged();
+                                   }));
     lay->addWidget(sheetBox);
+
+    // --- MARGINS (per edge, added inside the printer's border) ---
+    auto* marginBox = new QGroupBox(QStringLiteral("MARGINS"));
+    auto* marginForm = new QFormLayout(marginBox);
+    const auto marginRow = [this, u](double* field) {
+        return dimensionRow(u, 0, 50, *field, 0, [this, field](double mm) {
+            *field = mm;
+            specChanged();
+        });
+    };
+    marginForm->addRow(QStringLiteral("Left"),
+                       marginRow(&spec_.marginLeft));
+    marginForm->addRow(QStringLiteral("Right"),
+                       marginRow(&spec_.marginRight));
+    marginForm->addRow(QStringLiteral("Top"),
+                       marginRow(&spec_.marginTop));
+    marginForm->addRow(QStringLiteral("Bottom"),
+                       marginRow(&spec_.marginBottom));
+    lay->addWidget(marginBox);
 
     // --- POSTER ---
     auto* posterBox = new QGroupBox(QStringLiteral("POSTER"));
@@ -619,20 +945,18 @@ QWidget* TileWindow::buildControls() {
         auto* page = new QWidget;
         auto* f = new QFormLayout(page);
         f->setContentsMargins(0, 0, 0, 0);
-        auto* w = new QDoubleSpinBox;
-        w->setRange(50, 5000);
-        w->setValue(spec_.targetW);
-        w->setSuffix(QStringLiteral(" mm"));
-        auto* h = new QDoubleSpinBox;
-        h->setRange(50, 5000);
-        h->setValue(spec_.targetH);
-        h->setSuffix(QStringLiteral(" mm"));
-        connect(w, &QDoubleSpinBox::valueChanged, this,
-                [this](double v) { spec_.targetW = v; specChanged(); });
-        connect(h, &QDoubleSpinBox::valueChanged, this,
-                [this](double v) { spec_.targetH = v; specChanged(); });
-        f->addRow(QStringLiteral("Artwork width"), w);
-        f->addRow(QStringLiteral("Artwork height"), h);
+        f->addRow(QStringLiteral("Artwork width"),
+                  dimensionSpin(u, 50, 5000, spec_.targetW,
+                                [this](double mm) {
+                                    spec_.targetW = mm;
+                                    specChanged();
+                                }));
+        f->addRow(QStringLiteral("Artwork height"),
+                  dimensionSpin(u, 50, 5000, spec_.targetH,
+                                [this](double mm) {
+                                    spec_.targetH = mm;
+                                    specChanged();
+                                }));
         modeStack_->addWidget(page);
     }
     { // scale page
@@ -656,16 +980,12 @@ QWidget* TileWindow::buildControls() {
         specChanged();
     });
 
-    posterForm->addRow(
-        QStringLiteral("Overlap"),
-        sliderRow(0, 30, 1, spec_.overlap, 10,
-                  [this](double v) { spec_.overlap = v; specChanged(); }));
-    posterForm->addRow(QStringLiteral("Outer margin"),
-                       sliderRow(0, 50, 1, spec_.outerMargin, 0,
-                                 [this](double v) {
-                                     spec_.outerMargin = v;
-                                     specChanged();
-                                 }));
+    posterForm->addRow(QStringLiteral("Overlap"),
+                       dimensionRow(u, 0, 30, spec_.overlap, 10,
+                                    [this](double mm) {
+                                        spec_.overlap = mm;
+                                        specChanged();
+                                    }));
     auto* orderBox = new QComboBox;
     orderBox->addItems({QStringLiteral("Rows first"),
                         QStringLiteral("Columns first"),
@@ -707,31 +1027,13 @@ QWidget* TileWindow::buildControls() {
     lay->addWidget(posterBox);
 
     // --- COLOR (source -> gray working space) ---
+    // Rendering intent + BPC are parked: measured no-ops for matrix-
+    // profile sources (sRGB/P3/camera — i.e. everything), since LCMS
+    // falls back to relative colorimetric and both black points are 0.
+    // The engine still takes them (GraySpace) if LUT-profile sources
+    // ever matter.
     auto* colorBox = new QGroupBox(QStringLiteral("COLOR → GRAY"));
     auto* colorForm = new QFormLayout(colorBox);
-    auto* intentBox = new QComboBox;
-    intentBox->addItems({QStringLiteral("Perceptual"),
-                         QStringLiteral("Relative colorimetric"),
-                         QStringLiteral("Saturation"),
-                         QStringLiteral("Absolute colorimetric")});
-    intentBox->setCurrentIndex(std::clamp(gs_.intent, 0, 3));
-    intentBox->setToolTip(
-        QStringLiteral("Rendering intent for the ICC conversion into the "
-                       "gray working space. Matrix profiles (sRGB) treat "
-                       "perceptual as colorimetric; LUT profiles honor all "
-                       "four."));
-    connect(intentBox, &QComboBox::activated, this, [this](int i) {
-        gs_.intent = i;
-        specChanged();
-    });
-    colorForm->addRow(QStringLiteral("Intent"), intentBox);
-    auto* bpc = new QCheckBox(QStringLiteral("Black point compensation"));
-    bpc->setChecked(gs_.blackPointComp);
-    connect(bpc, &QCheckBox::toggled, this, [this](bool on) {
-        gs_.blackPointComp = on;
-        specChanged();
-    });
-    colorForm->addRow(QStringLiteral(""), bpc);
     auto* gammaBox = new QComboBox;
     gammaBox->addItems({QStringLiteral("Gray Gamma 1.0 (linear)"),
                         QStringLiteral("Gray Gamma 1.8"),
@@ -748,6 +1050,15 @@ QWidget* TileWindow::buildControls() {
         specChanged();
     });
     colorForm->addRow(QStringLiteral("Working space"), gammaBox);
+    auto* colorHint = new QLabel(QStringLiteral(
+        "The encoding tone tools and the 8-bit quantize work in. Tagged "
+        "and color sources convert appearance-preserving (the print does "
+        "not change); untagged grayscale files are READ as this gamma, so "
+        "for them it changes tone directly."));
+    colorHint->setWordWrap(true);
+    colorHint->setStyleSheet(
+        QStringLiteral("color: #8a8a8a; font-size: 11px;"));
+    colorForm->addRow(colorHint);
     lay->addWidget(colorBox);
 
     // --- TONE (16-bit adjustments before the 8-bit screen quantize) ---
@@ -1096,8 +1407,9 @@ void TileWindow::resetToEmpty() {
 void TileWindow::openImages() {
     const QStringList paths = QFileDialog::getOpenFileNames(
         this, QStringLiteral("Open Images"), QString(),
-        QStringLiteral("Images (*.tif *.tiff *.png *.jpg *.jpeg *.dng *.nef "
-                       "*.cr2 *.cr3 *.arw *.raf *.orf *.rw2)"));
+        QStringLiteral("Images (*.tif *.tiff *.png *.jpg *.jpeg *.heic "
+                       "*.heif *.pdf *.dng *.nef *.cr2 *.cr3 *.arw *.raf "
+                       "*.orf *.rw2)"));
     for (const QString& p : paths) openImagePath(p);
 }
 
@@ -1112,7 +1424,14 @@ bool TileWindow::openImagePath(const QString& path) {
     ImageInfo cacheInfo;
     int64_t srcW = 0, srcH = 0;
     try {
-        auto reader = openReader(path.toStdString());
+        const QString extIn = QFileInfo(path).suffix().toLower();
+        std::unique_ptr<ImageReader> reader;
+        if (isQtImportFormat(extIn)) {
+            cache = decodeViaQt(path, cacheInfo);
+            reader = std::make_unique<MemReader>(cache, cacheInfo);
+        } else {
+            reader = openReader(path.toStdString());
+        }
         const ImageInfo& info = reader->info();
         srcW = info.width;
         srcH = info.height;
@@ -1128,7 +1447,7 @@ bool TileWindow::openImagePath(const QString& path) {
         const size_t samples = static_cast<size_t>(info.width) *
                                info.height * info.channels;
         const bool cacheSource =
-            isRawExtension(ext.toStdString()) &&
+            !cache && isRawExtension(ext.toStdString()) &&
             samples * sizeof(uint16_t) <= (3UL << 30) / 2; // ~1.5 GB cap
         if (cacheSource)
             cache = std::make_shared<std::vector<uint16_t>>(samples);
@@ -1143,7 +1462,7 @@ bool TileWindow::openImagePath(const QString& path) {
         const size_t rowN = static_cast<size_t>(info.width) * info.channels;
         for (int64_t y = 0, ty = 0; y < info.height; ++y) {
             reader->readRows(1, row.data());
-            if (cache) {
+            if (cacheSource) { // Qt imports arrive with the cache filled
                 uint16_t* c = cache->data() + static_cast<size_t>(y) * rowN;
                 for (size_t i = 0; i < rowN; ++i)
                     c[i] = static_cast<uint16_t>(

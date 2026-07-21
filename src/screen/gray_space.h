@@ -23,8 +23,11 @@ namespace grain::screen {
 struct GraySpace {
     double gamma = 2.2;
     // Little CMS intent codes: 0 perceptual, 1 relative colorimetric,
-    // 2 saturation, 3 absolute colorimetric. Matrix profiles (sRGB) fall
-    // back to colorimetric internally; LUT profiles honor all four.
+    // 2 saturation, 3 absolute colorimetric. PARKED (not exposed in the
+    // CLI or Tile Studio): measured as exact no-ops for matrix-profile
+    // sources — sRGB/P3/camera profiles all fall back to colorimetric,
+    // and black points are 0 on both sides, so BPC has nothing to do.
+    // Kept for the day a LUT-profile source matters.
     int intent = 1;
     bool blackPointComp = true;
 };

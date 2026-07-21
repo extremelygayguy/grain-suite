@@ -39,20 +39,19 @@ Sheet:
   --sheet A4|letter|WxH paper size (default A4; WxH in mm)
   --landscape           rotate the sheet
   --hw-margin MM        printer's unprintable border (default 4.23)
-  --margin MM           extra margin inside the printable area (default 0)
+  --margin MM           extra margin, all four edges (default 0)
+  --margins L,R,T,B     extra margins per edge, mm
 
 Poster:
   --overlap MM          interior-edge overlap (default 10)
-  --outer-margin MM     border of the assembled poster (default 0)
   --order row|column|serpentine   page output order (default row)
   --no-trim --no-reg --no-labels  suppress individual marks
   --dpi N               device resolution (default 600)
 
 Color (everything downstream is the gray working space):
-  --gray-gamma G        working-space gray gamma (default 2.2)
-  --intent perceptual|relative|saturation|absolute   rendering intent for
-                        the ICC conversion to gray (default relative)
-  --no-bpc              disable black point compensation
+  --gray-gamma G        working-space gray gamma (default 2.2). Tagged and
+                        color sources convert appearance-preserving;
+                        untagged grayscale files are READ as this gamma.
 
 Tone (adjusted in 16-bit float, then quantized to 8-bit for screening):
   --levels IB,IW,G,OB,OW  Photoshop-style levels: input black/white and
@@ -138,9 +137,21 @@ Args parseArgs(int argc, char** argv) {
             }
         } else if (k == "--landscape") a.spec.sheet.landscape = true;
         else if (k == "--hw-margin") a.spec.sheet.hardwareMargin = std::stod(need());
-        else if (k == "--margin") a.spec.sheet.extraMargin = std::stod(need());
+        else if (k == "--margin") {
+            const double m = std::stod(need());
+            a.spec.marginLeft = a.spec.marginRight = m;
+            a.spec.marginTop = a.spec.marginBottom = m;
+        } else if (k == "--margins") {
+            const std::string v = need();
+            double l, r, t, b;
+            if (std::sscanf(v.c_str(), "%lf,%lf,%lf,%lf", &l, &r, &t, &b) != 4)
+                throw std::runtime_error("--margins wants L,R,T,B in mm");
+            a.spec.marginLeft = l;
+            a.spec.marginRight = r;
+            a.spec.marginTop = t;
+            a.spec.marginBottom = b;
+        }
         else if (k == "--overlap") a.spec.overlap = std::stod(need());
-        else if (k == "--outer-margin") a.spec.outerMargin = std::stod(need());
         else if (k == "--order") {
             const std::string v = need();
             a.spec.order = v == "column" ? tile::SheetOrder::ColumnMajor
@@ -160,13 +171,6 @@ Args parseArgs(int argc, char** argv) {
             else if (v == "threshold") a.sp.type = screen::ScreenType::Threshold;
             else throw std::runtime_error("unknown screen: " + v);
         } else if (k == "--gray-gamma") a.gs.gamma = std::stod(need());
-        else if (k == "--intent") {
-            const std::string v = need();
-            a.gs.intent = v == "perceptual" ? 0
-                          : v == "saturation" ? 2
-                          : v == "absolute" ? 3
-                                            : 1;
-        } else if (k == "--no-bpc") a.gs.blackPointComp = false;
         else if (k == "--levels") {
             const std::string v = need();
             float ib, iw, g, ob, ow;
@@ -302,8 +306,8 @@ void addSheetPages(PdfWriter& pdf, const tile::PosterLayout& lo,
         PdfImagePage page;
         page.pageWmm = lo.paperWmm;
         page.pageHmm = lo.paperHmm;
-        page.imgXmm = lo.contentOriginMm;
-        page.imgYmm = lo.contentOriginMm;
+        page.imgXmm = lo.contentOriginXmm;
+        page.imgYmm = lo.contentOriginYmm;
         page.imgWmm = tile::pxToMm(static_cast<double>(lo.sheetPxW), lo.dpi);
         page.imgHmm = tile::pxToMm(static_cast<double>(lo.sheetPxH), lo.dpi);
         page.w = lo.sheetPxW;
@@ -500,7 +504,8 @@ int runTarget(const Args& a) {
     PdfImagePage page;
     page.pageWmm = lo.paperWmm;
     page.pageHmm = lo.paperHmm;
-    page.imgXmm = page.imgYmm = lo.contentOriginMm;
+    page.imgXmm = lo.contentOriginXmm;
+    page.imgYmm = lo.contentOriginYmm;
     page.imgWmm = tile::pxToMm(static_cast<double>(lo.sheetPxW), lo.dpi);
     page.imgHmm = tile::pxToMm(static_cast<double>(lo.sheetPxH), lo.dpi);
     page.data = bits.bits.data();

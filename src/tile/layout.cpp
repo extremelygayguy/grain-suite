@@ -51,25 +51,38 @@ PosterLayout solveLayout(const PosterSpec& spec, int64_t srcW, int64_t srcH) {
         throw std::runtime_error("printable area under 20mm — check margins");
     if (spec.overlap < 0)
         throw std::runtime_error("overlap must be >= 0");
-    if (spec.outerMargin < 0)
-        throw std::runtime_error("outer margin must be >= 0");
+    if (spec.marginLeft < 0 || spec.marginRight < 0 || spec.marginTop < 0 ||
+        spec.marginBottom < 0)
+        throw std::runtime_error("margins must be >= 0");
 
     PosterLayout lo;
     lo.dpi = spec.dpi;
     lo.paperWmm = sh.orientedW();
     lo.paperHmm = sh.orientedH();
-    lo.contentOriginMm = sh.hardwareMargin + sh.extraMargin;
+    // The printed content fills the whole printable area of every sheet;
+    // it always begins at the hardware margin. User margins live inside
+    // the poster plane (they inset the artwork, below), never here.
+    lo.contentOriginXmm = sh.hardwareMargin;
+    lo.contentOriginYmm = sh.hardwareMargin;
 
-    // The single mm -> px snap: sheet printable size and overlap.
+    // The single mm -> px snap: sheet printable size and overlap. The
+    // sheet printable size depends only on paper and the hardware margin,
+    // so the tiling never shifts when user margins change.
     const int64_t p = snapPx(sh.printableW(), spec.dpi);
     const int64_t q = snapPx(sh.printableH(), spec.dpi);
     const int64_t v = snapPx(spec.overlap, spec.dpi);
     if (v >= std::min(p, q))
         throw std::runtime_error("overlap must be smaller than the sheet");
     const int64_t sx = p - v, sy = q - v;
-    const int64_t outer = snapPx(spec.outerMargin, spec.dpi);
 
-    // Grid dimensions.
+    // User margins in plane pixels: the image's inset from the maximum
+    // printable area, per edge.
+    const int64_t mL = snapPx(spec.marginLeft, spec.dpi);
+    const int64_t mR = snapPx(spec.marginRight, spec.dpi);
+    const int64_t mT = snapPx(spec.marginTop, spec.dpi);
+    const int64_t mB = snapPx(spec.marginBottom, spec.dpi);
+
+    // Grid dimensions. Size/Scale must cover the artwork plus its margins.
     int cols = 0, rows = 0;
     switch (spec.mode) {
     case SizeMode::Grid:
@@ -81,8 +94,8 @@ PosterLayout solveLayout(const PosterSpec& spec, int64_t srcW, int64_t srcH) {
     case SizeMode::Size: {
         if (spec.targetW <= 0 || spec.targetH <= 0)
             throw std::runtime_error("size mode needs a target W x H");
-        const int64_t tw = snapPx(spec.targetW, spec.dpi) + 2 * outer;
-        const int64_t th = snapPx(spec.targetH, spec.dpi) + 2 * outer;
+        const int64_t tw = snapPx(spec.targetW, spec.dpi) + mL + mR;
+        const int64_t th = snapPx(spec.targetH, spec.dpi) + mT + mB;
         cols = sheetsToCover(tw, p, sx);
         rows = sheetsToCover(th, q, sy);
         break;
@@ -91,9 +104,9 @@ PosterLayout solveLayout(const PosterSpec& spec, int64_t srcW, int64_t srcH) {
         if (spec.scale <= 0)
             throw std::runtime_error("scale must be > 0");
         const int64_t tw =
-            static_cast<int64_t>(std::llround(srcW * spec.scale)) + 2 * outer;
+            static_cast<int64_t>(std::llround(srcW * spec.scale)) + mL + mR;
         const int64_t th =
-            static_cast<int64_t>(std::llround(srcH * spec.scale)) + 2 * outer;
+            static_cast<int64_t>(std::llround(srcH * spec.scale)) + mT + mB;
         cols = sheetsToCover(tw, p, sx);
         rows = sheetsToCover(th, q, sy);
         break;
@@ -110,11 +123,12 @@ PosterLayout solveLayout(const PosterSpec& spec, int64_t srcW, int64_t srcH) {
     lo.planeW = (cols - 1) * sx + p;
     lo.planeH = (rows - 1) * sy + q;
 
-    // Artwork placement: keep the source aspect.
-    const int64_t availW = lo.planeW - 2 * outer;
-    const int64_t availH = lo.planeH - 2 * outer;
+    // Artwork placement: fit within the printable area inset by the user
+    // margins, keeping the source aspect, then center inside that box.
+    const int64_t availW = lo.planeW - mL - mR;
+    const int64_t availH = lo.planeH - mT - mB;
     if (availW <= 0 || availH <= 0)
-        throw std::runtime_error("outer margin leaves no room for the image");
+        throw std::runtime_error("margins leave no room for the image");
     int64_t artW = 0, artH = 0;
     if (spec.mode == SizeMode::Scale) {
         artW = static_cast<int64_t>(std::llround(srcW * spec.scale));
@@ -133,7 +147,10 @@ PosterLayout solveLayout(const PosterSpec& spec, int64_t srcW, int64_t srcH) {
         artW = std::max<int64_t>(1, static_cast<int64_t>(std::floor(srcW * k)));
         artH = std::max<int64_t>(1, static_cast<int64_t>(std::floor(srcH * k)));
     }
-    lo.artRect = {(lo.planeW - artW) / 2, (lo.planeH - artH) / 2, artW, artH};
+    // Center within [mL, planeW-mR] x [mT, planeH-mB]: equal margins put
+    // the art dead center; asymmetric margins push it accordingly.
+    lo.artRect = {mL + (availW - artW) / 2, mT + (availH - artH) / 2, artW,
+                  artH};
 
     lo.assembledWmm = pxToMm(static_cast<double>(lo.planeW), spec.dpi);
     lo.assembledHmm = pxToMm(static_cast<double>(lo.planeH), spec.dpi);

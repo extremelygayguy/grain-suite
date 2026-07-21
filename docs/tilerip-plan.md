@@ -220,7 +220,7 @@ lp -d Brother_HL_L2400DWE -o media=A4 -o ColorModel=Gray \
 ```
 tilerip photo.tif --preset stacks/inkposter.json \
     --sheet A4 --grid 2x3 --overlap 10mm --overlap-style symmetric \
-    --outer-margin 5mm --order serpentine --marks trim,reg,labels \
+    --margins 5,5,5,5 --order serpentine --marks trim,reg,labels \
     --dpi 600 --screen clustered --lpi 106 --angle 45 \
     --out poster.pdf
 

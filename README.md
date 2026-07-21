@@ -147,9 +147,11 @@ produces the exact 1-bit dot pattern the printer will lay down, and
 sheets are crops of that one plane — dither continuous across sheet seams, overlap zones
 bit-identical on both sheets. Continuous-tone exports tag their pages
 CalGray with the working gamma. Overlap, page order, margins, trim/
-registration marks and sheet labels are all explicit parameters. Output is
-a multi-page PDF (exact pixel placement, driver halftoning is a no-op on
-pre-screened pages).
+registration marks and sheet labels are all explicit parameters. The
+printer's hardware margin is absolute and sets the maximum printable
+area; per-edge user margins inset the image inside it without changing
+the tiling. Output is a multi-page PDF (exact pixel placement, driver
+halftoning is a no-op on pre-screened pages).
 
 ```sh
 # 2x3 A4 poster, blue-noise screen, preflight contact sheet
@@ -164,6 +166,10 @@ pre-screened pages).
 # Headless GUI smoke test (renders preflight, exports, quits)
 ./build/TileStudio.app/Contents/MacOS/TileStudio photo.tif --export-pdf out.pdf
 ```
+
+Physical dimensions display in mm, cm, decimal inches, decimal feet, or
+fractional inches (carpenter's fractions, snapped to 16ths); the engine
+is millimetres throughout and units are a display/entry layer.
 
 **Tile Studio** (`build/TileStudio.app`) shares the studio design system
 (`src/gui/style_kit.*`): layout/screen controls left, poster viewport with

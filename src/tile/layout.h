@@ -31,20 +31,18 @@ struct SheetSpec {
     double paperW = 210.0;
     double paperH = 297.0;
     bool landscape = false;
-    // Unprintable border the engine cannot reach (Brother nominal 4.23mm;
-    // replace with the measured value from the printer profile).
+    // Unprintable border the engine physically cannot reach (Brother
+    // HL-L2xxx nominal 4.23mm; replace with the measured value from the
+    // printer profile). ABSOLUTE: this alone sets the maximum printable
+    // area, and the tiling geometry is built on it. User margins never
+    // touch it — they inset the image inside it (see PosterSpec.margin*).
     double hardwareMargin = 4.23;
-    // Extra user margin inside the printable area, mm.
-    double extraMargin = 0.0;
 
     double orientedW() const { return landscape ? paperH : paperW; }
     double orientedH() const { return landscape ? paperW : paperH; }
-    double printableW() const {
-        return orientedW() - 2.0 * (hardwareMargin + extraMargin);
-    }
-    double printableH() const {
-        return orientedH() - 2.0 * (hardwareMargin + extraMargin);
-    }
+    // Maximum printable area = paper minus the hardware border, per sheet.
+    double printableW() const { return orientedW() - 2.0 * hardwareMargin; }
+    double printableH() const { return orientedH() - 2.0 * hardwareMargin; }
 };
 
 enum class SheetOrder { RowMajor, ColumnMajor, Serpentine };
@@ -71,7 +69,15 @@ struct PosterSpec {
 
     double overlap = 10.0;             // mm, every interior edge
     OverlapStyle overlapStyle = OverlapStyle::Symmetric;
-    double outerMargin = 0.0;          // mm, border of the assembled poster
+    // Margin around the IMAGE, per edge of the assembled poster, mm. The
+    // artwork is inset this far from the maximum printable area; the
+    // tiling (sheet count, poster size) does not change when these move —
+    // they only shrink/position the image within the fixed printable
+    // region. Edges are the oriented page's (left is left in landscape).
+    double marginLeft = 0.0;
+    double marginRight = 0.0;
+    double marginTop = 0.0;
+    double marginBottom = 0.0;
 
     SheetOrder order = SheetOrder::RowMajor;
     bool trimMarks = true;
@@ -100,7 +106,9 @@ struct PosterLayout {
     Rect64 artRect;                 // artwork placement inside the plane
     // Echo of the sheet geometry plus values snapped to device pixels.
     double paperWmm = 0, paperHmm = 0;   // oriented
-    double contentOriginMm = 0;          // hardware+extra margin, mm
+    // Top-left of the printed area on the page: hardware + user margin.
+    double contentOriginXmm = 0;
+    double contentOriginYmm = 0;
     double assembledWmm = 0, assembledHmm = 0; // full plane, physical
     double artWmm = 0, artHmm = 0;
     double overlapMm = 0;

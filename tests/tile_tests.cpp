@@ -569,6 +569,44 @@ void testPdfSmoke() {
     std::remove(path.c_str());
 }
 
+void testMarginsInsetImageNotSheets() {
+    // The core fix: user margins must NOT change the tiling. A grid
+    // layout keeps identical sheet count, sheet size, and poster size
+    // whether or not margins are set; only the artwork rect moves.
+    PosterSpec bare = basicSpec();
+    const PosterLayout a = solveLayout(bare, 4000, 6000);
+
+    PosterSpec m = basicSpec();
+    m.marginLeft = 5;
+    m.marginRight = 10;
+    m.marginTop = 2;
+    m.marginBottom = 20;
+    const PosterLayout b = solveLayout(m, 4000, 6000);
+
+    CHECK(a.cols == b.cols && a.rows == b.rows);
+    CHECK(a.sheetPxW == b.sheetPxW && a.sheetPxH == b.sheetPxH);
+    CHECK(a.planeW == b.planeW && a.planeH == b.planeH);
+    // Sheet printable size is paper minus the hardware border only.
+    CHECK_NEAR(pxToMm(b.sheetPxW, b.dpi), 210.0 - 2 * 4.23, 0.05);
+    CHECK_NEAR(pxToMm(b.sheetPxH, b.dpi), 297.0 - 2 * 4.23, 0.05);
+    // Content always begins at the hardware margin — user margins are
+    // inside the plane, not on the page origin.
+    CHECK_NEAR(b.contentOriginXmm, 4.23, 1e-9);
+    CHECK_NEAR(b.contentOriginYmm, 4.23, 1e-9);
+
+    // The image is inset by the per-edge margins and stays inside them.
+    const int64_t mL = std::llround(mmToPx(5, b.dpi));
+    const int64_t mT = std::llround(mmToPx(2, b.dpi));
+    const int64_t mR = std::llround(mmToPx(10, b.dpi));
+    const int64_t mB = std::llround(mmToPx(20, b.dpi));
+    CHECK(b.artRect.x >= mL);
+    CHECK(b.artRect.y >= mT);
+    CHECK(b.artRect.right() <= b.planeW - mR);
+    CHECK(b.artRect.bottom() <= b.planeH - mB);
+    // Asymmetric margins push the art off-center vs. the bare layout.
+    CHECK(b.artRect.x != a.artRect.x || b.artRect.y != a.artRect.y);
+}
+
 void testLayoutErrors() {
     PosterSpec s = basicSpec();
     s.overlap = 500; // bigger than the sheet
@@ -606,6 +644,7 @@ int main() {
     testPlaneWriterAndSeams();
     testMarks();
     testPdfSmoke();
+    testMarginsInsetImageNotSheets();
     testLayoutErrors();
     if (failures == 0) std::printf("tile_tests: all passed\n");
     return failures == 0 ? 0 : 1;

@@ -45,6 +45,7 @@ public:
     ~TileWindow() override;
 
     bool openImagePath(const QString& path); // opens as a new job
+    bool loadLayoutPresetFile(const QString& path);
     // Reopens the images from the previous session (Settings toggle).
     void restoreSession();
     // Programmatic pipeline (also used by the self-test flags).
@@ -100,7 +101,6 @@ private:
     void applySettingsToAll();
     void saveLayoutPreset();
     void loadLayoutPreset();
-    bool loadLayoutPresetFile(const QString& path);
 
     // --- job management ---
     Job* currentJob();
@@ -151,6 +151,10 @@ private:
     int cur_ = -1;
     uint64_t nextJobId_ = 1;
     uint64_t curJobId_ = 0;
+
+    // Display unit for physical dimensions (index into the unit table in
+    // tile_window.cpp; engine stays mm). Persisted app-wide in QSettings.
+    int unit_ = 0;
 
     bool rendering_ = false;
     bool exporting_ = false;  // batch export in flight
