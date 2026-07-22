@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "io/image_io.h"
+#include "io/print_cups.h"
 #include "screen/gray_space.h"
 #include "screen/screen.h"
 #include "screen/tone.h"
@@ -24,7 +25,9 @@ class QCheckBox;
 class QDoubleSpinBox;
 class QFormLayout;
 class QLabel;
+class QLineEdit;
 class QProgressBar;
+class QPushButton;
 class QScrollArea;
 class QSpinBox;
 class QStackedWidget;
@@ -64,6 +67,15 @@ protected:
     void dropEvent(QDropEvent* e) override;
 
 private:
+    // A full settings state — the unit of undo/redo and the layout preset.
+    struct Snapshot {
+        tile::PosterSpec spec;
+        screen::ScreenParams sp;
+        screen::GraySpace gs;
+        screen::ToneParams tone;
+        bool grayMode = false;
+    };
+
     // One open image with everything that belongs to it. The window's
     // loose members mirror the CURRENT job while it is edited; stashJob /
     // loadJob copy between the two on tab switches.
@@ -88,6 +100,12 @@ private:
         std::shared_ptr<std::vector<uint8_t>> gray8;
         bool resultGray = false;
         uint64_t paramRev = 1, resultRev = 0;
+
+        // Undo/redo, per document (Photoshop-style). Each entry is a full
+        // settings snapshot; drags coalesce into one entry via the timer.
+        std::vector<Snapshot> undo, redo;
+        Snapshot committed;      // last settled state
+        bool committedInit = false;
     };
 
     // --- UI construction ---
@@ -103,6 +121,17 @@ private:
     void saveLayoutPreset();
     void loadLayoutPreset();
 
+    // --- output / print settings (app-wide, NOT per-image) ---
+    // These persist across image switches and successive prints, so the
+    // media/quality/queue you dialled in once stay put — the whole point
+    // of a RIP over ad-hoc printing. Backed by QSettings, mirrored here,
+    // edited live in the OUTPUT panel (no print-time popup).
+    QWidget* buildOutputGroup();  // the OUTPUT panel module
+    void loadPrintSettings();     // QSettings -> members (called once)
+    void reloadPrintCaps();       // query queue caps, clamp saved choices
+    void refreshOutputChoices();  // repopulate quality/media/source combos
+    void savePrintSettings();     // members -> QSettings
+
     // --- job management ---
     Job* currentJob();
     Job* jobById(uint64_t id);
@@ -111,6 +140,19 @@ private:
     void closeJob(int index);
     void resetToEmpty();
     void saveSession(); // persist open image paths + current tab
+
+    // --- undo / redo (per document) ---
+    Snapshot captureSnapshot() const;
+    void applySnapshot(const Snapshot& s);
+    void commitUndoState();  // coalesce timer: push a settled edit onto undo
+    void undo();
+    void redo();
+
+    // --- margins ---
+    // Set one edge (0=L,1=R,2=T,3=B) in mm, honoring the link toggles,
+    // then write every affected value back into the number fields.
+    void setMarginMm(int edge, double mm);
+    void syncMarginFields(); // push spec_ margins into the 4 spinboxes
 
     // --- model ---
     void specChanged();      // any layout/screen parameter edited
@@ -162,9 +204,23 @@ private:
     bool pendingExport_ = false;
     bool pendingPrint_ = false;
     bool loadingJob_ = false; // suppress specChanged during loadJob
+    bool applyingSnapshot_ = false; // suppress undo capture during undo/redo
     // Live preflight: the exact screened render re-runs automatically
     // (debounced) after every change; Space toggles it off.
     bool autoPreflight_ = true;
+
+    // Margin link toggles (window-wide). Both on = all four move together.
+    bool linkLR_ = false;
+    bool linkTB_ = false;
+
+    // Output / print settings — app-wide, persisted (see buildOutputGroup).
+    QString printQueue_;    // CUPS queue name
+    QString printQuality_;  // cupsPrintQuality choice
+    QString printMedia_;    // MediaType choice
+    QString printSource_;   // InputSlot choice
+    int printCopies_ = 1;
+    QString printSheets_;   // page-range ("" = all); session-only
+    PrinterCaps printCaps_; // cached caps of printQueue_
 
     // --- widgets ---
     PosterViewport* viewport_ = nullptr;
@@ -174,12 +230,21 @@ private:
     QProgressBar* progress_ = nullptr;
     QTimer* debounce_ = nullptr;
     QTimer* renderDebounce_ = nullptr;
+    QTimer* undoTimer_ = nullptr; // coalesces a burst of edits into 1 undo
     QComboBox* zoomBox_ = nullptr;
+    QDoubleSpinBox* marginSpin_[4] = {nullptr, nullptr, nullptr, nullptr};
     QStackedWidget* modeStack_ = nullptr;
     QComboBox* paperBox_ = nullptr;
     QDoubleSpinBox* paperW_ = nullptr;
     QDoubleSpinBox* paperH_ = nullptr;
     QFormLayout* screenForm_ = nullptr;
+    // OUTPUT panel widgets (recreated each rebuild; used by cap reloads).
+    QComboBox* printerBox_ = nullptr;
+    QComboBox* qualityBox_ = nullptr;
+    QComboBox* mediaBox_ = nullptr;
+    QComboBox* sourceBox_ = nullptr;
+    QSpinBox* copiesSpin_ = nullptr;
+    QLineEdit* sheetsEdit_ = nullptr;
     QWidget* lpiRow_ = nullptr;
     QWidget* angleRow_ = nullptr;
     QWidget* thresholdRow_ = nullptr;

@@ -54,7 +54,7 @@ private:
 
 int main(int argc, char** argv) {
     TileApplication app(argc, argv);
-    QApplication::setApplicationName(QStringLiteral("Tile Studio"));
+    QApplication::setApplicationName(QStringLiteral("Laser Raster Engine"));
     QApplication::setOrganizationName(QStringLiteral("GrainTextureGenerator"));
     QApplication::setOrganizationDomain(QStringLiteral("graintexturegenerator"));
 

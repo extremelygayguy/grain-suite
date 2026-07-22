@@ -1,0 +1,6 @@
+<RCC>
+  <qresource prefix="/fonts">
+    <file alias="DINMittelschriftStd.otf">fonts/DINMittelschriftStd.otf</file>
+    <file alias="DINEngschriftStd.otf">fonts/DINEngschriftStd.otf</file>
+  </qresource>
+</RCC>

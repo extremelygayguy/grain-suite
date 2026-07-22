@@ -275,6 +275,12 @@ QPointF Viewport::imageToWidget(double ix, double iy) const {
             (iy - (centerY_ - height() / (2.0 * ez))) * ez};
 }
 
+QPointF Viewport::widgetToImage(double wx, double wy) const {
+    const double ez = effectiveZoom();
+    return {centerX_ - width() / (2.0 * ez) + wx / ez,
+            centerY_ - height() / (2.0 * ez) + wy / ez};
+}
+
 void Viewport::resizeEvent(QResizeEvent*) { emit viewChanged(); }
 
 void Viewport::mousePressEvent(QMouseEvent* e) {

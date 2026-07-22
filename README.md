@@ -4,11 +4,11 @@ Two applications built on one shared C++ engine (`graincore`):
 
 - **Grain Studio** (+ `graingen` CLI) — non-destructive, physically-grounded
   grain and texture generation for fine-art printing and web delivery.
-- **Tile Studio** (+ `tilerip` CLI) — a tiled-poster print RIP for mono
+- **Laser Raster Engine** (+ `lre` CLI) — a tiled-poster print RIP for mono
   laser printers: screens artwork to 1-bit at device resolution and lays
-  it out across a grid of sheets (see the TileRIP section below).
+  it out across a grid of sheets (see the LRE section below).
 
-The rest of this document covers the engine and Grain Studio; Tile Studio
+The rest of this document covers the engine and Grain Studio; Laser Raster Engine
 has its own section further down.
 
 ## Grain Texture Generator (engine + Grain Studio)
@@ -140,14 +140,14 @@ Master intensity: `--opacity-scale 0.5` halves every layer's opacity.
 Reproducibility: every layer has an integer `seed`; identical seeds produce
 bit-identical output, on any machine, at any tile size.
 
-## TileRIP — tiled poster printing (tilerip CLI + Tile Studio GUI)
+## LRE — tiled poster printing (lre CLI + Laser Raster Engine GUI)
 
 A separate application pair on the same engine for printing larger-than-A4
 artwork on mono laser printers as a tiled grid of sheets (design doc:
-`docs/tilerip-plan.md`).
+`docs/lre-plan.md`).
 
 **Design goal — no printer driver, pixel-perfect from the preview.**
-TileRIP does its own screening: it produces the final 1-bit raster at the
+LRE does its own screening: it produces the final 1-bit raster at the
 printer's device resolution and never lets a printer driver resample or
 re-halftone the image. The aim is the most direct access to the target
 Brother HL-L2xxx laser possible — feed it pre-screened, device-resolution
@@ -179,23 +179,23 @@ halftoning is a no-op on pre-screened pages).
 
 ```sh
 # 2x3 A4 poster, blue-noise screen, preflight contact sheet
-./build/tilerip artwork.tif --grid 2x3 --overlap 10 \
+./build/lre artwork.tif --grid 2x3 --overlap 10 \
     -o poster.pdf --preflight preflight.png
 
 # Layout report only / physical validation targets
-./build/tilerip photo.tif --grid 2x3 --dry-run
-./build/tilerip --target pixelgrid -o target.pdf   # 1:1 pixel delivery test
-./build/tilerip --target wedge --screen clustered -o wedge.pdf
+./build/lre photo.tif --grid 2x3 --dry-run
+./build/lre --target pixelgrid -o target.pdf   # 1:1 pixel delivery test
+./build/lre --target wedge --screen clustered -o wedge.pdf
 
 # Headless GUI smoke test (renders preflight, exports, quits)
-./build/TileStudio.app/Contents/MacOS/TileStudio photo.tif --export-pdf out.pdf
+./build/LaserRasterEngine.app/Contents/MacOS/TileStudio photo.tif --export-pdf out.pdf
 ```
 
 Physical dimensions display in mm, cm, decimal inches, decimal feet, or
 fractional inches (carpenter's fractions, snapped to 16ths); the engine
 is millimetres throughout and units are a display/entry layer.
 
-**Tile Studio** (`build/TileStudio.app`) shares the studio design system
+**Laser Raster Engine** (`build/LaserRasterEngine.app`) shares the studio design system
 (`src/gui/style_kit.*`): layout/screen controls left, poster viewport with
 sheet overlay (amber boundaries, shaded overlaps, page order labels)
 center, instant continuous-tone draft while editing, and ⌘R renders the

@@ -1,4 +1,4 @@
-// tilerip — tiled-poster RIP for mono laser printing (stages 1+2:
+// lre — tiled-poster RIP for mono laser printing (stages 1+2:
 // layout, grain, screening, preflight, PDF; print submission is stage 3).
 #include <algorithm>
 #include <chrono>
@@ -27,11 +27,11 @@ namespace {
 
 using namespace grain;
 
-const char* kUsage = R"(tilerip — tiled poster RIP for mono laser printers
+const char* kUsage = R"(lre — tiled poster RIP for mono laser printers
 
 Usage:
-  tilerip <input image> -o <poster.pdf> [options]
-  tilerip --target pixelgrid|wedge -o <target.pdf> [--dpi N] [screen opts]
+  lre <input image> -o <poster.pdf> [options]
+  lre --target pixelgrid|wedge -o <target.pdf> [--dpi N] [screen opts]
 
 Geometry (pick one):
   --grid CxR            sheets across x down (default 2x3)
@@ -387,7 +387,7 @@ int runPoster(const Args& a) {
         if (a.printQueue.empty())
             throw std::runtime_error(
                 "-o is required (or use --dry-run / --print)");
-        outPath = "/tmp/tilerip_print.pdf";
+        outPath = "/tmp/lre_print.pdf";
     }
 
     // A purely gray pipeline: source -> working gray (ICC, chosen intent)
