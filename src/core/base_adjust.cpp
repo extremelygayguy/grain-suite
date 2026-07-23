@@ -21,7 +21,8 @@ bool BasePointOps::isIdentity() const {
                       curveCh[1].empty() && curveCh[2].empty();
     return temp == 0.0f && tint == 0.0f && gamma == 1.0f &&
            levels.isIdentity() && chIdentity && brightness == 0.0f &&
-           contrast == 0.0f && saturation == 0.0f && vibrancy == 0.0f &&
+           contrast == 0.0f && highlights == 0.0f && shadows == 0.0f &&
+           saturation == 0.0f && vibrancy == 0.0f &&
            curve.empty() && curveLuma.empty();
 }
 
@@ -48,6 +49,12 @@ void BasePointOps::apply(float* rows, int pixelCount, int channels) const {
     float con = std::clamp(contrast, -1.0f, 1.0f);
     float sat = std::clamp(saturation, -1.0f, 1.0f);
     float vib = std::clamp(vibrancy, -1.0f, 1.0f);
+    // Recovery bells: e^3(1-e)^2 peaks in the highlights (~0.6), e^2(1-e)^3
+    // in the shadows (~0.4); both are flat-zero at 0 and 1 so endpoints
+    // stay pinned. The 7.235 gain is the largest that keeps the mapping
+    // monotone across the full -1..1 slider range.
+    float hi = std::clamp(highlights, -1.0f, 1.0f);
+    float sh = std::clamp(shadows, -1.0f, 1.0f);
     bool doLevels = !levels.isIdentity();
     bool anyChLevels = !levelsCh[0].isIdentity() || !levelsCh[1].isIdentity() ||
                        !levelsCh[2].isIdentity();
@@ -66,6 +73,15 @@ void BasePointOps::apply(float* rows, int pixelCount, int channels) const {
             e = e + (e * e * (3.0f - 2.0f * e) - e) * con;
         else if (con < 0.0f)
             e = e + (0.5f + (e - 0.5f) * 0.6f - e) * -con;
+        if (hi != 0.0f) {
+            float o = 1.0f - e;
+            e += hi * 7.235f * e * e * e * o * o;
+        }
+        if (sh != 0.0f) {
+            float o = 1.0f - e;
+            e += sh * 7.235f * e * e * o * o * o;
+        }
+        if (hi != 0.0f || sh != 0.0f) e = std::clamp(e, 0.0f, 1.0f);
         if (!curve.empty()) e = std::clamp(curve.eval(e), 0.0f, 1.0f);
         return e;
     };

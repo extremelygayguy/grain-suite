@@ -264,6 +264,8 @@ void parseBase(const json& base, GrainStack& stack) {
     }
     ops.brightness = base.value("brightness", 0.0f);
     ops.contrast = base.value("contrast", 0.0f);
+    ops.highlights = base.value("highlights", 0.0f);
+    ops.shadows = base.value("shadows", 0.0f);
     ops.saturation = base.value("saturation", 0.0f);
     ops.vibrancy = base.value("vibrancy", 0.0f);
     if (base.contains("curve")) ops.curve = curveFromJson(base["curve"]);

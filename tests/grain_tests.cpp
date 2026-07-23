@@ -788,6 +788,34 @@ void testHalationGlow() {
     CHECK(std::abs(at(20, 0) - orig(20)) < 1e-4f);
 }
 
+void testHighlightShadowRecovery() {
+    BasePointOps id;
+    CHECK(id.isIdentity()); // new fields default to a no-op
+    BasePointOps op;
+    op.highlights = -1.0f; // recover
+    op.shadows = 0.5f;     // open shadows
+    CHECK(!op.isIdentity());
+    float prev = -1.0f;
+    bool mono = true;
+    float atHi = 0.0f;
+    for (int i = 0; i <= 100; ++i) {
+        float e = static_cast<float>(i) / 100.0f;
+        float px[3] = {e, e, e};
+        op.apply(px, 1, 3);
+        if (px[0] < prev - 1e-5f) mono = false;
+        prev = px[0];
+        if (i == 0) CHECK(px[0] < 1e-4f);           // black pinned
+        if (i == 100) CHECK(px[0] > 1.0f - 1e-4f);  // white pinned
+        if (i == 75) atHi = px[0];
+    }
+    CHECK(mono);           // endpoint-fixed bells never invert
+    CHECK(atHi < 0.75f);   // highlights=-1 recovered (darkened) the highlight
+    float g0[1] = {0.0f}, g1[1] = {1.0f};
+    op.apply(g0, 1, 1);
+    op.apply(g1, 1, 1); // gray path: endpoints still pinned
+    CHECK(g0[0] < 1e-4f && g1[0] > 1.0f - 1e-4f);
+}
+
 void testRawReaderOnWorkerThread() {
     // Regression: RawReader must be constructible on a std::thread with the
     // default 512KB macOS stack (LibRaw state used to live on the stack and
@@ -1205,6 +1233,7 @@ int main() {
     testDeterminismAndTileInvariance();
     testRegionMatchesPipeline();
     testBasePointOps();
+    testHighlightShadowRecovery();
     testLayerResponseControls();
     testPointillistStipple();
     testInkStipple();
