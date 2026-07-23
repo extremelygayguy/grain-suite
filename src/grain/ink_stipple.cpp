@@ -122,7 +122,18 @@ void InkStipple::render(const RenderRegion& r, const float* lumaEnc,
     // 1. Gaussian blur of luma (separable) over the padded plane.
     //    Radius 0 = pre-blur off: the chain reads the source tone
     //    directly and both convolution passes are skipped.
-    float sigma = p_.blurRadius * 0.5f;
+    // Drafts render on a decimated raster; the pixel-unit stipple params
+    // scale down so the draft depicts the structure the exact render
+    // resolves to. Exact renders (rs==1) keep the values bit-exactly.
+    const double rs = (r.draft && r.renderScale > 0.0f && r.renderScale < 1.0f)
+                          ? r.renderScale
+                          : 1.0;
+    const float blurR = static_cast<float>(p_.blurRadius * rs);
+    const float noiseSc = std::max(1.0f, static_cast<float>(p_.noiseScale * rs));
+    const float minRad = static_cast<float>(p_.minRadius * rs);
+    const float rippAmt = static_cast<float>(p_.rippleAmount * rs);
+    const float rippSc = std::max(1.0f, static_cast<float>(p_.rippleScale * rs));
+    float sigma = blurR * 0.5f;
     std::vector<float> blurred(static_cast<size_t>(P) * Q);
     if (sigma <= 0.0f) {
         for (int y = 0; y < Q; ++y)
@@ -183,7 +194,7 @@ void InkStipple::render(const RenderRegion& r, const float* lumaEnc,
         }
         case StippleNoise::Pink: {
             // Octaves of smooth lattice noise ~ 1/f: dots drift together.
-            float s = p_.noiseScale;
+            float s = noiseSc;
             float v = latticeNoise(p_.seed, 41, gx / (4.0f * s), gy / (4.0f * s)) +
                       0.5f * latticeNoise(p_.seed, 42, gx / (2.0f * s), gy / (2.0f * s)) +
                       0.25f * latticeNoise(p_.seed, 43, gx / s, gy / s);
@@ -191,8 +202,8 @@ void InkStipple::render(const RenderRegion& r, const float* lumaEnc,
         }
         case StippleNoise::Value:
             // Single-scale smooth cells: ink pools into soft blotches.
-            return latticeNoise(p_.seed, 44, gx / p_.noiseScale,
-                                gy / p_.noiseScale) * 0.5f;
+            return latticeNoise(p_.seed, 44, gx / noiseSc,
+                                gy / noiseSc) * 0.5f;
         }
         return 0.0f;
     };
@@ -212,7 +223,7 @@ void InkStipple::render(const RenderRegion& r, const float* lumaEnc,
     // 5. Minimum filter (roundness): dilate ink with a disc — specks
     // become round dots, adjacent dots merge organically.
     std::vector<float> grown = inkMask;
-    int mr = static_cast<int>(std::ceil(p_.minRadius));
+    int mr = static_cast<int>(std::ceil(minRad));
     if (mr > 0) {
         for (int y = 0; y < Q; ++y)
             for (int x = 0; x < P; ++x) {
@@ -221,7 +232,7 @@ void InkStipple::render(const RenderRegion& r, const float* lumaEnc,
                     int yy = std::clamp(y + dy, 0, Q - 1);
                     for (int dx = -mr; dx <= mr; ++dx) {
                         if (static_cast<float>(dx * dx + dy * dy) >
-                            p_.minRadius * p_.minRadius)
+                            minRad * minRad)
                             continue;
                         int xx = std::clamp(x + dx, 0, P - 1);
                         if (inkMask[static_cast<size_t>(yy) * P + xx] > 0.5f) {
@@ -261,13 +272,13 @@ void InkStipple::render(const RenderRegion& r, const float* lumaEnc,
         for (int x = -1; x <= w; ++x) {
             int64_t gx = r.x0 + x;
             float dx = 0.0f, dy = 0.0f;
-            if (p_.rippleAmount > 0.0f) {
-                dx = p_.rippleAmount *
-                     latticeNoise(p_.seed, 71, gx / p_.rippleScale,
-                                  gy / p_.rippleScale);
-                dy = p_.rippleAmount *
-                     latticeNoise(p_.seed, 72, gx / p_.rippleScale,
-                                  gy / p_.rippleScale);
+            if (rippAmt > 0.0f) {
+                dx = rippAmt *
+                     latticeNoise(p_.seed, 71, gx / rippSc,
+                                  gy / rippSc);
+                dy = rippAmt *
+                     latticeNoise(p_.seed, 72, gx / rippSc,
+                                  gy / rippSc);
             }
             rippled[static_cast<size_t>(y + 1) * (w + 2) + (x + 1)] =
                 sampleGrown(static_cast<double>(gx) + dx,
@@ -318,7 +329,18 @@ void InkStipple::renderPrimaries(const RenderRegion& r, float* out) const {
     const float* ctx = r.colorCtx;
     const int P = w + 2 * m, Q = h + 2 * m;
 
-    float sigma = p_.blurRadius * 0.5f;
+    // Drafts render on a decimated raster; the pixel-unit stipple params
+    // scale down so the draft depicts the structure the exact render
+    // resolves to. Exact renders (rs==1) keep the values bit-exactly.
+    const double rs = (r.draft && r.renderScale > 0.0f && r.renderScale < 1.0f)
+                          ? r.renderScale
+                          : 1.0;
+    const float blurR = static_cast<float>(p_.blurRadius * rs);
+    const float noiseSc = std::max(1.0f, static_cast<float>(p_.noiseScale * rs));
+    const float minRad = static_cast<float>(p_.minRadius * rs);
+    const float rippAmt = static_cast<float>(p_.rippleAmount * rs);
+    const float rippSc = std::max(1.0f, static_cast<float>(p_.rippleScale * rs));
+    float sigma = blurR * 0.5f;
     int K = sigma <= 0.0f ? 0 : std::max(1, static_cast<int>(std::ceil(3.0f * sigma)));
     std::vector<float> kernel(static_cast<size_t>(K) + 1);
     if (K > 0) {
@@ -345,7 +367,7 @@ void InkStipple::renderPrimaries(const RenderRegion& r, float* out) const {
             return (cv - nb / 9.0f) * 1.35f;
         }
         case StippleNoise::Pink: {
-            float sc = p_.noiseScale;
+            float sc = noiseSc;
             uint64_t b = 400 + static_cast<uint64_t>(c) * 10;
             float v = latticeNoise(p_.seed, b + 1, gx / (4.0f * sc), gy / (4.0f * sc)) +
                       0.5f * latticeNoise(p_.seed, b + 2, gx / (2.0f * sc), gy / (2.0f * sc)) +
@@ -354,7 +376,7 @@ void InkStipple::renderPrimaries(const RenderRegion& r, float* out) const {
         }
         case StippleNoise::Value:
             return latticeNoise(p_.seed, 440 + static_cast<uint64_t>(c),
-                                gx / p_.noiseScale, gy / p_.noiseScale) * 0.5f;
+                                gx / noiseSc, gy / noiseSc) * 0.5f;
         }
         return 0.0f;
     };
@@ -363,7 +385,7 @@ void InkStipple::renderPrimaries(const RenderRegion& r, float* out) const {
     std::vector<float> blurred(static_cast<size_t>(P) * Q);
     std::vector<float> inkMask(static_cast<size_t>(P) * Q);
     std::array<std::vector<float>, 3> grown;
-    int mr = static_cast<int>(std::ceil(p_.minRadius));
+    int mr = static_cast<int>(std::ceil(minRad));
 
     for (int c = 0; c < 3; ++c) {
         if (K == 0) { // pre-blur off: read the channel directly
@@ -421,7 +443,7 @@ void InkStipple::renderPrimaries(const RenderRegion& r, float* out) const {
                         int yy = std::clamp(y + dy, 0, Q - 1);
                         for (int dx = -mr; dx <= mr; ++dx) {
                             if (static_cast<float>(dx * dx + dy * dy) >
-                                p_.minRadius * p_.minRadius)
+                                minRad * minRad)
                                 continue;
                             int xx = std::clamp(x + dx, 0, P - 1);
                             if (inkMask[static_cast<size_t>(yy) * P + xx] > 0.5f) {
@@ -462,13 +484,13 @@ void InkStipple::renderPrimaries(const RenderRegion& r, float* out) const {
         for (int x = -1; x <= w; ++x) {
             int64_t gx = r.x0 + x;
             float dx = 0.0f, dy = 0.0f;
-            if (p_.rippleAmount > 0.0f) {
-                dx = p_.rippleAmount *
-                     latticeNoise(p_.seed, 71, gx / p_.rippleScale,
-                                  gy / p_.rippleScale);
-                dy = p_.rippleAmount *
-                     latticeNoise(p_.seed, 72, gx / p_.rippleScale,
-                                  gy / p_.rippleScale);
+            if (rippAmt > 0.0f) {
+                dx = rippAmt *
+                     latticeNoise(p_.seed, 71, gx / rippSc,
+                                  gy / rippSc);
+                dy = rippAmt *
+                     latticeNoise(p_.seed, 72, gx / rippSc,
+                                  gy / rippSc);
             }
             for (int c = 0; c < 3; ++c)
                 rippled[static_cast<size_t>(c)]

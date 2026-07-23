@@ -172,13 +172,37 @@ void Pointillist::render(const RenderRegion& r, const float* /*lumaEnc*/,
         }
     Canvas cv{canvas.data(), w, h, r.x0, r.y0};
 
-    const float ext = maxExtent();
-    auto c0x = static_cast<int64_t>(std::floor((static_cast<float>(r.x0) - ext) / cellSize_));
-    auto c1x = static_cast<int64_t>(std::floor((static_cast<float>(r.x0 + w) + ext) / cellSize_));
-    auto c0y = static_cast<int64_t>(std::floor((static_cast<float>(r.y0) - ext) / cellSize_));
-    auto c1y = static_cast<int64_t>(std::floor((static_cast<float>(r.y0 + h) + ext) / cellSize_));
-    int maxCand = std::min(static_cast<int>(candidatesPerCell_) + 1, 512);
-    float sMin2 = p_.spacingMin * p_.spacingMin;
+    // Drafts render on a decimated raster; the pixel-unit placement params
+    // (spacing, size, length) scale down so the draft depicts the same
+    // stipple structure the exact render resolves to, floored to bound the
+    // mark count. Exact renders (rs==1) keep the original values bit-exactly.
+    const double rs = (r.draft && r.renderScale > 0.0f && r.renderScale < 1.0f)
+                          ? r.renderScale
+                          : 1.0;
+    float spMin = p_.spacingMin, spMax = p_.spacingMax;
+    float szMin = p_.sizeMin, szMax = p_.sizeMax;
+    float lnMin = p_.lengthMin, lnMax = p_.lengthMax;
+    float cell = cellSize_, cand = candidatesPerCell_;
+    if (rs < 1.0) {
+        const float f = static_cast<float>(rs);
+        spMin = std::max(2.0f, p_.spacingMin * f);
+        spMax = std::max(spMin, p_.spacingMax * f);
+        szMin = std::max(0.6f, p_.sizeMin * f);
+        szMax = std::max(szMin, p_.sizeMax * f);
+        lnMin = std::max(2.0f, p_.lengthMin * f);
+        lnMax = std::max(lnMin, p_.lengthMax * f);
+        cell = std::max(8.0f, spMax);
+        cand = cell * cell / (spMin * spMin);
+    }
+    const float ext = (p_.markType == MarkType::Line)
+                          ? lnMax + szMax + 2.0f
+                          : szMax * (1.0f + p_.warpMax) + 2.0f;
+    auto c0x = static_cast<int64_t>(std::floor((static_cast<float>(r.x0) - ext) / cell));
+    auto c1x = static_cast<int64_t>(std::floor((static_cast<float>(r.x0 + w) + ext) / cell));
+    auto c0y = static_cast<int64_t>(std::floor((static_cast<float>(r.y0) - ext) / cell));
+    auto c1y = static_cast<int64_t>(std::floor((static_cast<float>(r.y0 + h) + ext) / cell));
+    int maxCand = std::min(static_cast<int>(cand) + 1, 512);
+    float sMin2 = spMin * spMin;
     float imgCx = static_cast<float>(r.imageWidth) * 0.5f;
     float imgCy = static_cast<float>(r.imageHeight) * 0.5f;
 
@@ -187,17 +211,17 @@ void Pointillist::render(const RenderRegion& r, const float* /*lumaEnc*/,
             for (int64_t cx = c0x; cx <= c1x; ++cx) {
                 Pcg32 rng(hashCoords(p_.seed, cx, cy,
                                      9000u + static_cast<uint64_t>(phase)));
-                int n = poisson(rng, candidatesPerCell_);
+                int n = poisson(rng, cand);
                 n = std::min(n, maxCand);
                 for (int k = 0; k < n; ++k) {
-                    float gx = (static_cast<float>(cx) + rng.u01()) * cellSize_;
-                    float gy = (static_cast<float>(cy) + rng.u01()) * cellSize_;
+                    float gx = (static_cast<float>(cx) + rng.u01()) * cell;
+                    float gy = (static_cast<float>(cy) + rng.u01()) * cell;
                     float u = rng.u01();
-                    float size = rng.range(p_.sizeMin, p_.sizeMax);
+                    float size = rng.range(szMin, szMax);
                     float rot = rng.u01() * kTwoPi;
                     float jr = rng.gauss(), jg = rng.gauss(), jb = rng.gauss();
                     float angJit = rng.range(-1.0f, 1.0f);
-                    float lineLen = rng.range(p_.lengthMin, p_.lengthMax);
+                    float lineLen = rng.range(lnMin, lnMax);
                     float markWarp = rng.range(p_.warpMin, p_.warpMax);
                     // Draw per-segment wobble up front so RNG consumption is
                     // identical regardless of acceptance (determinism).
@@ -215,7 +239,7 @@ void Pointillist::render(const RenderRegion& r, const float* /*lumaEnc*/,
                     // Spacing interpolates linearly with tone (t=0 dark ->
                     // spacingMin); density is 1/spacing^2. Acceptance is the
                     // ratio to the maximum candidate density 1/spacingMin^2.
-                    float s = p_.spacingMin + (p_.spacingMax - p_.spacingMin) * t;
+                    float s = spMin + (spMax - spMin) * t;
                     if (u >= sMin2 / (s * s)) continue;
 
                     // Mark color.
