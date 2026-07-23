@@ -1,5 +1,7 @@
 #include "gui/viewport.h"
 
+#include "gui/style_kit.h"
+
 #include <QMouseEvent>
 #include <QPainter>
 #include <QWheelEvent>
@@ -262,7 +264,7 @@ void Viewport::paintEvent(QPaintEvent*) {
         p.setPen(Qt::NoPen);
         p.setBrush(QColor(18, 18, 18, 190));
         p.drawRoundedRect(box, 9, 9);
-        p.setPen(QColor(232, 163, 61)); // amber
+        p.setPen(accent()); // signal-flow accent
         p.drawText(box, Qt::AlignCenter, overlay_);
     }
     drawZoomPill(p);

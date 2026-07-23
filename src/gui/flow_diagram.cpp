@@ -1,5 +1,7 @@
 #include "gui/flow_diagram.h"
 
+#include "gui/style_kit.h"
+
 #include <QContextMenuEvent>
 #include <QKeyEvent>
 #include <QMenu>
@@ -253,10 +255,10 @@ void FlowDiagram::paintEvent(QPaintEvent*) {
                        QPointF(dr.left() + 2.5, dr.bottom() - 2.5));
             if (it.lockable) {
                 const QRectF lr = lockRect(i);
-                const QColor lc = it.locked ? QColor(232, 163, 61)
+                const QColor lc = it.locked ? accent()
                                             : QColor(120, 120, 120);
                 p.setPen(QPen(lc, 1.3));
-                p.setBrush(it.locked ? QColor(232, 163, 61, 80)
+                p.setBrush(it.locked ? QColor(accent().red(), accent().green(), accent().blue(), 80)
                                      : QBrush(Qt::NoBrush));
                 p.drawRoundedRect(QRectF(lr.left() + 1, lr.top() + 5,
                                          lr.width() - 2, lr.height() - 5.5),
@@ -304,10 +306,10 @@ void FlowDiagram::paintEvent(QPaintEvent*) {
                        QPointF(dr.left() + 2.5, dr.bottom() - 2.5));
             if (it.lockable) {
                 const QRectF lr = lockRect(i);
-                const QColor lc = it.locked ? QColor(232, 163, 61)
+                const QColor lc = it.locked ? accent()
                                             : QColor(120, 120, 120);
                 p.setPen(QPen(lc, 1.3));
-                p.setBrush(it.locked ? QColor(232, 163, 61, 80)
+                p.setBrush(it.locked ? QColor(accent().red(), accent().green(), accent().blue(), 80)
                                      : QBrush(Qt::NoBrush));
                 p.drawRoundedRect(QRectF(lr.left() + 1, lr.top() + 5,
                                          lr.width() - 2, lr.height() - 5.5),

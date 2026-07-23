@@ -2,8 +2,8 @@
 //
 // Achromatic chrome: every surface is a pure grey (R=G=B) so the UI never
 // biases color judgment next to the image. Hue is reserved for accents —
-// section headers and the signal-flow amber (#e8a33d), selection blue
-// (#3a5f8a), and the status-light trio (green #58b368, amber #e8a33d,
+// section headers and the signal-flow accent (#f5811f), selection blue
+// (#3a5f8a), and the status-light trio (green #58b368, amber #f5811f,
 // red #e05252).
 #pragma once
 #include <QColor>
@@ -24,6 +24,10 @@ void applyStudioTheme(QApplication& app);
 // change. `def` is the neutral value the reset button restores.
 QWidget* sliderRow(double min, double max, int decimals, double value,
                    double def, const std::function<void(double)>& onChange);
+
+// The single accent hue — section headers, signal-flow marks, engaged
+// toggles. Painter code should call this rather than hardcode the value.
+QColor accent();
 
 // Status traffic light colors.
 enum class StatusLight { Green, Amber, Red };

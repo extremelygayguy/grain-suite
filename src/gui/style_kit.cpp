@@ -229,6 +229,8 @@ QWidget* sliderRow(double min, double max, int decimals, double value,
     return host;
 }
 
+QColor accent() { return QColor(0xf5, 0x81, 0x1f); }
+
 QColor statusColor(StatusLight light) {
     switch (light) {
     case StatusLight::Green: return QColor(0x58, 0xb3, 0x68);
