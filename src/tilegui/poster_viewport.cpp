@@ -1,4 +1,5 @@
 #include "tilegui/poster_viewport.h"
+#include "tilegui/units.h"
 
 #include <QFontMetrics>
 #include <QMouseEvent>
@@ -128,6 +129,7 @@ void PosterViewport::setMargins(double lpx, double rpx, double tpx,
 }
 
 void PosterViewport::setUnit(int u) {
+    u = std::clamp(u, 0, kUnitCount - 1); // keep static_cast<Unit>(unit_) defined
     if (unit_ == u) return;
     unit_ = u;
     update();
@@ -153,19 +155,13 @@ void PosterViewport::drawRulers(QPainter& p) {
         if (s * pxPerMm >= 7.0) break;
     }
 
-    auto label = [this](double mm) -> QString {
-        switch (unit_) {
-        case 1: return QString::number(mm / 10.0, 'g', 4);      // cm
-        case 2:
-        case 4: return QString::number(mm / 25.4, 'g', 4);      // in
-        case 3: return QString::number(mm / 304.8, 'g', 4);     // ft
-        default: return QString::number(mm, 'g', 5);            // mm
-        }
+    // Convert + label through the shared unit table (tilegui/units.h), so
+    // the ruler can never disagree with the panel's number fields.
+    const Unit u = static_cast<Unit>(unit_);
+    auto label = [u](double mm) -> QString {
+        return QString::number(mmToUnit(mm, u), 'g', u == Unit::Mm ? 5 : 4);
     };
-    const char* suffix = unit_ == 1 ? "cm"
-                         : (unit_ == 2 || unit_ == 4) ? "in"
-                         : unit_ == 3 ? "ft"
-                                      : "mm";
+    const QString suffix = unitSuffix(u).trimmed(); // "mm"/"cm"/"in"/"ft"
 
     p.setRenderHint(QPainter::Antialiasing, false);
     const QColor bezel(24, 25, 27), ink(226, 224, 217), faint(226, 224, 217, 90);
@@ -237,7 +233,7 @@ void PosterViewport::drawRulers(QPainter& p) {
     // Corner: unit badge.
     p.fillRect(0, 0, G, G, bezel);
     p.setPen(guide_);
-    p.drawText(QRect(0, 0, G, G), Qt::AlignCenter, QString::fromLatin1(suffix));
+    p.drawText(QRect(0, 0, G, G), Qt::AlignCenter, suffix);
 
     // Easel margin markers ride on top of the ruler tracks.
     drawMargins(p);

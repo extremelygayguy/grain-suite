@@ -61,6 +61,7 @@
 #include "tile/marks.h"
 #include "tile/sheet_raster.h"
 #include "tilegui/poster_viewport.h"
+#include "tilegui/units.h"
 
 namespace grain {
 
@@ -70,56 +71,10 @@ using nlohmann::json;
 
 // ---------------------------------------------------------------- units
 //
-// Physical dimensions are millimetres everywhere in the engine; the UI
-// converts at the edge. Fractional inches get a spinbox that displays
-// and parses "1 3/8" and snaps to sixteenths.
-
-enum class Unit { Mm, Cm, InchDecimal, FeetDecimal, InchFraction };
-constexpr int kUnitCount = 5;
-
-double mmToUnit(double mm, Unit u) {
-    switch (u) {
-    case Unit::Mm: return mm;
-    case Unit::Cm: return mm / 10.0;
-    case Unit::InchDecimal:
-    case Unit::InchFraction: return mm / 25.4;
-    case Unit::FeetDecimal: return mm / 304.8;
-    }
-    return mm;
-}
-
-double unitToMm(double v, Unit u) {
-    switch (u) {
-    case Unit::Mm: return v;
-    case Unit::Cm: return v * 10.0;
-    case Unit::InchDecimal:
-    case Unit::InchFraction: return v * 25.4;
-    case Unit::FeetDecimal: return v * 304.8;
-    }
-    return v;
-}
-
-QString unitSuffix(Unit u) {
-    switch (u) {
-    case Unit::Mm: return QStringLiteral(" mm");
-    case Unit::Cm: return QStringLiteral(" cm");
-    case Unit::InchDecimal:
-    case Unit::InchFraction: return QStringLiteral(" in");
-    case Unit::FeetDecimal: return QStringLiteral(" ft");
-    }
-    return {};
-}
-
-int unitDecimals(Unit u) {
-    switch (u) {
-    case Unit::Mm: return 1;
-    case Unit::Cm: return 2;
-    case Unit::InchDecimal: return 3;
-    case Unit::FeetDecimal: return 4;
-    case Unit::InchFraction: return 4; // internal; text is fractional
-    }
-    return 2;
-}
+// The Unit enum and the mm<->display conversions live in tilegui/units.h so
+// the control-panel fields (here) and the viewport rulers (poster_viewport)
+// share one table. Fractional inches additionally get a spinbox that
+// displays and parses "1 3/8" and snaps to sixteenths.
 
 // QDoubleSpinBox whose value is decimal inches but whose text is a
 // carpenter's fraction ("1 3/8"), snapped to sixteenths.
