@@ -45,8 +45,8 @@ struct VoronoiStippleParams {
     float hysteresis = 0.6f;      // LBG keep-band width, fraction of dot area
     float hysteresisDelta = 0.06f; // band widening per pass (settles the field)
     VoronoiInk inkMode = VoronoiInk::Fixed;
-    float ink[3] = {0.06f, 0.05f, 0.045f};
-    float paper[3] = {0.97f, 0.96f, 0.93f};
+    float ink[3] = {0.0f, 0.0f, 0.0f};
+    float paper[3] = {1.0f, 1.0f, 1.0f};
     bool overpaint = false;  // dots over the photo instead of paper
     uint64_t seed = 1;
 };

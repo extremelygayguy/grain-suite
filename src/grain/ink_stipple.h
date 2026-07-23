@@ -46,8 +46,8 @@ struct InkStippleParams {
     float rippleScale = 9.0f;  // displacement wavelength, px
     float sharpen = 0.4f;      // unsharp amount, 0..2
     InkColorMode inkMode = InkColorMode::Fixed;
-    float ink[3] = {0.06f, 0.05f, 0.045f};
-    float paper[3] = {0.97f, 0.96f, 0.93f};
+    float ink[3] = {0.0f, 0.0f, 0.0f};
+    float paper[3] = {1.0f, 1.0f, 1.0f};
     bool overpaint = false; // ink over the photo instead of paper
     uint64_t seed = 1;
 };

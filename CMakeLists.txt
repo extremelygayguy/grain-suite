@@ -136,6 +136,8 @@ if(Qt6_FOUND)
     src/gui/blendif_bar.cpp
     src/gui/blendif_bar.h
     src/gui/image_document.cpp
+    src/gui/color_picker.cpp
+    src/gui/color_picker.h
     ${STUDIO_FONTS}
     ${GRAINSTUDIO_ICON}
   )

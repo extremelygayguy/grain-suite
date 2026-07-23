@@ -49,14 +49,14 @@ struct PointillistParams {
     int phases = 1;           // stacked passes, 1..4
     // color
     MarkColorMode colorMode = MarkColorMode::Image;
-    float markColor[3] = {0.1f, 0.08f, 0.06f}; // Fixed mode ink
+    float markColor[3] = {0.0f, 0.0f, 0.0f}; // Fixed mode ink
     float jitter = 0.15f;     // Jitter mode: hue/value variation 0..1
     // Buckets mode: mark hue snaps to discrete buckets (6 = the R/Y/G/C/B/M
     // set a B&W mixer layer responds to), saturation pushed up so the
     // buckets separate cleanly under per-hue tonal remapping.
     int buckets = 6;              // 3..12 hue buckets
     float bucketSaturation = 0.5f; // 0..1 saturation boost toward vivid
-    float background[3] = {0.96f, 0.95f, 0.92f};
+    float background[3] = {1.0f, 1.0f, 1.0f};
     bool overpaint = false;   // marks over the photo instead of background
     uint64_t seed = 1;
 };

@@ -8,7 +8,7 @@
 #include <cstdlib>
 
 #include <QActionGroup>
-#include <QColorDialog>
+#include "gui/color_picker.h"
 #include <QCursor>
 #include <QComboBox>
 #include <QDialog>
@@ -1203,8 +1203,8 @@ void MainWindow::rebuildEditor() {
                                    .arg(c.name()));
             connect(btn, &QPushButton::clicked, this,
                     [this, &l, key, btn, current] {
-                        QColor picked = QColorDialog::getColor(
-                            current(), this, QStringLiteral("Pick color"));
+                        QColor picked = pickColor(
+                            current(), this);
                         if (!picked.isValid()) return;
                         l.params[key] = json::array({picked.redF(),
                                                      picked.greenF(),
@@ -1301,7 +1301,7 @@ void MainWindow::rebuildEditor() {
         form->addRow(QStringLiteral("Color mode"), colorCombo);
         if (sval("colorMode", "image") == QStringLiteral("fixed"))
             form->addRow(QStringLiteral("Mark color"),
-                         colorBtn("markColor", 0.1, 0.08, 0.06));
+                         colorBtn("markColor", 0.0, 0.0, 0.0));
         if (sval("colorMode", "image") == QStringLiteral("jitter"))
             form->addRow(QStringLiteral("Jitter"),
                          sliderRow(0, 1, 2, pval(l.params, "jitter", 0.15),
@@ -1316,7 +1316,7 @@ void MainWindow::rebuildEditor() {
                                    0.5, set("bucketSaturation")));
         }
         form->addRow(QStringLiteral("Background"),
-                     colorBtn("background", 0.96, 0.95, 0.92));
+                     colorBtn("background", 1.0, 1.0, 1.0));
         auto* overpaint = new QCheckBox;
         overpaint->setChecked(l.params.value("overpaint", false));
         connect(overpaint, &QCheckBox::toggled, this, [this, &l](bool on) {
@@ -1417,8 +1417,8 @@ void MainWindow::rebuildEditor() {
                                    .arg(current().name()));
             connect(btn, &QPushButton::clicked, this,
                     [this, &l, key, btn, current] {
-                        QColor picked = QColorDialog::getColor(
-                            current(), this, QStringLiteral("Pick color"));
+                        QColor picked = pickColor(
+                            current(), this);
                         if (!picked.isValid()) return;
                         l.params[key] = json::array({picked.redF(),
                                                      picked.greenF(),
@@ -1433,9 +1433,9 @@ void MainWindow::rebuildEditor() {
         };
         if (svalInk("inkMode", "fixed") == QStringLiteral("fixed"))
             form->addRow(QStringLiteral("Ink"),
-                         inkColorBtn("ink", 0.06, 0.05, 0.045));
+                         inkColorBtn("ink", 0.0, 0.0, 0.0));
         form->addRow(QStringLiteral("Paper"),
-                     inkColorBtn("paper", 0.97, 0.96, 0.93));
+                     inkColorBtn("paper", 1.0, 1.0, 1.0));
         auto* overpaintInk = new QCheckBox;
         overpaintInk->setChecked(l.params.value("overpaint", false));
         connect(overpaintInk, &QCheckBox::toggled, this, [this, &l](bool on) {
@@ -1533,8 +1533,8 @@ void MainWindow::rebuildEditor() {
                                    .arg(current().name()));
             connect(btn, &QPushButton::clicked, this,
                     [this, &l, key, btn, current] {
-                        QColor picked = QColorDialog::getColor(
-                            current(), this, QStringLiteral("Pick color"));
+                        QColor picked = pickColor(
+                            current(), this);
                         if (!picked.isValid()) return;
                         l.params[key] = json::array({picked.redF(),
                                                      picked.greenF(),
@@ -1549,9 +1549,9 @@ void MainWindow::rebuildEditor() {
         };
         if (svalV("inkMode", "fixed") == QStringLiteral("fixed"))
             form->addRow(QStringLiteral("Ink"),
-                         vColorBtn("ink", 0.06, 0.05, 0.045));
+                         vColorBtn("ink", 0.0, 0.0, 0.0));
         form->addRow(QStringLiteral("Paper"),
-                     vColorBtn("paper", 0.97, 0.96, 0.93));
+                     vColorBtn("paper", 1.0, 1.0, 1.0));
         auto* overV = new QCheckBox;
         overV->setChecked(l.params.value("overpaint", false));
         connect(overV, &QCheckBox::toggled, this, [this, &l](bool on) {
@@ -1704,8 +1704,8 @@ void MainWindow::rebuildEditor() {
             styleIt(current());
             connect(btn, &QPushButton::clicked, this,
                     [this, &l, key, current, styleIt] {
-                        QColor picked = QColorDialog::getColor(
-                            current(), this, QStringLiteral("Pick color"));
+                        QColor picked = pickColor(
+                            current(), this);
                         if (!picked.isValid()) return;
                         l.params[key] = json::array(
                             {picked.redF(), picked.greenF(), picked.blueF()});
