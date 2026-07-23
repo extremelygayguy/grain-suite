@@ -1,31 +1,11 @@
-# Dormant until this repo lands on GitHub: then every push builds
-# self-contained Windows and macOS apps as downloadable artifacts.
+# On every push, build a self-contained macOS app as a downloadable
+# artifact. (A Windows job lived here too but was removed — vcpkg builds
+# Qt from source on the runner, which is slow and brittle; build Windows
+# locally from BUILDING-WINDOWS.md when needed.)
 name: build
 on: [push, workflow_dispatch]
 
 jobs:
-  windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: lukka/run-vcpkg@v11
-      - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-          "-DCMAKE_TOOLCHAIN_FILE=${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake"
-      - name: Build
-        run: cmake --build build --config Release
-      - name: Test
-        run: build\Release\grain_tests.exe
-      - name: Deploy Qt
-        run: |
-          mkdir dist
-          copy build\Release\GrainStudio.exe dist\
-          vcpkg\installed\x64-windows\tools\Qt6\bin\windeployqt.exe dist\GrainStudio.exe
-      - uses: actions/upload-artifact@v4
-        with:
-          name: GrainStudio-windows-x64
-          path: dist/
-
   macos:
     runs-on: macos-latest
     steps:
