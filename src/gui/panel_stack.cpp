@@ -119,8 +119,10 @@ void CollapsiblePanel::mouseMoveEvent(QMouseEvent* e) {
     if (armed_ && !dragging_ &&
         (e->position().toPoint() - pressPos_).manhattanLength() >
             QApplication::startDragDistance()) {
-        dragging_ = true;
-        stack_->beginDrag(this, pressPos_.y());
+        if (stack_->beginDrag(this, pressPos_.y()))
+            dragging_ = true;
+        else
+            armed_ = false; // can't start mid-settle; ignore until next press
     }
     if (dragging_) {
         stack_->updateDrag(
@@ -220,10 +222,13 @@ void PanelStack::persistCollapsed() {
                    p->isCollapsed());
 }
 
-void PanelStack::beginDrag(CollapsiblePanel* p, int grabY) {
-    if (dropAnim_ && dropAnim_->state() == QAbstractAnimation::Running) return;
+bool PanelStack::beginDrag(CollapsiblePanel* p, int grabY) {
+    // A prior drop is still settling (drag_/gap_ not yet cleared): refuse, so
+    // the caller doesn't mark itself dragging and then drive the old panel.
+    if (dropAnim_ && dropAnim_->state() == QAbstractAnimation::Running)
+        return false;
     const int idx = indexOf(p);
-    if (idx < 0) return;
+    if (idx < 0) return false;
     drag_ = p;
     dragGrab_ = grabY;
     const QRect start = p->geometry();
@@ -238,6 +243,7 @@ void PanelStack::beginDrag(CollapsiblePanel* p, int grabY) {
     p->setHovered(true);
     p->raise();
     p->setGeometry(start);
+    return true;
 }
 
 void PanelStack::updateDrag(const QPoint& pos) {

@@ -125,6 +125,12 @@ public:
 
 private:
     float maskThreshold(int64_t x, int64_t y) const;
+    // Blue-noise mask lookup with per-tile scrambling (dihedral symmetry +
+    // toroidal offset, hashed by tile index) so the finite mask does not
+    // read as a repeating texture when tiled across a large plane. Tone
+    // stays exact (each tile is still the full threshold permutation) and
+    // the result is a pure function of (xs, ys, seed).
+    float sampleMask(int64_t xs, int64_t ys) const;
 
     int64_t w_ = 0, h_ = 0, y_ = 0;
     int threads_ = 0;

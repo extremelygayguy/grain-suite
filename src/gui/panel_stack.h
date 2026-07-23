@@ -71,7 +71,9 @@ public:
     void persistCollapsed();  // write every panel's collapsed flag
 
     // Drag protocol, driven by a panel's header (positions in stack coords).
-    void beginDrag(CollapsiblePanel* p, int grabY);
+    // beginDrag returns false if a drag cannot start right now (a prior drop
+    // is still animating); the caller must then not treat itself as dragging.
+    bool beginDrag(CollapsiblePanel* p, int grabY);
     void updateDrag(const QPoint& stackPos);
     void endDrag();
 

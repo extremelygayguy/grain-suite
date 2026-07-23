@@ -304,7 +304,10 @@ double PosterViewport::marginLinePlane(int edge) const {
 }
 
 int PosterViewport::edgeAt(const QPointF& w) const {
-    if (!hasLayout_) return None;
+    // Only grabbable when the markers are actually drawn (drawMargins gates
+    // on showOverlay_ too), so a hidden overlay can't leave invisible handles
+    // hijacking the cursor and swallowing pans.
+    if (!hasLayout_ || !showOverlay_) return None;
     const int G = kGutter;
     const double tol = 10.0;    // widget px, across the ruler track
     const double band = G + 6;  // grab from the gutter + a few px into the image

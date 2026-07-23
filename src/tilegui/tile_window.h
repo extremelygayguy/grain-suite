@@ -212,6 +212,10 @@ private:
     // Margin link toggles (window-wide). Both on = all four move together.
     bool linkLR_ = false;
     bool linkTB_ = false;
+    // Set while syncMarginFields pushes spec_ into the spinboxes, so the
+    // spinbox valueChanged (which updates the paired slider) can fire without
+    // re-entering setMarginMm.
+    bool marginSyncing_ = false;
 
     // Output / print settings — app-wide, persisted (see buildOutputGroup).
     QString printQueue_;    // CUPS queue name

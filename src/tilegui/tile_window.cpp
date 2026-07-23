@@ -2,6 +2,7 @@
 
 #include <QApplication>
 #include <QCheckBox>
+#include <QAbstractSpinBox>
 #include <QComboBox>
 #include <QLineEdit>
 #include <QPushButton>
@@ -618,6 +619,10 @@ TileWindow::TileWindow() {
         if (loadingJob_ || i < 0 || i == cur_ ||
             i >= static_cast<int>(jobs_.size()))
             return;
+        if (undoTimer_->isActive()) { // commit the pending edit to THIS job
+            undoTimer_->stop();       // before switching, or it is lost from
+            commitUndoState();        // its undo history
+        }
         stashJob();
         loadJob(i);
     });
@@ -636,11 +641,18 @@ TileWindow::TileWindow() {
     controlScroll_->setWidget(buildControls());
     controlScroll_->setWidgetResizable(true);
     controlScroll_->setFrameShape(QFrame::NoFrame);
+    // The control column owns a fixed-ish width band: it never scrolls
+    // sideways (fields shrink/elide to fit instead) and can't be crushed
+    // below a usable minimum by the viewport.
+    controlScroll_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    controlScroll_->setMinimumWidth(260);
 
     auto* split = new QSplitter;
     split->addWidget(controlScroll_);
     split->addWidget(center);
-    split->setStretchFactor(1, 1);
+    split->setStretchFactor(0, 0);      // panel holds its width
+    split->setStretchFactor(1, 1);      // viewport takes the slack
+    split->setCollapsible(0, false);    // never collapse the controls
     split->setSizes({340, 940});
     setCentralWidget(split);
 
@@ -949,7 +961,7 @@ QWidget* TileWindow::buildControls() {
         const double v[4] = {spec_.marginLeft, spec_.marginRight,
                              spec_.marginTop, spec_.marginBottom};
         QWidget* row = dimensionRow(
-            u, 0, 50, v[edge], 0,
+            u, 0, 100, v[edge], 0, // max matches setMarginMm's 100mm clamp
             [this, edge](double mm) { setMarginMm(edge, mm); }, &sp);
         marginSpin_[edge] = sp;
         return row;
@@ -1306,6 +1318,34 @@ QWidget* TileWindow::buildControls() {
     stack->applySavedState(); // restore saved order + collapsed flags
     lay->addWidget(stack);
     lay->addStretch(1);
+
+    // A combo's minimum size hint is based on its full text (the printer
+    // queue name is ~250px), so even a short minimumContentsLength leaves it
+    // forcing the whole column — and thus the panel — wider than the
+    // splitter allows, clipping every field. Give the combos an Ignored
+    // horizontal policy so the layout owns their width: they fill the column
+    // and elide, shrinking to a small floor rather than pushing it wider.
+    // Spin boxes keep their natural width (they never overflowed and want
+    // room for their value + " mm" suffix); fields still grow to fill.
+    for (QComboBox* cb : host->findChildren<QComboBox*>()) {
+        cb->setSizeAdjustPolicy(
+            QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        cb->setMinimumContentsLength(4);
+        cb->setSizePolicy(QSizePolicy::Ignored,
+                          cb->sizePolicy().verticalPolicy());
+        cb->setMinimumWidth(52);
+    }
+    for (QFormLayout* fl : host->findChildren<QFormLayout*>())
+        fl->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+
+    // The levels histogram and tone curve ship with a 260px minimum width
+    // (fine for Grain Studio's wider panel). Here that minimum would hold
+    // the whole control column wider than its own width whenever the column
+    // is narrow, clipping every field above them. Let them fall to a compact
+    // floor and grow to fill upward, so the column can shrink to its own
+    // minimum without any content overflowing.
+    if (levels_) levels_->setMinimumWidth(140);
+    if (curve_) curve_->setMinimumWidth(140);
     return host;
 }
 
@@ -1942,7 +1982,12 @@ void TileWindow::undo() {
 
 void TileWindow::redo() {
     Job* j = currentJob();
-    if (!j || j->redo.empty()) {
+    if (!j) return;
+    if (undoTimer_->isActive()) { // commit the in-progress edit first; this
+        undoTimer_->stop();       // also clears the redo stack (a fresh edit
+        commitUndoState();        // invalidates redo), matching undo()
+    }
+    if (j->redo.empty()) {
         statusBar()->showMessage(QStringLiteral("Nothing to redo"), 2000);
         return;
     }
@@ -1958,6 +2003,7 @@ void TileWindow::redo() {
 // ------------------------------------------------------------------ margins
 
 void TileWindow::setMarginMm(int edge, double mm) {
+    if (marginSyncing_) return; // re-entry from field sync; spec already set
     mm = std::clamp(mm, 0.0, 100.0);
     double& L = spec_.marginLeft;
     double& R = spec_.marginRight;
@@ -1980,11 +2026,13 @@ void TileWindow::syncMarginFields() {
     const double v[4] = {spec_.marginLeft, spec_.marginRight, spec_.marginTop,
                          spec_.marginBottom};
     const Unit u = static_cast<Unit>(unit_);
+    // Let the spinbox valueChanged fire so each paired slider tracks it; the
+    // marginSyncing_ guard makes the resulting setMarginMm call a no-op, so
+    // we get the slider update without recursion.
+    marginSyncing_ = true;
     for (int i = 0; i < 4; ++i)
-        if (marginSpin_[i]) {
-            QSignalBlocker block(marginSpin_[i]); // don't re-enter setMarginMm
-            marginSpin_[i]->setValue(mmToUnit(v[i], u));
-        }
+        if (marginSpin_[i]) marginSpin_[i]->setValue(mmToUnit(v[i], u));
+    marginSyncing_ = false;
 }
 
 void TileWindow::resolveLayout() {

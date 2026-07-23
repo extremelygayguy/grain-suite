@@ -90,14 +90,20 @@ uint64_t splitmix(uint64_t& s) {
     return z ^ (z >> 31);
 }
 
-// Stateless coordinate hash (splitmix64 finalizer) -> [0,1).
-float hash01(uint64_t x) {
+// Stateless 64-bit coordinate hash (splitmix64 finalizer).
+uint64_t hashU64(uint64_t x) {
     x ^= x >> 30;
     x *= 0xbf58476d1ce4e5b9ull;
     x ^= x >> 27;
     x *= 0x94d049bb133111ebull;
     x ^= x >> 31;
-    return static_cast<float>(x >> 11) * (1.0f / 9007199254740992.0f);
+    return x;
+}
+
+// Stateless coordinate hash (splitmix64 finalizer) -> [0,1).
+float hash01(uint64_t x) {
+    return static_cast<float>(hashU64(x) >> 11) *
+           (1.0f / 9007199254740992.0f);
 }
 
 std::vector<float> buildBlueNoise(uint32_t seedIn) {
@@ -372,21 +378,47 @@ float PlaneScreener::proceduralThreshold(int64_t x, int64_t y) const {
         break;
     }
     if (p_.blueMix > 0.0f) {
-        const float b =
-            (*mask_)[static_cast<size_t>(y % maskSize_) * maskSize_ +
-                     (x % maskSize_)];
+        const float b = sampleMask(x, y);
         v = (1.0f - p_.blueMix) * v + p_.blueMix * b;
     }
     const int bin = std::clamp(static_cast<int>(v * 4096.0f), 0, 4095);
     return (*noiseCdf_)[static_cast<size_t>(bin)];
 }
 
+float PlaneScreener::sampleMask(int64_t xs, int64_t ys) const {
+    const int N = maskSize_;
+    if (N <= 1) return (*mask_)[0];
+    // Tile-local coordinate (floor-mod so negative plane coords tile too).
+    auto modN = [N](int64_t v) {
+        int r = static_cast<int>(v % N);
+        return r < 0 ? r + N : r;
+    };
+    int lx = modN(xs), ly = modN(ys);
+    const int64_t tx = (xs - lx) / N, ty = (ys - ly) / N;
+
+    // One hash per tile drives a dihedral symmetry + a toroidal offset.
+    // Every such transform is a bijection of the tile's cells, so the tile
+    // still holds the full threshold permutation (coverage stays exact) and,
+    // because the mask is toroidal, each transformed tile is itself valid
+    // blue noise; only the global 128-cell periodicity is broken.
+    const uint64_t r =
+        hashU64(static_cast<uint64_t>(p_.seed) * 0x9e3779b97f4a7c15ull ^
+                static_cast<uint64_t>(tx) * 0xc2b2ae3d27d4eb4full ^
+                static_cast<uint64_t>(ty) * 0x165667b19e3779f9ull);
+    const int sym = static_cast<int>(r & 7u);
+    const int M = N - 1;
+    if (sym & 1) std::swap(lx, ly);
+    if (sym & 2) lx = M - lx;
+    if (sym & 4) ly = M - ly;
+    lx = (lx + static_cast<int>((r >> 8) % static_cast<uint64_t>(N))) % N;
+    ly = (ly + static_cast<int>((r >> 24) % static_cast<uint64_t>(N))) % N;
+    return (*mask_)[static_cast<size_t>(ly) * N + lx];
+}
+
 float PlaneScreener::maskThreshold(int64_t x, int64_t y) const {
     if (isMaskScreen(p_.type)) {
         const int64_t xs = x / p_.dotSize, ys = y / p_.dotSize;
-        if (p_.type == ScreenType::BlueNoise)
-            return (*mask_)[static_cast<size_t>(ys % maskSize_) * maskSize_ +
-                            (xs % maskSize_)];
+        if (p_.type == ScreenType::BlueNoise) return sampleMask(xs, ys);
         return proceduralThreshold(xs, ys);
     }
     switch (p_.type) {
