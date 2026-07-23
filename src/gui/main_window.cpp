@@ -2414,6 +2414,24 @@ void MainWindow::exportImage() {
         QStringLiteral("Open in default app when done"));
     openAfter->setChecked(
         QSettings().value(QStringLiteral("openAfterExport"), true).toBool());
+    auto* colour = new QComboBox;
+    colour->addItems({QStringLiteral("RGB"), QStringLiteral("Greyscale")});
+    colour->setCurrentIndex(
+        QSettings().value(QStringLiteral("exportGray"), false).toBool() ? 1 : 0);
+    auto* graySpace = new QComboBox;
+    graySpace->addItems({QStringLiteral("Gamma 2.2 (sGray)"),
+                         QStringLiteral("Gamma 1.8"), QStringLiteral("Linear")});
+    graySpace->setCurrentIndex(
+        QSettings().value(QStringLiteral("exportGrayGamma"), 0).toInt());
+    graySpace->setEnabled(colour->currentIndex() == 1);
+    graySpace->setToolTip(QStringLiteral(
+        "Grey working gamma embedded in the single-channel output — the "
+        "Photoshop 'Gray Gamma' convention. 16-bit greyscale is ~1/3 the "
+        "file size."));
+    connect(colour, &QComboBox::currentIndexChanged, graySpace,
+            [graySpace](int i) { graySpace->setEnabled(i == 1); });
+    form->addRow(QStringLiteral("Colour"), colour);
+    form->addRow(QStringLiteral("Grey space"), graySpace);
     form->addRow(QStringLiteral("Bit depth"), depth);
     form->addRow(QStringLiteral("DPI"), dpi);
     form->addRow(QStringLiteral("TIFF compression"), comp);
@@ -2432,6 +2450,10 @@ void MainWindow::exportImage() {
                          QFileInfo(path).absolutePath());
     QSettings().setValue(QStringLiteral("openAfterExport"),
                          openAfter->isChecked());
+    QSettings().setValue(QStringLiteral("exportGray"),
+                         colour->currentIndex() == 1);
+    QSettings().setValue(QStringLiteral("exportGrayGamma"),
+                         graySpace->currentIndex());
     const bool openWhenDone = openAfter->isChecked();
     if (QFileInfo::exists(path) &&
         QMessageBox::question(this, QStringLiteral("Export"),
@@ -2445,6 +2467,9 @@ void MainWindow::exportImage() {
     wopt.dpi = static_cast<float>(dpi->value());
     wopt.compression = comp->currentText().toStdString();
     wopt.icc = doc_->info().icc;
+    wopt.grayscale = colour->currentIndex() == 1;
+    const double kGrayGammas[] = {2.2, 1.8, 1.0};
+    wopt.grayGamma = kGrayGammas[std::clamp(graySpace->currentIndex(), 0, 2)];
     bool wantPlate = plate->isChecked();
 
     exporting_.store(true);

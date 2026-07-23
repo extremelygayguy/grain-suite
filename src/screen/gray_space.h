@@ -69,4 +69,14 @@ private:
     std::vector<float> buf_;
 };
 
+// Output-side greyscale export. grayProfileIcc: the ICC bytes of a Gray
+// profile at `gamma` for embedding. makeGrayWriter: wraps a 1-channel
+// `inner` writer (opened tagged with that gray profile) so that encoded
+// RGB rows handed to it are converted to working-gray first.
+std::vector<uint8_t> grayProfileIcc(double gamma);
+std::unique_ptr<ImageWriter> makeGrayWriter(std::unique_ptr<ImageWriter> inner,
+                                            int width,
+                                            const std::vector<uint8_t>& srcIcc,
+                                            int channels, const GraySpace& gs);
+
 } // namespace grain::screen

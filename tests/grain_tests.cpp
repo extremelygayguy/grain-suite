@@ -18,6 +18,7 @@
 #include "grain/adjust_layers.h"
 #include "grain/high_pass.h"
 #include "grain/voronoi_stipple.h"
+#include "screen/gray_space.h"
 #include "gpu/voronoi_gpu.h"
 
 using namespace grain;
@@ -816,6 +817,22 @@ void testHighlightShadowRecovery() {
     CHECK(g0[0] < 1e-4f && g1[0] > 1.0f - 1e-4f);
 }
 
+void testGrayscaleExport() {
+    // A gray ICC is produced and non-trivial.
+    auto icc = screen::grayProfileIcc(2.2);
+    CHECK(icc.size() > 100);
+    // RGB -> gray conversion: endpoints pinned, mid stays mid, monotone.
+    screen::GraySpace gs;
+    gs.gamma = 2.2;
+    screen::GrayConverter conv({}, 3, gs); // untagged => sRGB source
+    float rgb[9] = {0, 0, 0, 0.5f, 0.5f, 0.5f, 1, 1, 1};
+    float g[3] = {0, 0, 0};
+    conv.toGray(rgb, g, 3);
+    CHECK(g[0] < 1e-3f);
+    CHECK(g[2] > 1.0f - 1e-3f);
+    CHECK(g[1] > g[0] + 0.05f && g[1] < g[2] - 0.05f);
+}
+
 void testRawReaderOnWorkerThread() {
     // Regression: RawReader must be constructible on a std::thread with the
     // default 512KB macOS stack (LibRaw state used to live on the stack and
@@ -1234,6 +1251,7 @@ int main() {
     testRegionMatchesPipeline();
     testBasePointOps();
     testHighlightShadowRecovery();
+    testGrayscaleExport();
     testLayerResponseControls();
     testPointillistStipple();
     testInkStipple();

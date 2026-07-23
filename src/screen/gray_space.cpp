@@ -100,4 +100,50 @@ void GrayReader::readRows(int count, float* dst) {
     });
 }
 
+std::vector<uint8_t> grayProfileIcc(double gamma) {
+    cmsHPROFILE p = makeGrayProfile(gamma);
+    cmsUInt32Number n = 0;
+    if (!cmsSaveProfileToMem(p, nullptr, &n) || n == 0) {
+        cmsCloseProfile(p);
+        return {};
+    }
+    std::vector<uint8_t> bytes(n);
+    cmsSaveProfileToMem(p, bytes.data(), &n);
+    cmsCloseProfile(p);
+    bytes.resize(n);
+    return bytes;
+}
+
+namespace {
+class GrayWriter final : public ImageWriter {
+public:
+    GrayWriter(std::unique_ptr<ImageWriter> inner, int width,
+               const std::vector<uint8_t>& srcIcc, int channels,
+               const GraySpace& gs)
+        : inner_(std::move(inner)), width_(width),
+          conv_(srcIcc, channels, gs) {}
+    void writeRows(int count, const float* src) override {
+        const int64_t px = static_cast<int64_t>(count) * width_;
+        gray_.resize(static_cast<size_t>(px));
+        conv_.toGray(src, gray_.data(), px);
+        inner_->writeRows(count, gray_.data());
+    }
+    void finish() override { inner_->finish(); }
+
+private:
+    std::unique_ptr<ImageWriter> inner_;
+    int width_;
+    GrayConverter conv_;
+    std::vector<float> gray_;
+};
+} // namespace
+
+std::unique_ptr<ImageWriter> makeGrayWriter(std::unique_ptr<ImageWriter> inner,
+                                            int width,
+                                            const std::vector<uint8_t>& srcIcc,
+                                            int channels, const GraySpace& gs) {
+    return std::make_unique<GrayWriter>(std::move(inner), width, srcIcc,
+                                        channels, gs);
+}
+
 } // namespace grain::screen

@@ -30,6 +30,10 @@ struct WriterOptions {
     float dpi = 0.0f; // 0 = omit resolution metadata
     std::vector<uint8_t> icc;
     std::string compression = "zip"; // tiff: none | lzw | zip
+    // Greyscale output: convert the RGB result to a single 16-bit channel
+    // with the chosen gray working gamma, embedding a matching Gray ICC.
+    bool grayscale = false;
+    double grayGamma = 2.2; // 2.2 (~sGray) | 1.8 | 1.0 (linear)
 };
 
 class ImageWriter {

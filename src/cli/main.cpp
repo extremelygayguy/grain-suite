@@ -52,6 +52,8 @@ struct Args {
     int tile = 512;
     int threads = 0;
     std::string rawHighlight;
+    bool gray = false;
+    float grayGamma = 2.2f;
     int64_t width = 0, height = 0; // 0 = command default
 };
 
@@ -77,6 +79,8 @@ Args parseArgs(int argc, char** argv) {
         else if (k == "--tile") a.tile = std::stoi(need(k.c_str()));
         else if (k == "--threads") a.threads = std::stoi(need(k.c_str()));
         else if (k == "--raw-highlight") a.rawHighlight = need(k.c_str());
+        else if (k == "--gray" || k == "--grayscale") a.gray = true;
+        else if (k == "--gray-gamma") a.grayGamma = std::stof(need(k.c_str()));
         else if (k == "--width") a.width = std::stoll(need(k.c_str()));
         else if (k == "--height") a.height = std::stoll(need(k.c_str()));
         else throw std::runtime_error("unknown option: " + k);
@@ -134,6 +138,8 @@ int cmdApply(const Args& a) {
     wopt.dpi = a.dpi;
     wopt.icc = info.icc; // pass the source profile through
     wopt.compression = a.compression;
+    wopt.grayscale = a.gray;
+    wopt.grayGamma = a.grayGamma;
 
     auto writer = openWriter(a.output, info.width, info.height, info.channels, wopt);
     ColorManager cm(info.icc, info.channels);

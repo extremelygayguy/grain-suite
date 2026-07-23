@@ -1,5 +1,7 @@
 #include "io/image_io.h"
 
+#include "screen/gray_space.h"
+
 #include <cctype>
 #include <stdexcept>
 
@@ -26,6 +28,19 @@ std::unique_ptr<ImageReader> openReader(const std::string& path) {
 std::unique_ptr<ImageWriter> openWriter(const std::string& path, int64_t width,
                                         int64_t height, int channels,
                                         const WriterOptions& opt) {
+    if (opt.grayscale && channels >= 3) {
+        // Open the real file as 1-channel tagged with the gray profile,
+        // then wrap it so the RGB pipeline output is reduced to gray.
+        WriterOptions inner = opt;
+        inner.grayscale = false;
+        inner.icc = screen::grayProfileIcc(opt.grayGamma);
+        auto innerW = openWriter(path, width, height, 1, inner);
+        screen::GraySpace gs;
+        gs.gamma = opt.grayGamma;
+        return screen::makeGrayWriter(std::move(innerW),
+                                      static_cast<int>(width), opt.icc,
+                                      channels, gs);
+    }
     std::string ext = extensionLower(path);
     if (ext == "tif" || ext == "tiff")
         return openTiffWriter(path, width, height, channels, opt);
