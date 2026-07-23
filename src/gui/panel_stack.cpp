@@ -6,6 +6,7 @@
 #include <QPainter>
 #include <QPropertyAnimation>
 #include <QSettings>
+#include <QSignalBlocker>
 #include <QVBoxLayout>
 #include <algorithm>
 
@@ -205,6 +206,10 @@ void PanelStack::applySavedState() {
         const bool c =
             s.value(key_ + QStringLiteral("/collapsed/") + p->panelId(), false)
                 .toBool();
+        // Block collapsedChanged: it feeds persistCollapsed (which rewrites
+        // every panel), so an unblocked restore of n panels would issue
+        // O(n^2) QSettings writes just re-storing the values we just read.
+        const QSignalBlocker block(p);
         p->setCollapsed(c, /*animate=*/false);
     }
 }

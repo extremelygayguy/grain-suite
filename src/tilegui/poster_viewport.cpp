@@ -3,6 +3,7 @@
 #include <QFontMetrics>
 #include <QMouseEvent>
 #include <QPainter>
+#include <algorithm>
 #include <cmath>
 
 namespace grain {
@@ -181,8 +182,22 @@ void PosterViewport::drawRulers(QPainter& p) {
     const double lastMM = tile::pxToMm(static_cast<double>(std::max(lo_.planeW,
                                                               lo_.planeH)),
                                  lo_.dpi);
-    int idx = 0;
-    for (double mm = 0; mm <= lastMM + minorMM; mm += minorMM, ++idx) {
+    // Iterate only ticks that can land in the visible gutters. Off-screen
+    // ticks were being computed (mmToPx + imageToWidget) and discarded on
+    // every paint — thousands of them when zoomed into a large poster, on
+    // every pan/hover/drag. idx stays anchored to mm=0 so majors (idx%5) sit
+    // exactly where they did before.
+    const double visLo = std::max(
+        0.0, std::min(tile::pxToMm(widgetToImage(G, 0).x(), lo_.dpi),
+                      tile::pxToMm(widgetToImage(0, G).y(), lo_.dpi)));
+    const double visHi = std::min(
+        lastMM, std::max(tile::pxToMm(widgetToImage(width(), 0).x(), lo_.dpi),
+                         tile::pxToMm(widgetToImage(0, height()).y(), lo_.dpi)));
+    const QFontMetrics fm(p.font());
+    for (int idx = std::max(0, static_cast<int>(std::floor(visLo / minorMM)));;
+         ++idx) {
+        const double mm = idx * minorMM;
+        if (mm > visHi + minorMM) break;
         const bool major = (idx % 5 == 0);
         const double plane = tile::mmToPx(mm, lo_.dpi);
         // Top ruler (x axis).
@@ -208,7 +223,7 @@ void PosterViewport::drawRulers(QPainter& p) {
                 p.drawLine(G - len, y, G - 1, y);
                 if (major) {
                     const QString s = label(mm);
-                    const int tw = QFontMetrics(p.font()).horizontalAdvance(s);
+                    const int tw = fm.horizontalAdvance(s);
                     p.save();
                     p.translate(G - len - 3, y);
                     p.rotate(-90);

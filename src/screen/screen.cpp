@@ -386,8 +386,11 @@ float PlaneScreener::proceduralThreshold(int64_t x, int64_t y) const {
 }
 
 float PlaneScreener::sampleMask(int64_t xs, int64_t ys) const {
-    const int N = maskSize_;
-    if (N <= 1) return (*mask_)[0];
+    // Compile-time constant (the mask is always kBlueNoiseSize when this
+    // runs), so the per-pixel modulos and divisions below strength-reduce to
+    // bit ops instead of hardware integer division.
+    constexpr int N = kBlueNoiseSize;
+    static_assert((N & (N - 1)) == 0, "blue-noise mask size must be 2^k");
     // Tile-local coordinate (floor-mod so negative plane coords tile too).
     auto modN = [N](int64_t v) {
         int r = static_cast<int>(v % N);

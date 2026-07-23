@@ -131,6 +131,9 @@ private:
     void reloadPrintCaps();       // query queue caps, clamp saved choices
     void refreshOutputChoices();  // repopulate quality/media/source combos
     void savePrintSettings();     // members -> QSettings
+    // CUPS queue enumeration forks lpstat, so cache it for the session
+    // instead of re-running it on every control rebuild (undo/redo/tab/unit).
+    const std::vector<PrinterInfo>& cachedPrinters();
 
     // --- job management ---
     Job* currentJob();
@@ -225,6 +228,8 @@ private:
     int printCopies_ = 1;
     QString printSheets_;   // page-range ("" = all); session-only
     PrinterCaps printCaps_; // cached caps of printQueue_
+    std::vector<PrinterInfo> printerCache_; // CUPS queues (see cachedPrinters)
+    bool printerCacheValid_ = false;
 
     // --- widgets ---
     PosterViewport* viewport_ = nullptr;

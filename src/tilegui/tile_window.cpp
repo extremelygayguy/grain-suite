@@ -1367,7 +1367,7 @@ QWidget* TileWindow::buildOutputGroup() {
     auto* form = new QFormLayout(box);
 
     printerBox_ = new QComboBox;
-    const std::vector<PrinterInfo> printers = listPrinters();
+    const std::vector<PrinterInfo>& printers = cachedPrinters();
     for (const PrinterInfo& p : printers)
         printerBox_->addItem(
             QString::fromStdString(
@@ -1446,6 +1446,14 @@ QWidget* TileWindow::buildOutputGroup() {
     return box;
 }
 
+const std::vector<PrinterInfo>& TileWindow::cachedPrinters() {
+    if (!printerCacheValid_) {
+        printerCache_ = listPrinters(); // one lpstat fork per session
+        printerCacheValid_ = true;
+    }
+    return printerCache_;
+}
+
 void TileWindow::loadPrintSettings() {
     QSettings s;
     printQueue_ = s.value(QStringLiteral("print/queue")).toString();
@@ -1455,7 +1463,7 @@ void TileWindow::loadPrintSettings() {
     printCopies_ = s.value(QStringLiteral("print/copies"), 1).toInt();
     // Sheets range is inherently per-image, so it is session-only.
     if (printQueue_.isEmpty()) { // first run: adopt the system default queue
-        const std::vector<PrinterInfo> printers = listPrinters();
+        const std::vector<PrinterInfo>& printers = cachedPrinters();
         for (const PrinterInfo& p : printers)
             if (p.isDefault) {
                 printQueue_ = QString::fromStdString(p.name);
