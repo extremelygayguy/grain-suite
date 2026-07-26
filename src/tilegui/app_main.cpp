@@ -64,8 +64,11 @@ int main(int argc, char** argv) {
     //   TileStudio <images…> --export-pdf <out.pdf>  render current + export
     //   TileStudio <images…> --export-all <dir>      batch export all jobs
     //   TileStudio <images…> --render                preflight, stay open
+    //   TileStudio --calibrate-target <out.pdf>      build the calibration
+    //                                               wizard and write its
+    //                                               round-1 target sheet
     QStringList imageArgs;
-    QString exportArg, exportAllArg;
+    QString exportArg, exportAllArg, calTargetArg;
     bool renderArg = false;
     for (int i = 1; i < argc; ++i) {
         const QString a = QString::fromLocal8Bit(argv[i]);
@@ -73,6 +76,8 @@ int main(int argc, char** argv) {
             exportArg = QString::fromLocal8Bit(argv[++i]);
         else if (a == QStringLiteral("--export-all") && i + 1 < argc)
             exportAllArg = QString::fromLocal8Bit(argv[++i]);
+        else if (a == QStringLiteral("--calibrate-target") && i + 1 < argc)
+            calTargetArg = QString::fromLocal8Bit(argv[++i]);
         else if (a == QStringLiteral("--render"))
             renderArg = true;
         else
@@ -82,9 +87,15 @@ int main(int argc, char** argv) {
     grain::TileWindow win;
     win.show();
     for (const QString& p : imageArgs) win.openImagePath(p);
-    if (imageArgs.isEmpty() && exportArg.isEmpty() && exportAllArg.isEmpty())
+    if (imageArgs.isEmpty() && exportArg.isEmpty() && exportAllArg.isEmpty() &&
+        calTargetArg.isEmpty())
         win.restoreSession(); // reopen last session's images
     app.attach(&win);         // deliver queued Finder/Dock opens
+
+    // The calibration sheet needs no image open — it IS the artwork — so this
+    // hook is synchronous and exits without entering the event loop.
+    if (!calTargetArg.isEmpty())
+        return win.writeCalibrationTargetTo(calTargetArg) ? 0 : 1;
 
     if (!exportArg.isEmpty()) {
         int result = 1;

@@ -68,10 +68,14 @@ add_library(graincore STATIC
   src/tile/layout.cpp
   src/tile/marks.cpp
   src/tile/sheet_raster.cpp
+  src/tile/cal_sheet.cpp
   src/screen/screen.cpp
   src/screen/plane_writer.cpp
   src/screen/gray_space.cpp
   src/screen/tone.cpp
+  src/screen/transfer.cpp
+  src/screen/linearize.cpp
+  src/screen/printer_profile.cpp
 )
 target_include_directories(graincore PUBLIC src ${FFTW_INCLUDE_DIR}
   ${LCMS2_INCLUDE_DIR} ${LIBRAW_INCLUDE_DIR})
@@ -90,6 +94,17 @@ else()
   target_sources(graincore PRIVATE src/gpu/voronoi_gpu_stub.cpp)
 endif()
 target_compile_options(graincore PRIVATE -Wall -Wextra)
+
+# Every target we author gets the same warnings. This used to be set on
+# graincore alone, which left both GUIs, the two CLIs and both test binaries
+# — most of the tree — compiling with no warning flags at all, so "builds
+# clean" was a claim nobody could actually check. Applied via a helper rather
+# than per-target so a new executable cannot quietly opt out.
+function(grain_warnings tgt)
+  if(TARGET ${tgt})
+    target_compile_options(${tgt} PRIVATE -Wall -Wextra)
+  endif()
+endfunction()
 
 add_executable(graingen src/cli/main.cpp)
 target_link_libraries(graingen PRIVATE graincore)
@@ -167,6 +182,12 @@ if(Qt6_FOUND)
     src/tilegui/tile_window.h
     src/tilegui/poster_viewport.cpp
     src/tilegui/poster_viewport.h
+    src/tilegui/print_settings_form.cpp
+    src/tilegui/print_settings_form.h
+    src/tilegui/cal_sheet_widget.cpp
+    src/tilegui/cal_sheet_widget.h
+    src/tilegui/calibration_window.cpp
+    src/tilegui/calibration_window.h
     src/gui/style_kit.cpp
     src/gui/style_kit.h
     src/gui/viewport.cpp
@@ -212,3 +233,8 @@ add_test(NAME grain_tests COMMAND grain_tests)
 add_executable(tile_tests tests/tile_tests.cpp)
 target_link_libraries(tile_tests PRIVATE graincore)
 add_test(NAME tile_tests COMMAND tile_tests)
+
+foreach(t graingen lre make_icon make_tile_icon GrainStudio LaserRasterEngine
+          grain_tests tile_tests)
+  grain_warnings(${t})
+endforeach()

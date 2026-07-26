@@ -35,10 +35,53 @@ pages = pixel-perfect. Printer reports **600dpi** max (driverless) and
 `lp`-submit with forced `print-scaling=none`); `lre --print/--printers/
 --print-caps/--quality/--media-type/--source/--copies`; Laser Raster Engine
 **Print…** dialog (⌘P) populated live from the queue's own option set.
-Still to do: PWG-raster `black_1` path (the printer accepts native 1-bit —
-even more direct than PDF), and measured tone calibration (ColorMunki via
-ArgyllCMS spot-reads; the screener's transfer LUT is the target — user
-will likely use ChromIQ strip-read instead of hand spot-reads).
+**Correction (2026-07-25): the printer does NOT accept native 1-bit.** An
+earlier note here proposed a PWG-raster `black_1` path on the strength of
+`cupsd` advertising `black_1` on the queue. That is a CUPS-level fiction,
+not a device capability: the AirPrint PPD declares
+`*ColorModel Gray: <</cupsColorSpace 18/cupsBitsPerColor 8/…>>` (sGray,
+**8 bits**) with `*APURFVersion: 1.4`, and dumping the raster the real
+filter chain produces confirms sGray/8bpp at every quality. The genuinely
+more direct path is **self-produced Apple Raster**: the PPD carries
+`*cupsFilter2: "image/urf image/urf 10 -"`, so URF we generate ourselves
+passes to the backend untouched. Pure 0/255 bytes in an 8-bit channel are
+still a mathematical no-op for any downstream threshold, so 1:1 delivery
+holds — it just costs 8× the bytes.
+
+**1200 dpi IS reachable (2026-07-25).** Resolution is not a settable
+option — `lpoptions -l` offers none and the queue reports
+`printer-resolution-supported = 600dpi` — but the PPD maps quality to
+resolution directly:
+
+```
+*cupsPrintQuality Draft:  HWResolution [300 300]
+*cupsPrintQuality Normal: HWResolution [600 600]
+*cupsPrintQuality High:   HWResolution [1200 1200]
+```
+
+Verified by running the real chain offline and reading the raster header:
+`-o cupsPrintQuality=High` yields `HWResolution = 1200x1200`, 9513 x 13623 px.
+**Consequence: `--dpi` and the quality flag must agree.** A 1200 dpi plane
+submitted at Normal is downsampled to 600 and comes back with 242 distinct
+grey levels — the screen is destroyed. The submission path therefore derives
+quality from dpi unless the user overrides it.
+
+**Page sizes must snap to whole device pixels (2026-07-25).** A4 in mm is
+not an integer number of device pixels (210 mm at 1200 dpi = 9921.26 px), so
+anything positioned from the page edge inherits a fractional offset and the
+renderer resamples every edge. Measured on the pixelgrid target at 1200 dpi:
+A4 as-declared gives 4 distinct raster values and **13.94% blended pixels**
+(0/255 plus a symmetric pair either side of mid-grey — the signature of a
+constant sub-pixel phase); the same page snapped to 9920 x 14030 px gives
+**2 values and 0.0000% blending**, i.e. exactly the dots we screened. The
+snap costs 27 microns of page size and leaves the printable area unchanged.
+This was invisible in the §1 loupe validation because a 12%-grey edge pixel
+never develops toner.
+
+Still to do: measured tone calibration is now built (visual-match
+linearization, `src/screen/linearize.*`); what remains is a self-produced
+URF writer and settling whether HQ1200 is true 1200x1200 addressability or
+600 dpi plus enhancement — only a print-and-measure test answers that.
 
 **Scope decision (2026-07-20)**: grain-stack integration was removed from
 the RIP. LRE is a print utility: it consumes a *finished* image

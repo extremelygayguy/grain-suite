@@ -8,6 +8,7 @@
 #include <stdexcept>
 
 #include "core/parallel.h"
+#include "screen/transfer.h"
 
 namespace grain::screen {
 
@@ -341,6 +342,12 @@ PlaneScreener::PlaneScreener(int64_t w, int64_t h, const ScreenParams& p,
 
     // Fold gamma decode + calibration + highlight cutoff into one table:
     // screening reads coverage_[grayByte], nothing else.
+    //
+    // The size guard is not decoration: the interpolation below reads
+    // lut[i+1] with i clamped to 254, so any non-empty LUT shorter than 256
+    // entries is a read past the end with no other check anywhere in the
+    // tree. See screen/transfer.h for the domain this table lives in.
+    validateTransfer(p_.lut);
     for (int v = 0; v < 256; ++v) {
         float c = 1.0f - static_cast<float>(
                              std::pow(v / 255.0, p_.grayGamma));
@@ -392,7 +399,7 @@ float PlaneScreener::sampleMask(int64_t xs, int64_t ys) const {
     constexpr int N = kBlueNoiseSize;
     static_assert((N & (N - 1)) == 0, "blue-noise mask size must be 2^k");
     // Tile-local coordinate (floor-mod so negative plane coords tile too).
-    auto modN = [N](int64_t v) {
+    auto modN = [](int64_t v) {   // N is constexpr; capturing it is a warning
         int r = static_cast<int>(v % N);
         return r < 0 ? r + N : r;
     };

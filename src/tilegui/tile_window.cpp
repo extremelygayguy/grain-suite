@@ -44,7 +44,9 @@
 #include <QUrl>
 
 #include <fstream>
+#include <iterator>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <thread>
 
 #include "core/parallel.h"
@@ -58,9 +60,12 @@
 #include "io/print_cups.h"
 #include "io/resample_reader.h"
 #include "screen/plane_writer.h"
+#include "screen/transfer.h"
 #include "tile/marks.h"
 #include "tile/sheet_raster.h"
+#include "tilegui/calibration_window.h"
 #include "tilegui/poster_viewport.h"
+#include "tilegui/print_settings_form.h"
 #include "tilegui/units.h"
 
 namespace grain {
@@ -545,6 +550,40 @@ void settingsFromJson(const json& j, tile::PosterSpec& spec,
     sp.grayGamma = static_cast<float>(gs.gamma);
 }
 
+// Every field bindProfile() looks at, flattened into one comparable string.
+// Deliberately includes the SOFT fields (paper, hardware margin, gray gamma)
+// as well as the hard ones: they do not decide the status but they do change
+// the sentences the status pill shows, so a change in one still has to
+// re-resolve. Nothing else in ProfileBinding exists.
+std::string bindingKey(const screen::ProfileBinding& b) {
+    std::string k = b.queue;
+    k += '\x1f';
+    k += b.mediaType;
+    k += '\x1f';
+    k += b.quality;
+    k += '\x1f';
+    k += b.source;
+    k += '\x1f';
+    k += std::to_string(b.dpi);
+    k += '\x1f';
+    k += std::to_string(static_cast<int>(b.screen));
+    k += '\x1f';
+    k += std::to_string(b.dotSize);
+    k += '\x1f';
+    k += std::to_string(b.lpi);
+    k += '\x1f';
+    k += std::to_string(b.angleDeg);
+    k += '\x1f';
+    k += std::to_string(b.paperW);
+    k += '\x1f';
+    k += std::to_string(b.paperH);
+    k += '\x1f';
+    k += std::to_string(b.hardwareMargin);
+    k += '\x1f';
+    k += std::to_string(b.grayGamma);
+    return k;
+}
+
 } // namespace
 
 TileWindow::TileWindow() {
@@ -592,6 +631,13 @@ TileWindow::TileWindow() {
     centerLay->addWidget(viewport_, 1);
 
     loadPrintSettings(); // OUTPUT panel reads these; do it before buildControls
+    // The calibration binding depends on the print settings just loaded and
+    // on the screen params set above, and the OUTPUT panel's CALIBRATION row
+    // reads the result — so resolve it here, before the first buildControls().
+    // autoBindProfile touches no widget for exactly this reason.
+    calApply_ =
+        QSettings().value(QStringLiteral("cal/apply"), true).toBool();
+    autoBindProfile();
     controlScroll_ = new QScrollArea;
     controlScroll_->setWidget(buildControls());
     controlScroll_->setWidgetResizable(true);
@@ -643,6 +689,16 @@ TileWindow::TileWindow() {
     tb->addAction(QStringLiteral("Print…"),
                   QKeySequence(QStringLiteral("Ctrl+P")), this,
                   &TileWindow::printPoster);
+    // Calibration is an OUTPUT-PATH action, so it sits with Print behind its
+    // own separator rather than among the render/export group. Ctrl+P is
+    // printPoster's and Ctrl+K is free.
+    tb->addSeparator();
+    tb->addAction(QStringLiteral("Printer Calibration"),
+                  QKeySequence(QStringLiteral("Ctrl+K")), this,
+                  &TileWindow::openCalibration)
+        ->setToolTip(QStringLiteral(
+            "Measure this printer's tone by eye and correct it: print a "
+            "target, match it on screen, apply the correction (Ctrl+K)"));
     tb->addSeparator();
     tb->addWidget(new QLabel(QStringLiteral(" Zoom: ")));
     zoomBox_ = new QComboBox;
@@ -684,6 +740,71 @@ TileWindow::TileWindow() {
         &TileWindow::applySettingsToAll);
     batchMenu->addAction(QStringLiteral("Export All PDFs…"), this,
                          &TileWindow::exportAllPdfs);
+
+    // A top-level menu of its own, NOT a Settings submenu: Qt merges Settings
+    // into the macOS application menu, which would bury the one control that
+    // switches a measured correction off.
+    auto* calMenu = menuBar()->addMenu(QStringLiteral("Calibrate"));
+    calMenu->addAction(QStringLiteral("Printer Calibration…"),
+                       QKeySequence(QStringLiteral("Ctrl+K")), this,
+                       &TileWindow::openCalibration);
+    calMenu->addAction(QStringLiteral("Load Printer Profile…"), this, [this] {
+        const QString dir = QString::fromStdString(screen::userProfileDir());
+        const QString path = QFileDialog::getOpenFileName(
+            this, QStringLiteral("Load Printer Profile"), dir,
+            QStringLiteral("Laser Raster Engine printer profiles (*.json)"));
+        if (!path.isEmpty()) applyProfileFile(path);
+    });
+    calMenu->addAction(QStringLiteral("Revert to Previous Profile"), this,
+                       [this] {
+                           // The one-click undo for "I approved a bad round":
+                           // every save keeps the last approved table, so the
+                           // recovery needs no file dialog and no reprint.
+                           if (calProfilePath_.isEmpty()) {
+                               statusBar()->showMessage(
+                                   QStringLiteral("No printer profile is "
+                                                  "applied"),
+                                   5000);
+                               return;
+                           }
+                           try {
+                               screen::PrinterProfile p = screen::loadProfile(
+                                   calProfilePath_.toStdString());
+                               if (p.lutPrevious.empty()) {
+                                   statusBar()->showMessage(
+                                       QStringLiteral("This profile has no "
+                                                      "previous transfer to "
+                                                      "revert to"),
+                                       6000);
+                                   return;
+                               }
+                               std::swap(p.transfer.lut, p.lutPrevious);
+                               screen::saveProfile(
+                                   p, calProfilePath_.toStdString());
+                               applyProfileFile(calProfilePath_);
+                           } catch (const std::exception& e) {
+                               QMessageBox::warning(
+                                   this, QStringLiteral("Printer profile"),
+                                   QString::fromUtf8(e.what()));
+                           }
+                       });
+    calMenu->addSeparator();
+    // The global off switch (§8.8 recovery (g)). Same checkable-action +
+    // QSettings shape as "Show Printable Area Border" below.
+    auto* applyAct =
+        calMenu->addAction(QStringLiteral("Apply Printer Linearization"));
+    applyAct->setCheckable(true);
+    applyAct->setChecked(calApply_);
+    applyAct->setToolTip(QStringLiteral(
+        "Apply the measured transfer LUT of the bound printer profile to "
+        "every screened render. Off prints uncorrected, exactly as before "
+        "the printer was calibrated."));
+    connect(applyAct, &QAction::toggled, this, [this](bool on) {
+        calApply_ = on;
+        QSettings().setValue(QStringLiteral("cal/apply"), on);
+        refreshCalibrationRow();
+        specChanged();  // the LUT is a render input: re-preflight
+    });
 
     auto* viewMenu = menuBar()->addMenu(QStringLiteral("View"));
     viewMenu->addAction(QStringLiteral("Zoom to 100%"),
@@ -808,7 +929,26 @@ TileWindow::TileWindow() {
     });
 }
 
-TileWindow::~TileWindow() = default;
+TileWindow::~TileWindow() {
+    // Destroy the calibration wizard HERE, while this object is still whole.
+    //
+    // Left to Qt, the wizard dies later: ~TileWindow finishes, then the
+    // ~QWidget base calls deleteChildren(), and only then does the wizard's
+    // ~QWidget emit destroyed(). By that point every TileWindow member —
+    // renderDebounce_, undoTimer_, the panel pointers — has already been
+    // destroyed, yet the connections from openCalibration() are still live,
+    // because QObject disconnects in ~QObject which has not run either. Any
+    // wizard signal arriving in that window reaches a handler that touches
+    // dead members: specChanged() alone starts two timers through raw
+    // pointers. That is a real crash, seen as a SIGSEGV inside QTimer::start
+    // reached from QObject::destroyed during deleteChildren().
+    //
+    // Deleting it first makes the whole class of bug unreachable rather than
+    // guarding one instance of it: the wizard's signals all fire now, while
+    // every member they touch is alive, and afterwards there is no wizard
+    // left for deleteChildren() to find.
+    delete calWindow_.data();
+}
 
 // ---------------------------------------------------------------- controls
 
@@ -1321,76 +1461,52 @@ QWidget* TileWindow::buildOutputGroup() {
     auto* box = new QWidget; // header is drawn by the enclosing panel
     auto* form = new QFormLayout(box);
 
-    printerBox_ = new QComboBox;
-    const std::vector<PrinterInfo>& printers = cachedPrinters();
-    for (const PrinterInfo& p : printers)
-        printerBox_->addItem(
-            QString::fromStdString(
-                p.name + (p.state.empty() ? "" : "  (" + p.state + ")")),
-            QString::fromStdString(p.name));
-    if (printers.empty()) {
-        printerBox_->addItem(QStringLiteral("No CUPS queues found"));
-        printerBox_->setEnabled(false);
-    } else {
-        int idx = printerBox_->findData(printQueue_);
-        if (idx < 0) {
-            idx = 0;
-            printQueue_ = printerBox_->itemData(0).toString();
-        }
-        printerBox_->setCurrentIndex(idx);
-    }
-    form->addRow(QStringLiteral("Printer"), printerBox_);
-
-    qualityBox_ = new QComboBox;
-    mediaBox_ = new QComboBox;
-    sourceBox_ = new QComboBox;
-    form->addRow(QStringLiteral("Quality"), qualityBox_);
-    form->addRow(QStringLiteral("Media type"), mediaBox_);
-    form->addRow(QStringLiteral("Source"), sourceBox_);
-
-    // Query the queue's option set once (first build / after it was cleared);
-    // a printer change below re-queries. Repopulate the three combos.
-    if (printCaps_.options.empty() && !printQueue_.isEmpty()) reloadPrintCaps();
-    refreshOutputChoices();
-
-    connect(printerBox_, &QComboBox::activated, this, [this](int) {
-        printQueue_ = printerBox_->currentData().toString();
-        reloadPrintCaps();
-        refreshOutputChoices();
-        savePrintSettings();
-    });
-    connect(qualityBox_, &QComboBox::activated, this, [this] {
-        printQuality_ = qualityBox_->currentText();
-        savePrintSettings();
-    });
-    connect(mediaBox_, &QComboBox::activated, this, [this] {
-        printMedia_ = mediaBox_->currentText();
-        savePrintSettings();
-    });
-    connect(sourceBox_, &QComboBox::activated, this, [this] {
-        printSource_ = sourceBox_->currentText();
-        savePrintSettings();
-    });
-
-    copiesSpin_ = new QSpinBox;
-    copiesSpin_->setRange(1, 999);
-    copiesSpin_->setValue(printCopies_);
-    connect(copiesSpin_, &QSpinBox::valueChanged, this, [this](int v) {
-        printCopies_ = v;
-        savePrintSettings();
-    });
-    form->addRow(QStringLiteral("Copies"), copiesSpin_);
-
-    sheetsEdit_ = new QLineEdit;
-    sheetsEdit_->setPlaceholderText(QStringLiteral("all sheets (e.g. 1-3,5)"));
-    sheetsEdit_->setText(printSheets_);
-    connect(sheetsEdit_, &QLineEdit::textChanged, this,
-            [this](const QString& t) { printSheets_ = t; });
-    form->addRow(QStringLiteral("Sheets"), sheetsEdit_);
+    // The printer/quality/media/source/copies/sheets block is a widget of
+    // its own (print_settings_form.h) because the calibration wizard prints
+    // through the SAME settings — reusing the component instead of growing a
+    // second print dialog that could drift out of step. It is bound to the
+    // same members and the same QSettings keys in both places.
+    outputForm_ = makePrintSettingsForm(PrintSettingsForm::Mode::Poster, box);
+    form->addRow(outputForm_);
 
     auto* printBtn = new QPushButton(QStringLiteral("Print"));
     connect(printBtn, &QPushButton::clicked, this, &TileWindow::printPoster);
     form->addRow(printBtn);
+
+    // CALIBRATION. The measured transfer belongs beside the print settings it
+    // is keyed on, because that binding is the whole reason it can be wrong:
+    // the pill says in one glance whether the correction in force was measured
+    // on the queue/media/screen now selected. The row is a status display plus
+    // the two things a user needs without opening the wizard — the global off
+    // switch and a way in.
+    calPill_ = new QLabel;
+    calPill_->setWordWrap(true);
+    form->addRow(QStringLiteral("Calibration"), calPill_.data());
+
+    auto* calRow = new QWidget;
+    auto* calLay = new QHBoxLayout(calRow);
+    calLay->setContentsMargins(0, 0, 0, 0);
+    calToggleBtn_ = new QPushButton;
+    calToggleBtn_->setCheckable(true);
+    calToggleBtn_->setChecked(calApply_);
+    calToggleBtn_->setToolTip(QStringLiteral(
+        "Apply the bound profile's transfer LUT to every screened render "
+        "(same switch as Calibrate ▸ Apply Printer Linearization)"));
+    connect(calToggleBtn_, &QPushButton::toggled, this, [this](bool on) {
+        if (on == calApply_) return;
+        calApply_ = on;
+        QSettings().setValue(QStringLiteral("cal/apply"), on);
+        refreshCalibrationRow();
+        specChanged();
+    });
+    calLay->addWidget(calToggleBtn_);
+    auto* calOpenBtn = new QPushButton(QStringLiteral("Calibrate…"));
+    connect(calOpenBtn, &QPushButton::clicked, this,
+            &TileWindow::openCalibration);
+    calLay->addWidget(calOpenBtn);
+    calLay->addStretch(1);
+    form->addRow(calRow);
+    refreshCalibrationRow();
 
     auto* note = new QLabel(QStringLiteral(
         "Sent 1:1 (print-scaling = none), gray. These settings persist "
@@ -1399,6 +1515,74 @@ QWidget* TileWindow::buildOutputGroup() {
     note->setStyleSheet(QStringLiteral("color: #8a8a8a; font-size: 11px;"));
     form->addRow(note);
     return box;
+}
+
+// The CALIBRATION row's two widgets, refreshed from the binding. Guarded by
+// QPointer for the same reason as outputForm_: rebuildControls()
+// deleteLater()s the whole control tree on every unit change, preset load,
+// undo and tab switch, and autoBindProfile() also runs from the constructor
+// before any of it exists.
+void TileWindow::refreshCalibrationRow() {
+    if (calToggleBtn_) {
+        QSignalBlocker block(calToggleBtn_);
+        calToggleBtn_->setChecked(calApply_);
+        calToggleBtn_->setText(calApply_ ? QStringLiteral("On")
+                                        : QStringLiteral("Off"));
+    }
+    if (!calPill_) return;
+    if (calLut_.empty()) {
+        setStatusLight(calPill_, StatusLight::Amber,
+                       QStringLiteral("uncorrected — no profile for these "
+                                      "settings"));
+        return;
+    }
+    const QString name = QFileInfo(calProfilePath_).completeBaseName();
+    if (!calApply_) {
+        setStatusLight(calPill_, StatusLight::Red,
+                       QStringLiteral("%1 — switched OFF").arg(name));
+        return;
+    }
+    switch (calBind_.status) {
+        case screen::BindStatus::Exact:
+            setStatusLight(calPill_, StatusLight::Green, name);
+            break;
+        case screen::BindStatus::Tolerated:
+            setStatusLight(
+                calPill_, StatusLight::Amber,
+                QStringLiteral("%1 — applied, with differences").arg(name));
+            break;
+        default:
+            // Not applied: screenParamsFor() gates on exactly this status, so
+            // the pill and the render can never disagree.
+            setStatusLight(calPill_, StatusLight::Red,
+                           QStringLiteral("%1 — not applied").arg(name));
+            break;
+    }
+    calPill_->setToolTip(QString::fromStdString(calBind_.summary));
+}
+
+// One place defines how a form is wired to this window's print state, so the
+// OUTPUT panel and every wizard page are guaranteed to be views onto the
+// same store rather than three copies drifting apart.
+PrintSettingsForm* TileWindow::makePrintSettingsForm(
+    PrintSettingsForm::Mode mode, QWidget* parent) {
+    const PrintSettingsForm::Model model{
+        &printQueue_, &printQuality_, &printMedia_, &printSource_,
+        &printCopies_, &printSheets_, &printCaps_};
+    auto* form = new PrintSettingsForm(
+        model, mode, cachedPrinters(), [this] { reloadPrintCaps(); },
+        [this] { savePrintSettings(); }, parent);
+    // Queue / media / quality / source are four of the profile binding's hard
+    // fields, so any edit here can gain or lose a correction. Re-render only
+    // when the effective LUT actually moved — an edit that changes neither
+    // must not cost a preflight.
+    connect(form, &PrintSettingsForm::changed, this, [this] {
+        const std::vector<float> before = calLut_;
+        const float beforeCut = calCutoff_;
+        autoBindProfile();
+        if (calLut_ != before || calCutoff_ != beforeCut) specChanged();
+    });
+    return form;
 }
 
 const std::vector<PrinterInfo>& TileWindow::cachedPrinters() {
@@ -1457,31 +1641,211 @@ void TileWindow::reloadPrintCaps() {
 }
 
 void TileWindow::refreshOutputChoices() {
-    struct Row {
-        QComboBox* box;
-        const char* key;
-        QString* val;
-    } rows[] = {
-        {qualityBox_, "cupsPrintQuality", &printQuality_},
-        {mediaBox_, "MediaType", &printMedia_},
-        {sourceBox_, "InputSlot", &printSource_},
-    };
-    for (const Row& r : rows) {
-        if (!r.box) continue;
-        QSignalBlocker block(r.box);
-        r.box->clear();
-        const PrintOption* o = printCaps_.find(r.key);
-        if (o && !o->choices.empty()) {
-            for (const std::string& c : o->choices)
-                r.box->addItem(QString::fromStdString(c));
-            if (r.val->isEmpty()) *r.val = QString::fromStdString(o->dflt);
-            r.box->setCurrentText(*r.val);
-            r.box->setEnabled(o->choices.size() > 1);
-        } else {
-            r.box->addItem(QStringLiteral("—"));
-            r.box->setEnabled(false);
-        }
+    // Delegated to the form, which owns the combos. The QPointer can be null
+    // for two legitimate reasons: reloadPrintCaps() runs from the
+    // constructor before the first buildControls(), and rebuildControls()
+    // deleteLater()s the whole control tree on every unit change, preset
+    // load, undo and tab switch. Any other live form (the wizard's) keeps
+    // itself in step through PrintSettingsForm's own peer notification.
+    if (outputForm_) outputForm_->refreshChoices();
+}
+
+// ------------------------------------------------------- printer calibration
+
+// The ONE place the measured transfer enters a render. Everything downstream
+// consumes the rendered result, so this function plus the two call sites in
+// renderPreflight() and the batch snapshot are the complete injection surface
+// — which is what keeps the LUT out of undo, out of Job, and out of a layout
+// preset (see the member comments in tile_window.h).
+screen::ScreenParams TileWindow::screenParamsFor(
+    const screen::ScreenParams& base) const {
+    screen::ScreenParams sp = base;
+    // A correction measured on another printer, paper or screen is worse than
+    // none: dot gain is a perimeter effect, so it does not transfer. Only the
+    // two statuses that say "this profile describes these settings" apply.
+    if (calApply_ && !calLut_.empty() &&
+        (calBind_.status == screen::BindStatus::Exact ||
+         calBind_.status == screen::BindStatus::Tolerated)) {
+        sp.lut = calLut_;
+        sp.highlightCutoff = calCutoff_;
     }
+    return sp;
+}
+
+screen::ScreenParams TileWindow::liveScreenParams() const {
+    return screenParamsFor(sp_);
+}
+
+// Re-resolve the stored profile against the live printer/paper/screen. Runs
+// from the constructor, from every PrintSettingsForm::changed() and whenever a
+// key screen field moves — the same "settings changed -> re-resolve -> clamp"
+// shape as reloadPrintCaps(). Deliberately touches NO widget except through
+// refreshCalibrationRow()'s own QPointer guards, because the first call
+// happens before the control tree exists.
+void TileWindow::autoBindProfile() {
+    const screen::ProfileBinding live = screen::ProfileBinding::fromLive(
+        sp_, spec_.sheet, printQueue_.toStdString(),
+        printMedia_.toStdString(), printQuality_.toStdString(),
+        printSource_.toStdString());
+    const std::string key = bindingKey(live);
+    if (key == calKey_) return;  // nothing bindProfile looks at has moved
+    calKey_ = key;
+    // findProfileFor returns APPROVED hits only, and never a Mismatched or
+    // Unusable one, so a half-finished calibration session cannot start
+    // correcting artwork behind the user's back (§12 invariant 8).
+    std::optional<screen::ProfileHit> hit;
+    try {
+        hit = screen::findProfileFor(live);
+    } catch (const std::exception&) {
+        hit.reset();  // an unreadable store is uncalibrated, never fatal
+    }
+    if (hit) {
+        calLut_ = hit->profile.transfer.lut;
+        calCutoff_ =
+            static_cast<float>(hit->profile.transfer.recommendedCutoff);
+        calBind_ = hit->bind;
+        calProfilePath_ = QString::fromStdString(hit->path);
+    } else {
+        calLut_.clear();
+        calCutoff_ = 0.0f;
+        calBind_ = screen::BindResult{};
+        calProfilePath_.clear();
+    }
+    refreshCalibrationRow();
+}
+
+// Load a profile the user named explicitly. Explicit beats discovery: the
+// file is applied even when its binding only tolerates the live settings, and
+// the status pill says which — but a profile for a different screen type is
+// still refused, because a monotone LUT on a fixed-threshold screen only
+// relocates one cut point.
+bool TileWindow::applyProfileFile(const QString& path) {
+    try {
+        const screen::PrinterProfile p =
+            screen::loadProfile(path.toStdString());
+        const screen::ProfileBinding live = screen::ProfileBinding::fromLive(
+            sp_, spec_.sheet, printQueue_.toStdString(),
+            printMedia_.toStdString(), printQuality_.toStdString(),
+            printSource_.toStdString());
+        const screen::BindResult b = screen::bindProfile(p.binding, live);
+        if (b.status == screen::BindStatus::Unusable)
+            throw std::runtime_error(b.summary);
+        if (p.transfer.lut.empty())
+            throw std::runtime_error(
+                "this profile has no measurement rounds, so it carries no "
+                "correction");
+        calLut_ = p.transfer.lut;
+        calCutoff_ = static_cast<float>(p.transfer.recommendedCutoff);
+        calBind_ = b;
+        calProfilePath_ = path;
+        refreshCalibrationRow();
+        specChanged();  // the LUT is a render input
+        QString msg = QStringLiteral("Applied printer profile %1")
+                          .arg(QFileInfo(path).fileName());
+        if (b.status != screen::BindStatus::Exact)
+            msg += QStringLiteral(" — %1").arg(
+                QString::fromStdString(b.summary));
+        statusBar()->showMessage(msg, 8000);
+        return true;
+    } catch (const std::exception& e) {
+        QMessageBox::warning(this, QStringLiteral("Printer profile"),
+                             QString::fromUtf8(e.what()));
+        return false;
+    }
+}
+
+void TileWindow::openCalibration() {
+    // A closed wizard is WA_DeleteOnClose, so calWindow_ stays non-null until
+    // the deferred delete runs. Re-showing that one would hand back a finished
+    // session, so a hidden wizard is destroyed here and now instead. (Deleting
+    // an object with a DeferredDelete event pending is safe: ~QObject removes
+    // its own posted events.)
+    if (calWindow_ && calWindow_->isHidden()) delete calWindow_.data();
+    if (calWindow_) {  // already open: raise it, never a second session
+        calWindow_->show();
+        calWindow_->raise();
+        calWindow_->activateWindow();
+        return;
+    }
+    auto* win = new CalibrationWindow(this);
+    calWindow_ = win;
+
+    // Park the live preflight for the duration. A visual match is the one
+    // task in this app where a background render is actively harmful: it
+    // takes every core for seconds at a time while the user is nulling a
+    // patch by eye, and its completion handler repaints the poster viewport.
+    // Restored on destruction, not on close, so an Esc and a Cmd-W agree.
+    const bool wasAuto = autoPreflight_;
+    autoPreflight_ = false;
+    // QPointer, not renderDebounce_ directly: ~QWidget deletes children BEFORE
+    // ~QObject disconnects, so quitting the app with the wizard open fires this
+    // handler while TileWindow's own children are already gone. Writing the
+    // bool is safe (the storage outlives every destructor); touching a deleted
+    // timer is not.
+    const QPointer<QTimer> timer = renderDebounce_;
+    connect(win, &QObject::destroyed, this, [this, wasAuto, timer] {
+        autoPreflight_ = wasAuto;
+        if (autoPreflight_ && timer) timer->start();
+    });
+
+    connect(win, &CalibrationWindow::transferApplied, this,
+            [this](const std::vector<float>& lut, float cutoff,
+                   const QString& profilePath) {
+                // Re-resolve from disk first, so the pill reports exactly what
+                // it would report after a restart. An APPROVED profile is
+                // found there and this is a no-op; one the user chose not to
+                // auto-apply is deliberately NOT found, and is installed for
+                // this session only — accepting in the wizard is an explicit
+                // act, so it applies now even though nothing will apply it
+                // again tomorrow.
+                calKey_.clear();  // force the re-read: the key has not moved
+                autoBindProfile();
+                if (calLut_.empty()) {
+                    calLut_ = lut;
+                    calCutoff_ = cutoff;
+                    calProfilePath_ = profilePath;
+                    calBind_ = screen::BindResult{
+                        screen::BindStatus::Exact,
+                        {},
+                        "measured under exactly these settings, this session "
+                        "only"};
+                    refreshCalibrationRow();
+                }
+                specChanged();
+            });
+    connect(win, &CalibrationWindow::transferCleared, this, [this] {
+        calLut_.clear();
+        calCutoff_ = 0.0f;
+        calBind_ = screen::BindResult{};
+        calProfilePath_.clear();
+        refreshCalibrationRow();
+        specChanged();
+    });
+
+    win->show();
+    win->raise();
+}
+
+// CI / self-test hook (app_main --calibrate-target): construct the wizard and
+// write its round-1 target sheet. Exercises the wizard's own render path — the
+// one thing tile_tests cannot reach, because it links no Qt.
+bool TileWindow::writeCalibrationTargetTo(const QString& path) {
+    openCalibration();
+    if (!calWindow_) return false;
+    // printTargetSheet is a private slot; moc registers it, so invoking it by
+    // name needs no extra API on the wizard. It writes the sheet to the
+    // wizard's temp path and only submits when a queue is actually selected.
+    if (!QMetaObject::invokeMethod(calWindow_.data(), "printTargetSheet"))
+        return false;
+    const QString tmp =
+        QDir::tempPath() + QStringLiteral("/lre_cal.pdf");  // §8.4
+    if (!QFileInfo::exists(tmp) || QFileInfo(tmp).size() == 0) return false;
+    QFile::remove(path);
+    const bool ok = QFile::copy(tmp, path);
+    // Close it here rather than leaving it to teardown, so the hook exercises
+    // the ordinary open -> use -> close path the user takes.
+    if (calWindow_) calWindow_->close();
+    return ok;
 }
 
 // ------------------------------------------------------------ job plumbing
@@ -1853,7 +2217,14 @@ bool TileWindow::loadLayoutPresetFile(const QString& path) {
     try {
         std::ifstream f(path.toStdString());
         if (!f) throw std::runtime_error("cannot open " + path.toStdString());
-        const json j = json::parse(f);
+        // Every dropped .json arrives here (app_main.cpp deliver()), and a
+        // printer profile is a .json too. Peek for its magic key and route it
+        // rather than throwing "not a Laser Raster Engine layout preset" at a
+        // file that is perfectly valid — just a different kind of thing.
+        const std::string text((std::istreambuf_iterator<char>(f)),
+                               std::istreambuf_iterator<char>());
+        if (screen::looksLikePrinterProfile(text)) return applyProfileFile(path);
+        const json j = json::parse(text);
         settingsFromJson(j, spec_, sp_, gs_, tone_, grayMode_);
         QSettings().setValue(QStringLiteral("lastPresetDir"),
                              QFileInfo(path).absolutePath());
@@ -1876,6 +2247,10 @@ bool TileWindow::loadLayoutPresetFile(const QString& path) {
 
 void TileWindow::specChanged() {
     if (loadingJob_) return;
+    // A screen/paper edit can invalidate the bound profile, and the render
+    // queued below must already see the new answer — so re-resolve BEFORE
+    // bumping the revision. Cheap: it early-outs unless the binding key moved.
+    autoBindProfile();
     ++paramRev_;
     resolveLayout();
     schedulePreview();
@@ -2084,11 +2459,37 @@ QImage TileWindow::draftView() const {
     return img;
 }
 
+// The screened plane, box-averaged down to the view.
+//
+// The two branches carry DIFFERENT quantities and must not be averaged the
+// same way. gray8_ holds encoded working gray (PlaneWriter's output), so its
+// mean is already a display value. A bitplane holds ink, and the mean of ink
+// is a LINEAR reflectance 1 - c — writing that straight into an 8-bit channel
+// the compositor reads as encoded made 50% coverage preview as gray 128 where
+// the working space says 255*0.5^(1/2.2) = 186. The exact preflight was
+// therefore a full gamma DARKER than both the print and draftView(), which
+// shows correctly encoded source bytes. Encoding the mean fixes it, and the
+// encode is the exact inverse of the screener's own decode
+// (coverageForGray), which is what makes the preview predict the print.
+//
+// Table, not a per-pixel pow: this runs once per output pixel of a full-window
+// zoomed-out view, and 1025 entries resolve the mean to better than a quarter
+// of an 8-bit code everywhere.
 QImage TileWindow::exactView() const {
     const Viewport::View v = viewport_->currentView();
     QImage img(v.outW, v.outH, QImage::Format_Grayscale8);
     img.fill(255);
     const int64_t step = v.step;
+    constexpr int kEnc = 1025;
+    std::vector<uint8_t> encode(kEnc);
+    {
+        const double invG =
+            1.0 / std::max(0.01, static_cast<double>(gs_.gamma));
+        for (int i = 0; i < kEnc; ++i)
+            encode[static_cast<size_t>(i)] = static_cast<uint8_t>(
+                255.0 * std::pow(static_cast<double>(i) / (kEnc - 1), invG) +
+                0.5);
+    }
     parallelFor(v.outH, 0, [&](int64_t oyb, int64_t oye) {
         for (int64_t oy = oyb; oy < oye; ++oy) {
             uchar* dst = img.scanLine(static_cast<int>(oy));
@@ -2108,8 +2509,18 @@ QImage TileWindow::exactView() const {
                                                x] /
                                          255.0
                                    : (bits_->ink(x, y) ? 0.0 : 1.0);
-                dst[ox] =
-                    n ? static_cast<uchar>(sum / n * 255.0 + 0.5) : 255;
+                if (!n) {
+                    dst[ox] = 255;
+                } else if (resultGray_) {
+                    // Already-encoded bytes: the mean IS the display value.
+                    dst[ox] = static_cast<uchar>(sum / n * 255.0 + 0.5);
+                } else {
+                    // Linear reflectance -> encoded gray.
+                    const double refl = std::clamp(sum / static_cast<double>(n),
+                                                   0.0, 1.0);
+                    dst[ox] = encode[static_cast<size_t>(
+                        refl * (kEnc - 1) + 0.5)];
+                }
             }
         }
     });
@@ -2157,7 +2568,10 @@ void TileWindow::renderPreflight() {
     const uint64_t jobId = curJobId_;
     const std::string path = imagePath_.toStdString();
     const tile::PosterLayout lo = lo_;
-    const screen::ScreenParams sp = sp_;
+    // Injection point 1 of 2 for the measured transfer (§8.9). Taken HERE, in
+    // the render snapshot, not in sp_ — so the LUT is never part of the
+    // editable state that undo, tab switches and layout presets round-trip.
+    const screen::ScreenParams sp = screenParamsFor(sp_);
     const screen::GraySpace gs = gs_;
     const screen::ToneParams tone = tone_;
     const bool gray = grayMode_;
@@ -2315,7 +2729,7 @@ void TileWindow::exportAllPdfsTo(const QString& dir) {
             it.cache = j->cache;
             it.cacheInfo = j->cacheInfo;
             it.spec = j->spec;
-            it.sp = j->sp;
+            it.sp = screenParamsFor(j->sp);  // injection point 2 of 2 (§8.9)
             it.gs = j->gs;
             it.tone = j->tone;
             it.gray = j->grayMode;
@@ -2427,6 +2841,30 @@ void TileWindow::printPoster() {
     const QString tmp = QDir::tempPath() + QStringLiteral("/lre_print.pdf");
     if (!exportPdfTo(tmp)) return;
 
+    QString msg;
+    const bool ok = submitPdf(tmp, printCopies_, printSheets_.trimmed(), msg);
+    if (ok)
+        statusBar()->showMessage(
+            QStringLiteral("Sent to %1 — %2").arg(printQueue_, msg), 8000);
+    else
+        QMessageBox::warning(this, QStringLiteral("Print failed"), msg);
+}
+
+// The one submission path in the app: the poster print and the calibration
+// wizard's target sheet both land here, so the options a calibration sheet
+// is printed with are provably the options the artwork will be printed with.
+// That equality IS the calibration — a sheet measured under different
+// options would linearize the wrong machine state.
+bool TileWindow::submitPdf(const QString& pdfPath, int copies,
+                           const QString& pageRanges, QString& outMsg) {
+    if (printQueue_.isEmpty()) {
+        outMsg = QStringLiteral(
+            "No CUPS print queue selected. Choose one in the OUTPUT panel.");
+        return false;
+    }
+    // Settings come straight from the persistent OUTPUT panel — no popup.
+    if (printCaps_.options.empty()) reloadPrintCaps();
+
     std::vector<std::pair<std::string, std::string>> opts;
     opts.emplace_back("print-scaling", "none"); // 1:1, never resample
     opts.emplace_back("ColorModel", "Gray");
@@ -2438,23 +2876,16 @@ void TileWindow::printPoster() {
     add("cupsPrintQuality", printQuality_);
     add("MediaType", printMedia_);
     add("InputSlot", printSource_);
-    if (printCopies_ > 1)
-        opts.emplace_back("copies", std::to_string(printCopies_));
-    const QString sheets = printSheets_.trimmed();
+    if (copies > 1) opts.emplace_back("copies", std::to_string(copies));
+    const QString sheets = pageRanges.trimmed();
     if (!sheets.isEmpty())
         opts.emplace_back("page-ranges", sheets.toStdString());
 
     std::string msg;
-    const bool ok =
-        submitPrintJob(printQueue_.toStdString(), tmp.toStdString(), opts, msg);
-    if (ok)
-        statusBar()->showMessage(
-            QStringLiteral("Sent to %1 — %2")
-                .arg(printQueue_, QString::fromStdString(msg)),
-            8000);
-    else
-        QMessageBox::warning(this, QStringLiteral("Print failed"),
-                             QString::fromStdString(msg));
+    const bool ok = submitPrintJob(printQueue_.toStdString(),
+                                   pdfPath.toStdString(), opts, msg);
+    outMsg = QString::fromStdString(msg);
+    return ok;
 }
 
 // ------------------------------------------------------------- drag & drop

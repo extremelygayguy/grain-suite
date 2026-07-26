@@ -7,6 +7,7 @@
 #pragma once
 #include <QImage>
 #include <QMainWindow>
+#include <QPointer>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -16,9 +17,11 @@
 #include "io/image_io.h"
 #include "io/print_cups.h"
 #include "screen/gray_space.h"
+#include "screen/printer_profile.h"
 #include "screen/screen.h"
 #include "screen/tone.h"
 #include "tile/layout.h"
+#include "tilegui/print_settings_form.h"
 
 class QComboBox;
 class QCheckBox;
@@ -37,12 +40,19 @@ class QVBoxLayout;
 
 namespace grain {
 
+class CalibrationWindow;
 class CurveWidget;
 class LevelsWidget;
 class PosterViewport;
 
 class TileWindow : public QMainWindow {
     Q_OBJECT
+    // The calibration wizard is a companion of this window, not a client of
+    // it: it drives the same print settings, the same screen parameters and
+    // the same CUPS submission. Friendship keeps that coupling explicit and
+    // in one place instead of widening the public surface for one caller.
+    friend class CalibrationWindow;
+
 public:
     TileWindow();
     ~TileWindow() override;
@@ -55,6 +65,30 @@ public:
     void renderPreflight();
     bool exportPdfTo(const QString& path);
     void exportAllPdfsTo(const QString& dir);
+
+    // Submit an already-rendered PDF to the selected queue with the OUTPUT
+    // panel's options. This is the app's ONLY route to the printer: the
+    // poster path and the calibration wizard both go through it, so the
+    // media / quality / source / print-scaling contract can never differ
+    // between a proof and a calibration sheet. `copies` <= 1 and an empty
+    // `pageRanges` send no such option at all. outMsg carries the CUPS job
+    // id on success and the error text on failure; it is never shown by
+    // this function (the caller owns its own error surface).
+    bool submitPdf(const QString& pdfPath, int copies,
+                   const QString& pageRanges, QString& outMsg);
+
+    // The only supported way to create a PrintSettingsForm: it binds the
+    // form to THIS window's app-wide print members and QSettings keys, so
+    // every instance — OUTPUT panel, wizard setup page, wizard print page —
+    // is a view onto one store rather than a copy of it.
+    PrintSettingsForm* makePrintSettingsForm(PrintSettingsForm::Mode mode,
+                                             QWidget* parent);
+
+    // Self-test hook (app_main --calibrate-target): construct the calibration
+    // wizard and write its round-1 target sheet to `path`. The GUI's own
+    // sheet-render path is the one part of this feature tile_tests cannot
+    // reach, because that binary links no Qt.
+    bool writeCalibrationTargetTo(const QString& path);
 
 signals:
     // Emitted when a preflight render lands (ok) or fails.
@@ -134,6 +168,36 @@ private:
     // CUPS queue enumeration forks lpstat, so cache it for the session
     // instead of re-running it on every control rebuild (undo/redo/tab/unit).
     const std::vector<PrinterInfo>& cachedPrinters();
+
+    // --- printer calibration (app-wide, NOT per-image, NOT in a preset) ---
+    // The measured transfer LUT lives here and nowhere else: it is not in
+    // Snapshot (so it never enters undo, which round-trips through
+    // settingsToJson and would silently drop it), not in Job (so a tab
+    // switch cannot shuffle it), and not in a layout preset (so a
+    // calibration can neither be clobbered by artwork nor shipped inside
+    // it). It is injected at exactly the two render snapshot points.
+    // `base` is copied so a caller can linearize any job's params, not just
+    // the live ones; the LUT is applied only when the stored binding still
+    // matches the live printer/paper/screen combination.
+    screen::ScreenParams screenParamsFor(const screen::ScreenParams& base) const;
+    screen::ScreenParams liveScreenParams() const; // = screenParamsFor(sp_)
+    void autoBindProfile();                        // re-resolve on any change
+    bool applyProfileFile(const QString& path);
+    void openCalibration();
+    void refreshCalibrationRow();  // the OUTPUT panel's CALIBRATION row
+
+    std::vector<float> calLut_;          // empty = identity (uncorrected)
+    float calCutoff_ = 0.0f;
+    screen::BindResult calBind_;
+    QString calProfilePath_;
+    bool calApply_ = true;               // QSettings "cal/apply"
+    // Every field bindProfile() compares, flattened. autoBindProfile() runs
+    // from specChanged(), which fires on every keystroke and every frame of a
+    // slider drag; re-scanning the profile store that often would be absurd,
+    // and almost every one of those edits cannot move the binding at all. An
+    // unchanged key is the early-out.
+    std::string calKey_;
+    QPointer<CalibrationWindow> calWindow_;
 
     // --- job management ---
     Job* currentJob();
@@ -247,13 +311,15 @@ private:
     QDoubleSpinBox* paperW_ = nullptr;
     QDoubleSpinBox* paperH_ = nullptr;
     QFormLayout* screenForm_ = nullptr;
-    // OUTPUT panel widgets (recreated each rebuild; used by cap reloads).
-    QComboBox* printerBox_ = nullptr;
-    QComboBox* qualityBox_ = nullptr;
-    QComboBox* mediaBox_ = nullptr;
-    QComboBox* sourceBox_ = nullptr;
-    QSpinBox* copiesSpin_ = nullptr;
-    QLineEdit* sheetsEdit_ = nullptr;
+    // The OUTPUT panel's print block. rebuildControls() deleteLater()s the
+    // whole control tree on every unit change, preset load, undo and tab
+    // switch, so this is a QPointer and every use is guarded: a cap reload
+    // can legitimately arrive while no form exists (loadPrintSettings runs
+    // in the constructor, before the first buildControls).
+    QPointer<PrintSettingsForm> outputForm_;
+    // The CALIBRATION row of the same panel, guarded for the same reason.
+    QPointer<QLabel> calPill_;
+    QPointer<QPushButton> calToggleBtn_;
     QWidget* lpiRow_ = nullptr;
     QWidget* angleRow_ = nullptr;
     QWidget* thresholdRow_ = nullptr;
