@@ -20,6 +20,7 @@
 #include <QDropEvent>
 #include <QMimeData>
 #include <QFileDialog>
+#include <QDateTime>
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QLineEdit>
@@ -53,6 +54,7 @@
 #include <thread>
 
 #include "core/pipeline.h"
+#include "gui/panel_stack.h"
 #include "gui/style_kit.h"
 #include "grain/film_grain.h"
 #include "io/test_chart.h"
@@ -97,6 +99,11 @@ QString prettyLayerName(const std::string& type) {
     static const QMap<QString, QString> pretty = {
         {QStringLiteral("filmGrain"), QStringLiteral("Film Grain")},
         {QStringLiteral("stochastic"), QStringLiteral("Stochastic")},
+        {QStringLiteral("physicalGrain"),
+         QStringLiteral("Physical Grain (Boolean)")},
+        {QStringLiteral("waveletNoise"), QStringLiteral("Wavelet Noise")},
+        {QStringLiteral("gaborNoise"), QStringLiteral("Gabor Noise")},
+        {QStringLiteral("cellularNoise"), QStringLiteral("Cellular (Worley)")},
         {QStringLiteral("spectral"), QStringLiteral("Spectral")},
         {QStringLiteral("crystal"), QStringLiteral("Crystal (silver halide)")},
         {QStringLiteral("halation"), QStringLiteral("Halation")},
@@ -148,6 +155,106 @@ void revealInFileManager(const QString& path) {
 #endif
 }
 
+// Launch the Laser Raster Engine with a file. On macOS this uses `open -a`
+// so a running LRE instance is reused (the file arrives as a Finder open);
+// elsewhere the sibling executable is started directly with the path as
+// its argument. Returns false if LRE couldn't be located.
+bool openInLaserRasterEngine(const QString& file) {
+    const QString appDir = QCoreApplication::applicationDirPath();
+#if defined(Q_OS_MAC)
+    // In a dev build both bundles are siblings in build/; when installed
+    // they usually sit together in /Applications. Try the on-disk target
+    // name and the display name.
+    const QStringList bundles = {
+        QDir::cleanPath(appDir + QStringLiteral("/../../../LaserRasterEngine.app")),
+        QDir::cleanPath(appDir + QStringLiteral("/../../../Laser Raster Engine.app")),
+        QStringLiteral("/Applications/LaserRasterEngine.app"),
+        QStringLiteral("/Applications/Laser Raster Engine.app"),
+    };
+    for (const QString& b : bundles)
+        if (QFileInfo::exists(b))
+            return QProcess::startDetached(QStringLiteral("open"),
+                                           {QStringLiteral("-a"), b, file});
+    // Last resort: let Launch Services resolve it by display name.
+    return QProcess::startDetached(
+        QStringLiteral("open"),
+        {QStringLiteral("-a"), QStringLiteral("Laser Raster Engine"), file});
+#elif defined(Q_OS_WIN)
+    const QString exe = appDir + QStringLiteral("/LaserRasterEngine.exe");
+    return QFileInfo::exists(exe) &&
+           QProcess::startDetached(exe, {file});
+#else
+    const QString exe = appDir + QStringLiteral("/LaserRasterEngine");
+    return QFileInfo::exists(exe) &&
+           QProcess::startDetached(exe, {file});
+#endif
+}
+
+// Keep a control column from being held wider than the splitter allows. A
+// combo's size hint is its longest item ("kodakPortra400"), and a form field's
+// is its content — together they can force the whole side panel wider than its
+// pane, which clips every row and raises a horizontal scrollbar. Giving the
+// combos an Ignored horizontal policy hands their width to the layout: they
+// fill the column and elide, shrinking to a small floor instead of pushing.
+void relaxColumnWidth(QWidget* host) {
+    if (!host) return;
+    for (QComboBox* cb : host->findChildren<QComboBox*>()) {
+        cb->setSizeAdjustPolicy(
+            QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        cb->setMinimumContentsLength(4);
+        cb->setSizePolicy(QSizePolicy::Ignored,
+                          cb->sizePolicy().verticalPolicy());
+        cb->setMinimumWidth(52);
+    }
+    for (QFormLayout* fl : host->findChildren<QFormLayout*>())
+        fl->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+}
+
+// A section rule inside a module panel. Deliberately subordinate to the
+// orange panel header above it: small grey caps, a chevron, a hairline, no
+// drag grip. Collapse state is keyed by SECTION id (not by layer type), so
+// the choice survives the constant rebuilds a selection change triggers.
+// Returns the body widget to fill.
+QWidget* addEditorSection(QVBoxLayout* host, const QString& title,
+                          const QString& id, bool defaultCollapsed) {
+    const QString key = QStringLiteral("layerSections/") + id;
+    const bool collapsed = QSettings().value(key, defaultCollapsed).toBool();
+    // QPushButton, not QToolButton: Qt only honours text-align in a
+    // stylesheet on the former, and these rules must read left-aligned like
+    // every other label in the column.
+    auto* hdr = new QPushButton;
+    hdr->setFlat(true);
+    hdr->setCheckable(true);
+    hdr->setChecked(!collapsed);
+    hdr->setFocusPolicy(Qt::NoFocus); // never steals focus / toggles on space
+    hdr->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+    hdr->setStyleSheet(QStringLiteral(
+        "QPushButton { border:none; border-top:1px solid #333333;"
+        " padding:7px 2px 4px 2px; color:#8e8e94; background:transparent;"
+        " font-family:'DIN Engschrift Std'; font-size:12px;"
+        " letter-spacing:1px; text-align:left; }"
+        "QPushButton:hover { color:#e4e4e9; background:transparent; }"
+        "QPushButton:checked { background:transparent; }"));
+    auto* body = new QWidget;
+    auto glyph = [hdr, title](bool open) {
+        hdr->setText(QStringLiteral("%1  %2").arg(
+            open ? QStringLiteral("▾") : QStringLiteral("▸"), title));
+    };
+    glyph(!collapsed);
+    QObject::connect(hdr, &QPushButton::toggled, body,
+                     [body, glyph, key](bool on) {
+                         body->setVisible(on);
+                         glyph(on);
+                         QSettings().setValue(key, !on);
+                     });
+    // Add to the layout BEFORE showing: a parentless widget is promoted to a
+    // top-level window, so setVisible(true) here would flash a floating panel.
+    host->addWidget(hdr);
+    host->addWidget(body);
+    body->setVisible(!collapsed);
+    return body;
+}
+
 QString droppedFile(const QMimeData* mime) {
     if (!mime->hasUrls()) return {};
     for (const QUrl& url : mime->urls()) {
@@ -188,8 +295,20 @@ MainWindow::MainWindow() {
     grainBtn->menu()->addAction(
         QStringLiteral("Stochastic (resolution-independent)"), this,
         [this] { addLayer("stochastic"); });
+    grainBtn->menu()->addAction(
+        QStringLiteral("Physical Grain (Boolean model)"), this,
+        [this] { addLayer("physicalGrain"); });
     grainBtn->menu()->addAction(QStringLiteral("Spectral Synthesis"), this,
                                 [this] { addLayer("spectral"); });
+    grainBtn->menu()->addAction(
+        QStringLiteral("Wavelet Noise (band-limited, scale-stable)"), this,
+        [this] { addLayer("waveletNoise"); });
+    grainBtn->menu()->addAction(
+        QStringLiteral("Gabor Noise (fibres, directional)"), this,
+        [this] { addLayer("gaborNoise"); });
+    grainBtn->menu()->addAction(
+        QStringLiteral("Cellular / Worley (cell walls, crazing)"), this,
+        [this] { addLayer("cellularNoise"); });
     grainBtn->menu()->addAction(
         QStringLiteral("Crystal (silver halide simulation)"), this,
         [this] { addLayer("crystal"); });
@@ -236,10 +355,12 @@ MainWindow::MainWindow() {
 
     // The Signal Flow diagram IS the stack: click to select, drag to
     // reorder, click the dot to toggle, right-click / Delete to remove.
-    auto* flowBox = new QGroupBox(QStringLiteral("SIGNAL FLOW"));
+    // (Its header comes from the enclosing panel, added further down.)
+    auto* flowBox = new QWidget;
     flowBox->setToolTip(
         QStringLiteral("Drag boxes to reorder · click the dot to enable/disable"));
     auto* flowLay = new QVBoxLayout(flowBox);
+    flowLay->setContentsMargins(0, 0, 0, 0);
     flow_ = new FlowDiagram;
     flowLay->addWidget(flow_);
     connect(flow_, &FlowDiagram::layerSelected, this, [this](int idx) {
@@ -273,36 +394,148 @@ MainWindow::MainWindow() {
             std::min(idx, static_cast<int>(layers_.size()) - 1));
         rebuildStack();
     });
-    rightLay->addWidget(flowBox);
-    rightLay->addWidget(editorHost_, 1);
+    connect(flow_, &FlowDiagram::duplicateRequested, this,
+            [this](int idx, bool reseed) {
+                if (idx < 0 || idx >= static_cast<int>(layers_.size())) return;
+                // Copy by value BEFORE inserting: the insert may reallocate
+                // the vector, which would leave a reference dangling.
+                UiLayer copy = layers_[static_cast<size_t>(idx)];
+                if (reseed) {
+                    // A fresh seed is a different draw of the SAME texture —
+                    // stacking two at partial opacity is how you thicken
+                    // grain without coarsening it.
+                    copy.params["seed"] =
+                        QRandomGenerator::global()->bounded(1, 2147483647);
+                }
+                layers_.insert(layers_.begin() + idx + 1, std::move(copy));
+                refreshLayerList(idx + 1);
+                rebuildStack();
+            });
+    // The right column is a panel stack too — Signal Flow and Layer Settings
+    // are panels like any other, so a histogram moved over can sit ABOVE them.
+    auto* rightStackHost = new QWidget;
+    rightStackLay_ = new QVBoxLayout(rightStackHost);
+    rightStackLay_->setContentsMargins(4, 4, 4, 4);
+    rightLay->addWidget(rightStackHost);
+    rightLay->addStretch(1);
 
     // Base characteristics: its own panel on the left — develop-style
     // adjustments applied before any grain layer.
     auto* baseHost = new QWidget;
     baseLayout_ = new QVBoxLayout(baseHost);
     baseLayout_->setContentsMargins(4, 4, 4, 4);
-    auto* baseScroll = new QScrollArea;
-    baseScroll->setWidget(baseHost);
-    baseScroll->setWidgetResizable(true);
-    baseScroll->setFrameShape(QFrame::NoFrame);
+    baseScroll_ = new QScrollArea;
+    baseScroll_->setWidget(baseHost);
+    baseScroll_->setWidgetResizable(true);
+    baseScroll_->setFrameShape(QFrame::NoFrame);
     auto* basePanel = new QWidget;
     auto* basePanelLay = new QVBoxLayout(basePanel);
     basePanelLay->setContentsMargins(0, 4, 0, 0);
-    basePanelLay->addWidget(new QLabel(QStringLiteral("  Base Characteristics")));
-    basePanelLay->addWidget(baseScroll, 1);
+    // Header row: title + a Layout menu (save / reset the panel arrangement).
+    auto* baseHeader = new QWidget;
+    auto* bh = new QHBoxLayout(baseHeader);
+    bh->setContentsMargins(8, 0, 4, 0);
+    bh->addWidget(new QLabel(QStringLiteral("Base Characteristics")));
+    bh->addStretch(1);
+    auto* layoutBtn = new QToolButton;
+    layoutBtn->setText(QStringLiteral("Layout ▾"));
+    layoutBtn->setAutoRaise(true);
+    layoutBtn->setPopupMode(QToolButton::InstantPopup);
+    auto* lm = new QMenu(layoutBtn);
+    lm->addAction(QStringLiteral("Reset to Default Layout"), this,
+                  [this] { applyPanelLayout(false); });
+    lm->addAction(QStringLiteral("Save Current Layout as Default"), this,
+                  [this] { savePanelLayoutDefault(); });
+    lm->addSeparator();
+    lm->addAction(QStringLiteral("Reset to Factory Layout"), this,
+                  [this] { applyPanelLayout(true); });
+    layoutBtn->setMenu(lm);
+    bh->addWidget(layoutBtn);
+    basePanelLay->addWidget(baseHeader);
+    basePanelLay->addWidget(baseScroll_, 1);
 
-    auto* grainScroll = new QScrollArea;
-    grainScroll->setWidget(right);
-    grainScroll->setWidgetResizable(true);
-    grainScroll->setFrameShape(QFrame::NoFrame);
+    grainScroll_ = new QScrollArea;
+    grainScroll_->setWidget(right);
+    grainScroll_->setWidgetResizable(true);
+    grainScroll_->setFrameShape(QFrame::NoFrame);
 
     auto* split = new QSplitter;
     split->addWidget(basePanel);
     split->addWidget(viewport_);
-    split->addWidget(grainScroll);
+    split->addWidget(grainScroll_);
+    // Only the viewport absorbs extra width; the two control columns hold
+    // their width and can never be collapsed or squeezed below a usable
+    // floor by the viewport (which used to clip their contents and raise
+    // horizontal scrollbars).
+    split->setStretchFactor(0, 0);
     split->setStretchFactor(1, 1);
+    split->setStretchFactor(2, 0);
+    split->setCollapsible(0, false);
+    split->setCollapsible(2, false);
+    basePanel->setMinimumWidth(300);
+    grainScroll_->setMinimumWidth(300);
     split->setSizes({330, 760, 370});
     setCentralWidget(split);
+
+    // --- panel columns -------------------------------------------------
+    // Both columns are PanelStacks in one drag group, so every module —
+    // including the grain editor — can be collapsed, reordered, or moved to
+    // the other column. The stacks are built ONCE here (never in
+    // rebuildBaseEditor) so Signal Flow / Layer Settings survive image opens.
+    leftStack_ = new PanelStack(QStringLiteral("panels/grain-base"));
+    rightStack_ = new PanelStack(QStringLiteral("panels/grain-right"));
+    // One collapse namespace so a moved panel keeps its collapsed flag.
+    leftStack_->setCollapseKey(QStringLiteral("panels/grain-base"));
+    rightStack_->setCollapseKey(QStringLiteral("panels/grain-base"));
+    leftStack_->joinDragGroup(QStringLiteral("grain"));
+    rightStack_->joinDragGroup(QStringLiteral("grain"));
+    leftStack_->setDropZone(baseScroll_->viewport());
+    rightStack_->setDropZone(grainScroll_->viewport());
+    baseLayout_->addWidget(leftStack_);
+    auto* resetBase = new QPushButton(QStringLiteral("Reset Base"));
+    connect(resetBase, &QPushButton::clicked, this, [this] {
+        baseJson_ = json::object();
+        baseLookVersion_ = 2; // fresh session uses the coherent stage order
+        rebuildBaseEditor();
+        rebuildStack();
+    });
+    baseLayout_->addWidget(resetBase);
+    baseLayout_->addStretch(1);
+    rightStackLay_->addWidget(rightStack_);
+
+    // The grain editor's two panels, created once. They default to the right
+    // column but may be moved like anything else.
+    {
+        const QStringList rightOrder =
+            QSettings()
+                .value(QStringLiteral("panels/grain-right/order"))
+                .toStringList();
+        const QStringList leftOrder =
+            QSettings()
+                .value(QStringLiteral("panels/grain-base/order"))
+                .toStringList();
+        auto homeFor = [&](const QString& id) {
+            return leftOrder.contains(id) ? leftStack_ : rightStack_;
+        };
+        (void)rightOrder;
+        homeFor(QStringLiteral("flow"))
+            ->addPanel(QStringLiteral("flow"), QStringLiteral("SIGNAL FLOW"),
+                       flowBox);
+        layerPanel_ = homeFor(QStringLiteral("layer"))
+                          ->addPanel(QStringLiteral("layer"),
+                                     QStringLiteral("LAYER SETTINGS"),
+                                     editorHost_);
+    }
+
+    // Debounced staged-histogram recompute — every base edit funnels through
+    // rebuildStack(), which restarts this timer. Must exist before the base
+    // editor is first built (rebuildBaseEditor pushes the initial histograms).
+    histDebounce_ = new QTimer(this);
+    histDebounce_->setSingleShot(true);
+    histDebounce_->setInterval(150);
+    connect(histDebounce_, &QTimer::timeout, this,
+            &MainWindow::computeStagedHistograms);
+
     rebuildBaseEditor();
 
     // --- toolbar ---
@@ -314,6 +547,10 @@ MainWindow::MainWindow() {
                   &MainWindow::savePreset);
     tb->addSeparator();
     tb->addAction(QStringLiteral("Export…"), this, &MainWindow::exportImage);
+    tb->addAction(QStringLiteral("→ LRE"), this,
+                  &MainWindow::sendToLaserRasterEngine)
+        ->setToolTip(QStringLiteral(
+            "Send the processed image to the Laser Raster Engine (⌘P)"));
     tb->addSeparator();
     auto* previewAct = tb->addAction(QStringLiteral("Preview"));
     previewAct->setCheckable(true);
@@ -349,6 +586,9 @@ MainWindow::MainWindow() {
     fileMenu->addAction(QStringLiteral("Export…"),
                         QKeySequence(QStringLiteral("Ctrl+E")), this,
                         &MainWindow::exportImage);
+    fileMenu->addAction(QStringLiteral("Send to Laser Raster Engine"),
+                        QKeySequence(QStringLiteral("Ctrl+P")), this,
+                        &MainWindow::sendToLaserRasterEngine);
 
     // --- view menu: zoom shortcuts ---
     auto* viewMenu = menuBar()->addMenu(QStringLiteral("View"));
@@ -504,11 +744,11 @@ bool MainWindow::openImagePath(const QString& path) {
     previewCache_.clear();
     addRecentFile(path);
     computeHistograms();
+    buildHistProxy();
     // Rebuild the base panel so the RAW DEVELOPMENT section appears (or
-    // disappears) to match whether the freshly opened file is a RAW.
+    // disappears) to match whether the freshly opened file is a RAW; it also
+    // pushes the chained Levels / Curves / Output backdrops for the new image.
     rebuildBaseEditor();
-    if (levelsW_) levelsW_->setHistograms(histograms_);
-    if (curveW_) curveW_->setHistograms(histograms_);
     schedulePreview();
     return true;
 }
@@ -620,11 +860,110 @@ void MainWindow::computeHistograms() {
     }
 }
 
+// Snapshot a float [0,1] proxy of the source (~500k samples) once per load;
+// the staged histograms replay the base ops over copies of it.
+void MainWindow::buildHistProxy() {
+    histProxy_.clear();
+    histProxyN_ = 0;
+    histProxyCh_ = 0;
+    if (!doc_ || !doc_->isLoaded()) return;
+    const ImageInfo& info = doc_->info();
+    const auto& px = doc_->pixels();
+    const int ch = info.channels;
+    const int64_t total = info.width * info.height;
+    const int64_t step = std::max<int64_t>(1, total / 500000);
+    const int64_t count = (total + step - 1) / step;
+    histProxy_.resize(static_cast<size_t>(count) * ch);
+    int64_t k = 0;
+    for (int64_t i = 0; i < total; i += step) {
+        const uint16_t* s = px.data() + i * ch;
+        float* d = histProxy_.data() + k * ch;
+        for (int c = 0; c < ch; ++c) d[c] = s[c] / 65535.0f;
+        ++k;
+    }
+    histProxyN_ = k;
+    histProxyCh_ = ch;
+}
+
+void MainWindow::binHistograms(const float* px, int64_t n, int ch,
+                               std::array<std::vector<float>, 4>& out) {
+    for (auto& h : out) h.assign(128, 0.0f);
+    auto bin = [](float v) {
+        return std::min(127, static_cast<int>(std::clamp(v, 0.0f, 1.0f) *
+                                              128.0f));
+    };
+    for (int64_t i = 0; i < n; ++i) {
+        const float* p = px + i * ch;
+        if (ch >= 3) {
+            float y = 0.2126f * p[0] + 0.7152f * p[1] + 0.0722f * p[2];
+            out[0][static_cast<size_t>(bin(y))] += 1.0f;
+            for (int c = 0; c < 3; ++c)
+                out[static_cast<size_t>(c) + 1][static_cast<size_t>(bin(p[c]))] +=
+                    1.0f;
+        } else {
+            int b = bin(p[0]);
+            for (auto& h : out) h[static_cast<size_t>(b)] += 1.0f;
+        }
+    }
+    // sqrt scaling, matching computeHistograms().
+    for (auto& h : out) {
+        float mx = 1e-6f;
+        for (float v : h) mx = std::max(mx, v);
+        for (float& v : h) v = std::sqrt(v / mx);
+    }
+}
+
+// Replay the base develop over the proxy, snapshotting between contiguous
+// stages so each editor shows the image ENTERING it: Levels backdrop = after
+// Tone, Curves backdrop = after Tone+Levels, Output = after the full develop.
+void MainWindow::computeStagedHistograms() {
+    if (histProxy_.empty() || histProxyN_ == 0) return;
+    const int ch = histProxyCh_;
+    const int64_t n = histProxyN_;
+    const int pc = static_cast<int>(n);
+    std::vector<float> buf = histProxy_;
+    if (stack_ && !stack_->pointOps.isIdentity()) {
+        const BasePointOps& ops = stack_->pointOps;
+        using S = BasePointOps::BaseStage;
+        if (ops.lookVersion >= 2) {
+            ops.applyStage(buf.data(), pc, ch, S::Tone);
+            binHistograms(buf.data(), n, ch, histLevelsIn_);
+            ops.applyStage(buf.data(), pc, ch, S::Levels);
+            binHistograms(buf.data(), n, ch, histCurvesIn_);
+            ops.applyStage(buf.data(), pc, ch, S::Curves);
+            ops.applyStage(buf.data(), pc, ch, S::Finish);
+            binHistograms(buf.data(), n, ch, histOutput_);
+        } else {
+            // Legacy (v1) presets run the interleaved apply() with no clean
+            // stage boundaries; show the source under Levels/Curves and the
+            // true developed output so at least Output matches the render.
+            binHistograms(buf.data(), n, ch, histLevelsIn_);
+            histCurvesIn_ = histLevelsIn_;
+            ops.apply(buf.data(), pc, ch);
+            binHistograms(buf.data(), n, ch, histOutput_);
+        }
+    } else {
+        binHistograms(buf.data(), n, ch, histLevelsIn_);
+        histCurvesIn_ = histLevelsIn_;
+        histOutput_ = histLevelsIn_;
+    }
+    if (levelsW_) levelsW_->setHistograms(histLevelsIn_);
+    if (curveW_) curveW_->setHistograms(histCurvesIn_);
+    if (outputHist_) outputHist_->setHistograms(histOutput_);
+}
+
 json MainWindow::stackJson() const {
     json root;
     root["name"] = "Grain Studio session";
     root["version"] = "1.0";
-    if (!baseJson_.empty()) root["base"] = baseJson_;
+    if (!baseJson_.empty()) {
+        // GUI sessions render with the reordered contiguous stages so the
+        // chained histograms match the render; loaded legacy presets keep
+        // the version they were saved with (baseLookVersion_).
+        json b = baseJson_;
+        b["lookVersion"] = baseLookVersion_;
+        root["base"] = b;
+    }
     json arr = json::array();
     for (const UiLayer& l : layers_) {
         json jl;
@@ -826,6 +1165,7 @@ void MainWindow::rebuildStack() {
         ++stackRev_;
         previewCache_.clear();
         updateFlowDiagram();
+        if (histDebounce_) histDebounce_->start(); // refresh chained histograms
         schedulePreview();
     } catch (const std::exception& e) {
         setPreviewLight(PreviewLight::Red,
@@ -900,6 +1240,11 @@ bool MainWindow::loadPresetPath(const QString& path) {
         }
         layers_ = std::move(next);
         baseJson_ = root.value("base", json::object());
+        // Honour a preset's saved look version; a legacy preset with base ops
+        // but no version stays on the old interleaved order so it reproduces.
+        baseLookVersion_ =
+            baseJson_.value("lookVersion", baseJson_.empty() ? 2 : 1);
+        baseJson_.erase("lookVersion"); // kept out of baseJson_; re-injected in stackJson
         rebuildBaseEditor();
         refreshLayerList(0);
         rebuildStack();
@@ -942,6 +1287,22 @@ void MainWindow::addLayer(const std::string& type) {
     if (type == "filmGrain") {
         l.params["stockProfile"] = "kodakPortra400";
         l.params["iso"] = 400;
+    } else if (type == "waveletNoise") {
+        l.params["featureSize"] = 3.0;
+        l.params["octaves"] = 3;
+        l.opacity = 0.5;
+    } else if (type == "gaborNoise") {
+        l.params["featureSize"] = 6.0;
+        l.params["frequency"] = 0.35;
+        l.opacity = 0.5;
+    } else if (type == "cellularNoise") {
+        l.params["cellSize"] = 8.0;
+        l.params["feature"] = "f2f1";
+        l.opacity = 0.5;
+    } else if (type == "physicalGrain") {
+        l.params["grainSize"] = 2.2;
+        l.params["sizeVariation"] = 0.25;
+        l.params["samples"] = 6;
     } else if (type == "stochastic") {
         l.params["density"] = 0.4;
         l.params["discSizeMin"] = 1.0;
@@ -1034,7 +1395,12 @@ void MainWindow::updateFlowDiagram() {
         it.enabled = l.enabled;
         it.gated = !l.blendIfDefault();
         it.locked = static_cast<int>(i) == lockedLayer_ && bakedDoc_ != nullptr;
-        it.lockable = l.type == "voronoiStipple";
+        // The lock bakes everything up to and including this layer to a
+        // checkpoint on disk, which is worth doing above ANY expensive stack —
+        // not just a Voronoi solve. The baking, the automatic discard when
+        // something below changes, and the handoff of the baked result are all
+        // layer-type agnostic already.
+        it.lockable = true;
         it.layerIndex = static_cast<int>(i);
         items.push_back(std::move(it));
     }
@@ -1049,11 +1415,43 @@ void MainWindow::rebuildEditor() {
         delete it;
     }
     int row = selectedLayer_;
-    if (row < 0 || row >= static_cast<int>(layers_.size())) return;
+    if (row < 0 || row >= static_cast<int>(layers_.size())) {
+        if (layerPanel_)
+            layerPanel_->setTitle(QStringLiteral("LAYER SETTINGS"));
+        auto* empty =
+            new QLabel(QStringLiteral("Select a layer in Signal Flow."));
+        empty->setStyleSheet(QStringLiteral("color:#787878;"));
+        empty->setWordWrap(true);
+        editorLayout_->addWidget(empty);
+        editorLayout_->addStretch(1);
+        return;
+    }
     UiLayer& l = layers_[static_cast<size_t>(row)];
 
-    auto* box = new QGroupBox(QStringLiteral("LAYER SETTINGS"));
+    // The panel header names the layer, so the model's own controls need no
+    // section header of their own and sit at the top where the work happens.
+    if (layerPanel_) layerPanel_->setTitle(prettyLayerName(l.type).toUpper());
+
+    // Capability table — the single source of truth that replaces the five
+    // early returns this function used to have. Grouping mirrors what the
+    // engine actually does per layer in processBand(): run the generator,
+    // weight its output per pixel, mix it in uniformly, seed its randomness.
+    const bool isAdj = isAdjustmentType(l.type);
+    const bool replacementStyle = l.type == "pointillist" ||
+                                  l.type == "inkStipple" ||
+                                  l.type == "voronoiStipple";
+    const bool deterministic = l.type == "halation" || l.type == "blur";
+    // Input routing IS universal: splitIntoPasses() tests fromComposite for
+    // every layer with no adjustment check, so routing an adjustment from the
+    // composite really does open a new pass.
+    const bool hasInput = true;
+    const bool hasBlendMode = !isAdj; // blendMode is unread on the adj path
+    const bool hasResponse = !isAdj && !replacementStyle && !deterministic;
+    const bool hasSeed = !isAdj && !deterministic;
+
+    auto* box = new QWidget;
     auto* form = new QFormLayout(box);
+    form->setContentsMargins(0, 0, 0, 0);
     form->setLabelAlignment(Qt::AlignRight);
 
     auto set = [this, &l](const char* key) {
@@ -1095,6 +1493,101 @@ void MainWindow::rebuildEditor() {
                                set("colorSaturation")));
         form->addRow(QStringLiteral("Amplitude"),
                      sliderRow(0, 3, 2, pval(l.params, "amplitude", defs.amplitude), defs.amplitude,
+                               set("amplitude")));
+    } else if (l.type == "waveletNoise") {
+        form->addRow(QStringLiteral("Feature size (px)"),
+                     sliderRow(0.5, 64, 1, pval(l.params, "featureSize", 3), 3,
+                               set("featureSize")));
+        form->addRow(QStringLiteral("Octaves"),
+                     sliderRow(1, 6, 0, pval(l.params, "octaves", 3), 3,
+                               set("octaves")));
+        form->addRow(QStringLiteral("Lacunarity"),
+                     sliderRow(1.2, 4, 2, pval(l.params, "lacunarity", 2), 2,
+                               set("lacunarity")));
+        form->addRow(QStringLiteral("Gain"),
+                     sliderRow(0.1, 0.95, 2, pval(l.params, "gain", 0.5), 0.5,
+                               set("gain")));
+        form->addRow(QStringLiteral("Amplitude"),
+                     sliderRow(0, 3, 2, pval(l.params, "amplitude", 1), 1,
+                               set("amplitude")));
+    } else if (l.type == "gaborNoise") {
+        form->addRow(QStringLiteral("Feature size (px)"),
+                     sliderRow(1, 64, 1, pval(l.params, "featureSize", 6), 6,
+                               set("featureSize")));
+        form->addRow(QStringLiteral("Stripe frequency"),
+                     sliderRow(0.02, 2, 2, pval(l.params, "frequency", 0.35),
+                               0.35, set("frequency")));
+        form->addRow(QStringLiteral("Angle (°)"),
+                     sliderRow(0, 180, 0, pval(l.params, "angle", 0), 0,
+                               set("angle")));
+        form->addRow(QStringLiteral("Direction spread"),
+                     sliderRow(0, 1, 2,
+                               pval(l.params, "orientationSpread", 0), 0,
+                               set("orientationSpread")));
+        form->addRow(QStringLiteral("Impulses / cell"),
+                     sliderRow(0.5, 32, 1, pval(l.params, "impulses", 6), 6,
+                               set("impulses")));
+        form->addRow(QStringLiteral("Amplitude"),
+                     sliderRow(0, 3, 2, pval(l.params, "amplitude", 1), 1,
+                               set("amplitude")));
+    } else if (l.type == "cellularNoise") {
+        // No row set depends on these, so they need no editor rebuild — and
+        // so cannot hit the delete-the-emitting-combo trap.
+        auto cellStr = [&l](const char* key, const char* def) {
+            return QString::fromStdString(l.params.value(key, std::string(def)));
+        };
+        auto setCellStr = [this, &l](const char* key) {
+            return [this, &l, key](const QString& v) {
+                l.params[key] = v.toStdString();
+                rebuildStack();
+            };
+        };
+        auto* feat = new QComboBox;
+        feat->addItems({QStringLiteral("f2f1"), QStringLiteral("f1"),
+                        QStringLiteral("f2")});
+        feat->setCurrentText(cellStr("feature", "f2f1"));
+        feat->setToolTip(QStringLiteral(
+            "f2f1: cell walls — the crazed web.\nf1: rounded blobs around "
+            "each point.\nf2: softer overlapping pools."));
+        connect(feat, &QComboBox::currentTextChanged, this,
+                setCellStr("feature"));
+        form->addRow(QStringLiteral("Feature"), feat);
+        auto* met = new QComboBox;
+        met->addItems({QStringLiteral("euclidean"), QStringLiteral("manhattan"),
+                       QStringLiteral("chebyshev")});
+        met->setCurrentText(cellStr("metric", "euclidean"));
+        connect(met, &QComboBox::currentTextChanged, this,
+                setCellStr("metric"));
+        form->addRow(QStringLiteral("Metric"), met);
+        form->addRow(QStringLiteral("Cell size (px)"),
+                     sliderRow(1, 96, 1, pval(l.params, "cellSize", 8), 8,
+                               set("cellSize")));
+        form->addRow(QStringLiteral("Jitter"),
+                     sliderRow(0, 1, 2, pval(l.params, "jitter", 1), 1,
+                               set("jitter")));
+        form->addRow(QStringLiteral("Amplitude"),
+                     sliderRow(0, 3, 2, pval(l.params, "amplitude", 1), 1,
+                               set("amplitude")));
+    } else if (l.type == "physicalGrain") {
+        form->addRow(QStringLiteral("Grain size (µm)"),
+                     sliderRow(0.2, 40, 2, pval(l.params, "grainSize", 2.2),
+                               2.2, set("grainSize")));
+        form->addRow(QStringLiteral("Size variation"),
+                     sliderRow(0, 0.95, 2,
+                               pval(l.params, "sizeVariation", 0.25), 0.25,
+                               set("sizeVariation")));
+        auto* samples = sliderRow(1, 32, 0, pval(l.params, "samples", 6), 6,
+                                  set("samples"));
+        samples->setToolTip(QStringLiteral(
+            "Monte Carlo samples per pixel. More is smoother and slower — "
+            "this is the model's whole cost control."));
+        form->addRow(QStringLiteral("Samples"), samples);
+        form->addRow(QStringLiteral("Softness"),
+                     sliderRow(0.2, 2.0, 2,
+                               pval(l.params, "filterSigma", 0.8), 0.8,
+                               set("filterSigma")));
+        form->addRow(QStringLiteral("Amplitude"),
+                     sliderRow(0, 3, 2, pval(l.params, "amplitude", 1), 1,
                                set("amplitude")));
     } else if (l.type == "stochastic") {
         form->addRow(QStringLiteral("Density"),
@@ -1633,14 +2126,6 @@ void MainWindow::rebuildEditor() {
             form->addRow(QString::fromUtf8(row.name),
                          sliderRow(-2, 3, 2, pval(l.params, row.key, row.def),
                                    row.def, set(row.key)));
-        form->addRow(QStringLiteral("Opacity"),
-                     sliderRow(0, 1, 2, l.opacity, 1.0, [this, &l](double v) {
-                         l.opacity = v;
-                         rebuildStack();
-                     }));
-        editorLayout_->addWidget(box);
-        editorLayout_->addStretch(1);
-        return; // no blend/seed/grain-response rows for adjustments
     } else if (l.type == "highPass") {
         form->addRow(QStringLiteral("Radius (px)"),
                      sliderRow(0.5, 60, 1, pval(l.params, "radius", 8), 8,
@@ -1652,14 +2137,6 @@ void MainWindow::rebuildEditor() {
         form->addRow(QStringLiteral("Amount"),
                      sliderRow(0, 1, 2, pval(l.params, "amount", 1), 1,
                                set("amount")));
-        form->addRow(QStringLiteral("Opacity"),
-                     sliderRow(0, 1, 2, l.opacity, 1.0, [this, &l](double v) {
-                         l.opacity = v;
-                         rebuildStack();
-                     }));
-        editorLayout_->addWidget(box);
-        editorLayout_->addStretch(1);
-        return; // adjustments: no blend/seed/grain-response rows
     } else if (l.type == "hueSat") {
         form->addRow(QStringLiteral("Hue"),
                      sliderRow(-180, 180, 0, pval(l.params, "hue", 0), 0,
@@ -1673,14 +2150,6 @@ void MainWindow::rebuildEditor() {
         form->addRow(QStringLiteral("Lightness"),
                      sliderRow(-1, 1, 2, pval(l.params, "lightness", 0), 0,
                                set("lightness")));
-        form->addRow(QStringLiteral("Opacity"),
-                     sliderRow(0, 1, 2, l.opacity, 1.0, [this, &l](double v) {
-                         l.opacity = v;
-                         rebuildStack();
-                     }));
-        editorLayout_->addWidget(box);
-        editorLayout_->addStretch(1);
-        return;
     } else if (l.type == "gradientMap") {
         // Luma -> 3-stop gradient: the general form of duotone/toning that
         // used to hide inside the stipple layers' ink/paper colors.
@@ -1720,14 +2189,6 @@ void MainWindow::rebuildEditor() {
         form->addRow(QStringLiteral("Mid position"),
                      sliderRow(0.05, 0.95, 2, pval(l.params, "midPos", 0.5),
                                0.5, set("midPos")));
-        form->addRow(QStringLiteral("Opacity"),
-                     sliderRow(0, 1, 2, l.opacity, 1.0, [this, &l](double v) {
-                         l.opacity = v;
-                         rebuildStack();
-                     }));
-        editorLayout_->addWidget(box);
-        editorLayout_->addStretch(1);
-        return;
     } else if (l.type == "halation") {
         form->addRow(QStringLiteral("Threshold"),
                      sliderRow(0, 0.99, 2, pval(l.params, "threshold", 0.65), 0.65,
@@ -1762,122 +2223,185 @@ void MainWindow::rebuildEditor() {
                      sliderRow(0, 1, 2, tint(2, 0.12), 0.12, setTint(2)));
     }
 
-    // common controls
-    form->addRow(QStringLiteral("Opacity"),
-                 sliderRow(0, 1, 2, l.opacity, 1.0, [this, &l](double v) {
-                     l.opacity = v;
-                     rebuildStack();
-                 }));
-    auto* blendCombo = new QComboBox;
-    for (const char* b : kBlendNames) blendCombo->addItem(QString::fromUtf8(b));
-    blendCombo->setCurrentText(QString::fromStdString(l.blendMode));
-    connect(blendCombo, &QComboBox::currentTextChanged, this,
-            [this, &l](const QString& s) {
-                l.blendMode = s.toStdString();
+    // ---- MODEL ------------------------------------------------------
+    // The layer's own controls, headerless: the panel title above already
+    // names the layer, so the rows you came for sit at the top of the body.
+    editorLayout_->addWidget(box);
+
+    // ---- BLENDING ---------------------------------------------------
+    // How this layer joins the chain. Opacity and blend mode also live on
+    // the node itself, so nothing here is out of reach when collapsed.
+    {
+        auto* body = addEditorSection(editorLayout_, QStringLiteral("BLENDING"),
+                                      QStringLiteral("blend"), true);
+        auto* bf = new QFormLayout(body);
+        bf->setContentsMargins(0, 2, 0, 6);
+        bf->setLabelAlignment(Qt::AlignRight);
+
+        if (hasInput) {
+            // Signal routing: what this layer's image context is.
+            auto* inputCombo = new QComboBox;
+            inputCombo->addItem(QStringLiteral("original image"));
+            inputCombo->addItem(QStringLiteral("composite below"));
+            inputCombo->setCurrentIndex(l.input == "composite" ? 1 : 0);
+            inputCombo->setToolTip(QStringLiteral(
+                "original image: parallel tap — this layer renders from the "
+                "source photo and its result sums into the chain.\ncomposite "
+                "below: serial — everything beneath is rendered first and "
+                "becomes this layer's input (stipple the stipple)."));
+            connect(inputCombo, &QComboBox::currentIndexChanged, this,
+                    [this, &l](int idx) {
+                        l.input = idx == 1 ? "composite" : "original";
+                        rebuildStack();
+                        // Deferred: rebuilding the editor deletes the emitting
+                        // combo; doing that inside its own signal is UB.
+                        QTimer::singleShot(0, this, [this] {
+                            refreshLayerList(selectedLayer_);
+                        });
+                    });
+            bf->addRow(QStringLiteral("Input"), inputCombo);
+        }
+
+        bf->addRow(QStringLiteral("Opacity"),
+                   sliderRow(0, 1, 2, l.opacity, 1.0, [this, &l](double v) {
+                       l.opacity = v;
+                       rebuildStack();
+                   }));
+
+        if (hasBlendMode) {
+            auto* blendCombo = new QComboBox;
+            for (const char* b : kBlendNames)
+                blendCombo->addItem(QString::fromUtf8(b));
+            blendCombo->setCurrentText(QString::fromStdString(l.blendMode));
+            connect(blendCombo, &QComboBox::currentTextChanged, this,
+                    [this, &l](const QString& s) {
+                        l.blendMode = s.toStdString();
+                        rebuildStack();
+                    });
+            bf->addRow(QStringLiteral("Blend mode"), blendCombo);
+        }
+    }
+
+    // ---- RESPONSE ---------------------------------------------------
+    // Where this layer is allowed to show. Grain response and Blend If are
+    // multiplied into the SAME per-pixel weight by the engine, so they
+    // belong in one group rather than ten rows apart.
+    {
+        auto* body = addEditorSection(editorLayout_, QStringLiteral("RESPONSE"),
+                                      QStringLiteral("response"), true);
+        auto* rf = new QFormLayout(body);
+        rf->setContentsMargins(0, 2, 0, 6);
+        rf->setLabelAlignment(Qt::AlignRight);
+
+        if (hasResponse) {
+            rf->addRow(QStringLiteral("Shadow grain"),
+                       sliderRow(0, 2, 2, l.shadows, 1.0, [this, &l](double v) {
+                           l.shadows = v;
+                           rebuildStack();
+                       }));
+            rf->addRow(QStringLiteral("Highlight grain"),
+                       sliderRow(0, 2, 2, l.highlights, 1.0,
+                                 [this, &l](double v) {
+                                     l.highlights = v;
+                                     rebuildStack();
+                                 }));
+            static const char* chName[3] = {"Red grain", "Green grain",
+                                            "Blue grain"};
+            for (int c = 0; c < 3; ++c)
+                rf->addRow(QString::fromUtf8(chName[c]),
+                           sliderRow(0, 2, 2, l.chGain[c], 1.0,
+                                     [this, &l, c](double v) {
+                                         l.chGain[c] = v;
+                                         rebuildStack();
+                                     }));
+        }
+
+        // Blend If is universal — the engine gates adjustment layers too.
+        auto addBar = [&](const QString& label, double* vals) {
+            auto* bar = new BlendIfBar;
+            bar->setToolTip(QStringLiteral("Double-click a handle to reset"));
+            bar->setValues({static_cast<float>(vals[0]),
+                            static_cast<float>(vals[1]),
+                            static_cast<float>(vals[2]),
+                            static_cast<float>(vals[3])});
+            connect(bar, &BlendIfBar::valuesChanged, this, [this, bar, vals] {
+                auto v = bar->values();
+                for (int i = 0; i < 4; ++i) vals[i] = v[static_cast<size_t>(i)];
                 rebuildStack();
             });
-    form->addRow(QStringLiteral("Blend mode"), blendCombo);
+            rf->addRow(label, bar);
+        };
+        addBar(QStringLiteral("Blend if · this layer"), l.blendIfThis);
+        addBar(QStringLiteral("Blend if · underlying"), l.blendIfUnder);
+    }
 
-    // Signal routing: what this layer's image context is.
-    auto* inputCombo = new QComboBox;
-    inputCombo->addItem(QStringLiteral("original image"));
-    inputCombo->addItem(QStringLiteral("composite below"));
-    inputCombo->setCurrentIndex(l.input == "composite" ? 1 : 0);
-    inputCombo->setToolTip(QStringLiteral(
-        "original image: parallel tap — this layer renders from the source "
-        "photo and its result sums into the chain.\ncomposite below: serial "
-        "— everything beneath is rendered first and becomes this layer's "
-        "input (stipple the stipple)."));
-    connect(inputCombo, &QComboBox::currentIndexChanged, this,
-            [this, &l](int idx) {
-                l.input = idx == 1 ? "composite" : "original";
-                rebuildStack();
-                // Deferred: rebuilding the editor deletes the emitting
-                // combo; doing that inside its own signal is UB.
-                QTimer::singleShot(0, this,
-                                   [this] { refreshLayerList(selectedLayer_); });
-            });
-    form->addRow(QStringLiteral("Input"), inputCombo);
-
-    // Blend If: tonal gating of this layer's contribution.
-    auto* bifBox = new QGroupBox(QStringLiteral("BLEND IF"));
-    bifBox->setToolTip(QStringLiteral("Double-click a handle to reset"));
-    auto* bifForm = new QFormLayout(bifBox);
-    auto addBar = [&](const QString& label, double* vals) {
-        auto* bar = new BlendIfBar;
-        bar->setValues({static_cast<float>(vals[0]), static_cast<float>(vals[1]),
-                        static_cast<float>(vals[2]), static_cast<float>(vals[3])});
-        connect(bar, &BlendIfBar::valuesChanged, this, [this, bar, vals] {
-            auto v = bar->values();
-            for (int i = 0; i < 4; ++i) vals[i] = v[static_cast<size_t>(i)];
+    // ---- SEED -------------------------------------------------------
+    if (hasSeed) {
+        auto* body = addEditorSection(editorLayout_, QStringLiteral("SEED"),
+                                      QStringLiteral("seed"), true);
+        auto* sf = new QFormLayout(body);
+        sf->setContentsMargins(0, 2, 0, 6);
+        sf->setLabelAlignment(Qt::AlignRight);
+        auto* seedHost = new QWidget;
+        auto* seedLay = new QHBoxLayout(seedHost);
+        seedLay->setContentsMargins(0, 0, 0, 0);
+        auto* seedSpin = new QSpinBox;
+        seedSpin->setRange(0, 2147483647);
+        seedSpin->setValue(static_cast<int>(pval(l.params, "seed", 1)));
+        connect(seedSpin, &QSpinBox::valueChanged, this, [this, &l](int v) {
+            l.params["seed"] = v;
             rebuildStack();
         });
-        bifForm->addRow(label, bar);
-    };
-    addBar(QStringLiteral("This layer"), l.blendIfThis);
-    addBar(QStringLiteral("Underlying"), l.blendIfUnder);
-    form->addRow(bifBox);
-
-    if (l.type == "halation" ||
-        l.type == "blur") { // deterministic: no seed / grain-response rows
-        editorLayout_->addWidget(box);
-        editorLayout_->addStretch(1);
-        return;
+        auto* dice = new QPushButton(QStringLiteral("Randomize"));
+        connect(dice, &QPushButton::clicked, seedSpin, [seedSpin] {
+            seedSpin->setValue(
+                QRandomGenerator::global()->bounded(1, 2147483647));
+        });
+        seedLay->addWidget(seedSpin, 1);
+        seedLay->addWidget(dice);
+        sf->addRow(QStringLiteral("Seed"), seedHost);
     }
 
-    // Grain response: how strongly this layer's grain shows in shadows vs
-    // highlights, and per-channel weighting. Only meaningful for additive
-    // grain layers — replacement-style stipples would just ghost.
-    const bool replacementStyle =
-        l.type == "pointillist" || l.type == "inkStipple" ||
-        l.type == "voronoiStipple";
-    if (!replacementStyle) {
-    form->addRow(QStringLiteral("Shadow grain"),
-                 sliderRow(0, 2, 2, l.shadows, 1.0, [this, &l](double v) {
-                     l.shadows = v;
-                     rebuildStack();
-                 }));
-    form->addRow(QStringLiteral("Highlight grain"),
-                 sliderRow(0, 2, 2, l.highlights, 1.0, [this, &l](double v) {
-                     l.highlights = v;
-                     rebuildStack();
-                 }));
-    static const char* chName[3] = {"Red grain", "Green grain", "Blue grain"};
-    for (int c = 0; c < 3; ++c)
-        form->addRow(QString::fromUtf8(chName[c]),
-                     sliderRow(0, 2, 2, l.chGain[c], 1.0, [this, &l, c](double v) {
-                         l.chGain[c] = v;
-                         rebuildStack();
-                     }));
-    }
-
-    auto* seedHost = new QWidget;
-    auto* seedLay = new QHBoxLayout(seedHost);
-    seedLay->setContentsMargins(0, 0, 0, 0);
-    auto* seedSpin = new QSpinBox;
-    seedSpin->setRange(0, 2147483647);
-    seedSpin->setValue(static_cast<int>(pval(l.params, "seed", 1)));
-    connect(seedSpin, &QSpinBox::valueChanged, this, [this, &l](int v) {
-        l.params["seed"] = v;
-        rebuildStack();
-    });
-    auto* dice = new QPushButton(QStringLiteral("Randomize"));
-    connect(dice, &QPushButton::clicked, seedSpin, [seedSpin] {
-        seedSpin->setValue(QRandomGenerator::global()->bounded(1, 2147483647));
-    });
-    seedLay->addWidget(seedSpin, 1);
-    seedLay->addWidget(dice);
-    form->addRow(QStringLiteral("Seed"), seedHost);
-
-    editorLayout_->addWidget(box);
     editorLayout_->addStretch(1);
+    // One exit: every layer type finally gets the elide treatment.
+    relaxColumnWidth(editorHost_);
 }
 
+// The base panels are rebuilt whenever the develop values or the image
+// change. The panel STACKS live for the window's lifetime (built in the
+// constructor), so Signal Flow / Layer Settings — and any panel the user has
+// moved across — survive this refresh untouched: only the base panels below
+// are discarded and recreated, each into the column it currently lives in.
 void MainWindow::rebuildBaseEditor() {
-    while (QLayoutItem* it = baseLayout_->takeAt(0)) {
-        delete it->widget();
-        delete it;
+    static const char* kBaseIds[] = {"output", "raw",   "tone", "hdr",
+                                     "levels", "curve", "color"};
+    // Where each id lives now: the column whose saved order holds it (a live
+    // cross-column move rewrites both orders), falling back to the left.
+    const QStringList rightOrder =
+        QSettings()
+            .value(QStringLiteral("panels/grain-right/order"))
+            .toStringList();
+    auto homeFor = [&](const QString& id) {
+        if (rightStack_->panelById(id)) return rightStack_;
+        if (leftStack_->panelById(id)) return leftStack_;
+        return rightOrder.contains(id) ? rightStack_ : leftStack_;
+    };
+    // Snapshot homes BEFORE removing, then drop the old base panels.
+    std::vector<std::pair<QString, PanelStack*>> homes;
+    for (const char* id : kBaseIds) {
+        const QString qid = QLatin1String(id);
+        homes.emplace_back(qid, homeFor(qid));
     }
+    for (const char* id : kBaseIds) {
+        const QString qid = QLatin1String(id);
+        leftStack_->removePanel(qid);
+        rightStack_->removePanel(qid);
+    }
+    auto homeOf = [&](const QString& id) {
+        for (const auto& h : homes)
+            if (h.first == id) return h.second;
+        return leftStack_;
+    };
 
     // Helpers reading/writing nested keys of baseJson_.
     auto get = [this](std::initializer_list<const char*> path, double def) {
@@ -1899,11 +2423,31 @@ void MainWindow::rebuildBaseEditor() {
         };
     };
 
+    // Each movable module is added to its home column (drag a header to
+    // reshuffle within a column or across to the other; click to collapse).
+    auto addPanel = [&](const QString& id, const QString& title) {
+        auto* body = new QWidget;
+        homeOf(id)->addPanel(id, title, body);
+        return body;
+    };
+
+    // OUTPUT histogram — the developed result of the base chain; recreated
+    // fresh each rebuild in whichever column it currently belongs to.
+    outputHist_ = new HistogramPanel;
+    homeOf(QStringLiteral("output"))
+        ->addPanel(QStringLiteral("output"), QStringLiteral("OUTPUT"),
+                   outputHist_);
+
     if (doc_ &&
         isRawExtension(
             QFileInfo(doc_->path()).suffix().toLower().toStdString())) {
-        auto* rawBox = new QGroupBox(QStringLiteral("RAW DEVELOPMENT"));
-        auto* rrf = new QFormLayout(rawBox);
+        // RAW DEVELOPMENT is the develop input; it stays in the base column.
+        auto* rawBody = new QWidget;
+        leftStack_
+            ->addPanel(QStringLiteral("raw"),
+                       QStringLiteral("RAW DEVELOPMENT"), rawBody)
+            ->setCrossColumnLocked(true);
+        auto* rrf = new QFormLayout(rawBody);
         auto* hl = new QComboBox;
         hl->addItems({QStringLiteral("Clip"),
                       QStringLiteral("Blend (recover)"),
@@ -1922,10 +2466,9 @@ void MainWindow::rebuildBaseEditor() {
                 QTimer::singleShot(0, this, [this, rp] { openImagePath(rp); });
         });
         rrf->addRow(QStringLiteral("Highlights"), hl);
-        baseLayout_->addWidget(rawBox);
     }
-    auto* tone = new QGroupBox(QStringLiteral("TONE"));
-    auto* tf = new QFormLayout(tone);
+    auto* toneBody = addPanel(QStringLiteral("tone"), QStringLiteral("TONE"));
+    auto* tf = new QFormLayout(toneBody);
     tf->addRow(QStringLiteral("Gamma"),
                sliderRow(0.2, 3, 2, get({"gamma"}, 1.0), 1.0, setp({"gamma"})));
     tf->addRow(QStringLiteral("Brightness"),
@@ -1941,11 +2484,29 @@ void MainWindow::rebuildBaseEditor() {
     tf->addRow(QStringLiteral("Clarity"),
                sliderRow(-1, 1, 2, get({"clarity", "amount"}, 0.0), 0.0,
                          setp({"clarity", "amount"})));
-    baseLayout_->addWidget(tone);
+
+    // Capture One-style HDR toning: strong highlight recovery / shadow lift
+    // plus white and black point shaping, distinct from the fine TONE bells.
+    auto* hdrBody = addPanel(QStringLiteral("hdr"), QStringLiteral("HDR"));
+    auto* hf = new QFormLayout(hdrBody);
+    hf->addRow(QStringLiteral("Highlight"),
+               sliderRow(0, 1, 2, get({"hdr", "highlight"}, 0.0), 0.0,
+                         setp({"hdr", "highlight"})));
+    hf->addRow(QStringLiteral("Shadow"),
+               sliderRow(0, 1, 2, get({"hdr", "shadow"}, 0.0), 0.0,
+                         setp({"hdr", "shadow"})));
+    hf->addRow(QStringLiteral("White"),
+               sliderRow(-1, 1, 2, get({"hdr", "white"}, 0.0), 0.0,
+                         setp({"hdr", "white"})));
+    hf->addRow(QStringLiteral("Black"),
+               sliderRow(-1, 1, 2, get({"hdr", "black"}, 0.0), 0.0,
+                         setp({"hdr", "black"})));
 
     // Histogram-backed Levels editor (RGB + per-channel tabs).
-    auto* levelsBox = new QGroupBox(QStringLiteral("LEVELS"));
-    auto* lvLay = new QVBoxLayout(levelsBox);
+    auto* levelsBody =
+        addPanel(QStringLiteral("levels"), QStringLiteral("LEVELS"));
+    auto* lvLay = new QVBoxLayout(levelsBody);
+    lvLay->setContentsMargins(0, 0, 0, 0);
     levelsW_ = new LevelsWidget;
     levelsW_->setHistograms(histograms_);
     {
@@ -1994,11 +2555,12 @@ void MainWindow::rebuildBaseEditor() {
         rebuildStack();
     });
     lvLay->addWidget(levelsW_);
-    baseLayout_->addWidget(levelsBox);
 
     // Histogram-backed Curve editor (RGB/Luma/R/G/B, draggable points).
-    auto* curveBox = new QGroupBox(QStringLiteral("CURVE"));
-    auto* cvLay = new QVBoxLayout(curveBox);
+    auto* curveBody =
+        addPanel(QStringLiteral("curve"), QStringLiteral("CURVE"));
+    auto* cvLay = new QVBoxLayout(curveBody);
+    cvLay->setContentsMargins(0, 0, 0, 0);
     curveW_ = new CurveWidget;
     curveW_->setHistograms(histograms_);
     {
@@ -2029,10 +2591,9 @@ void MainWindow::rebuildBaseEditor() {
         rebuildStack();
     });
     cvLay->addWidget(curveW_);
-    baseLayout_->addWidget(curveBox);
 
-    auto* colorBox = new QGroupBox(QStringLiteral("COLOR"));
-    auto* of = new QFormLayout(colorBox);
+    auto* colorBody = addPanel(QStringLiteral("color"), QStringLiteral("COLOR"));
+    auto* of = new QFormLayout(colorBody);
     of->addRow(QStringLiteral("Temperature"),
                sliderRow(-1, 1, 2, get({"whiteBalance", "temp"}, 0.0), 0.0,
                          setp({"whiteBalance", "temp"})));
@@ -2043,17 +2604,76 @@ void MainWindow::rebuildBaseEditor() {
                sliderRow(-1, 1, 2, get({"saturation"}, 0.0), 0.0, setp({"saturation"})));
     of->addRow(QStringLiteral("Vibrancy"),
                sliderRow(-1, 1, 2, get({"vibrancy"}, 0.0), 0.0, setp({"vibrancy"})));
-    baseLayout_->addWidget(colorBox);
 
+    leftStack_->applySavedState(); // restore saved order + collapsed flags
+    rightStack_->applySavedState();
 
-    auto* reset = new QPushButton(QStringLiteral("Reset Base"));
-    connect(reset, &QPushButton::clicked, this, [this] {
-        baseJson_ = json::object();
-        rebuildBaseEditor();
-        rebuildStack();
-    });
-    baseLayout_->addWidget(reset);
-    baseLayout_->addStretch(1);
+    // Combos elide instead of holding the columns wider than their panes.
+    relaxColumnWidth(leftStack_);
+    relaxColumnWidth(rightStack_);
+
+    // Populate the freshly-created Levels / Curve / Output backdrops.
+    computeStagedHistograms();
+}
+
+void MainWindow::savePanelLayoutDefault() {
+    QSettings s;
+    s.setValue(QStringLiteral("panels/grain-default/left"),
+               leftStack_->panelOrder());
+    s.setValue(QStringLiteral("panels/grain-default/right"),
+               rightStack_->panelOrder());
+    QStringList collapsed;
+    for (PanelStack* st : {leftStack_, rightStack_})
+        for (const QString& id : st->panelOrder())
+            if (auto* p = st->panelById(id))
+                if (p->isCollapsed()) collapsed << id;
+    s.setValue(QStringLiteral("panels/grain-default/collapsed"), collapsed);
+    statusBar()->showMessage(QStringLiteral("Saved current panel layout as the "
+                                            "default"),
+                             4000);
+}
+
+void MainWindow::applyPanelLayout(bool factory) {
+    // Factory layout = develop panels on the left in code order, the grain
+    // editor on the right, everything expanded.
+    const QStringList kLeftDefault = {
+        QStringLiteral("output"), QStringLiteral("tone"),
+        QStringLiteral("hdr"),    QStringLiteral("levels"),
+        QStringLiteral("curve"),  QStringLiteral("color")};
+    const QStringList kRightDefault = {QStringLiteral("flow"),
+                                       QStringLiteral("layer")};
+    const QStringList kAll = kLeftDefault + kRightDefault;
+    QSettings s;
+    const QStringList left =
+        factory ? kLeftDefault
+                : s.value(QStringLiteral("panels/grain-default/left"),
+                          kLeftDefault)
+                      .toStringList();
+    const QStringList right =
+        factory ? kRightDefault
+                : s.value(QStringLiteral("panels/grain-default/right"),
+                          kRightDefault)
+                      .toStringList();
+    const QStringList collapsed =
+        factory ? QStringList{}
+                : s.value(QStringLiteral("panels/grain-default/collapsed"))
+                      .toStringList();
+    // Relocate any live panel that isn't in its target column. Panels created
+    // once (Signal Flow, Layer Settings, and anything the user moved) are not
+    // recreated by rebuildBaseEditor, so they must be moved explicitly.
+    for (const QString& id : right)
+        if (auto* p = leftStack_->panelById(id))
+            leftStack_->moveToOtherColumn(p);
+    for (const QString& id : left)
+        if (auto* p = rightStack_->panelById(id))
+            rightStack_->moveToOtherColumn(p);
+    // Written after the moves — moveToOtherColumn persists orders of its own.
+    s.setValue(QStringLiteral("panels/grain-base/order"), left);
+    s.setValue(QStringLiteral("panels/grain-right/order"), right);
+    for (const QString& id : kAll)
+        s.setValue(QStringLiteral("panels/grain-base/collapsed/") + id,
+                   collapsed.contains(id));
+    rebuildBaseEditor(); // refreshes base panels + applies the saved order
 }
 
 namespace {
@@ -2383,9 +3003,43 @@ void MainWindow::exportImage() {
     QDir defaultDir = (!lastDir.isEmpty() && QDir(lastDir).exists())
                           ? QDir(lastDir)
                           : src.dir();
-    QString defaultPath = defaultDir.filePath(src.completeBaseName() +
-                                              QStringLiteral("_grain.tif"));
-    auto* pathEdit = new QLineEdit(defaultPath);
+
+    // The filename is built from a configurable token pattern and always
+    // resolved to a name that doesn't already exist, so an export never
+    // silently overwrites the previous one.
+    const QString pattern =
+        QSettings()
+            .value(QStringLiteral("exportNamePattern"),
+                   QStringLiteral("{name}_grain_{seq}"))
+            .toString();
+    const int seqStart = QSettings().value(QStringLiteral("exportSeq"), 1).toInt();
+    int usedSeq = seqStart;
+    auto uniquePath = [&](const QDir& dir, const QString& pat,
+                          const QString& ext) -> QString {
+        const bool hasSeq = pat.contains(QStringLiteral("{seq}"));
+        int seq = seqStart;
+        QString baseName = expandExportName(pat, seq);
+        QString cand = dir.filePath(baseName + QStringLiteral(".") + ext);
+        int dedupe = 1;
+        while (QFileInfo::exists(cand)) {
+            if (hasSeq)
+                baseName = expandExportName(pat, ++seq);
+            else
+                baseName = expandExportName(pat, seq) +
+                           QStringLiteral("-%1").arg(++dedupe);
+            cand = dir.filePath(baseName + QStringLiteral(".") + ext);
+        }
+        usedSeq = seq;
+        return cand;
+    };
+
+    auto* patternEdit = new QLineEdit(pattern);
+    patternEdit->setToolTip(QStringLiteral(
+        "Filename tokens:  {name} source name · {date} · {time} · {seq} "
+        "auto-incrementing number · {grain} applied layers · {hash} settings "
+        "fingerprint · {dim} pixel size"));
+    auto* pathEdit =
+        new QLineEdit(uniquePath(defaultDir, pattern, QStringLiteral("tif")));
     pathEdit->setMinimumWidth(380);
     auto* browse = new QPushButton(QStringLiteral("Browse…"));
     connect(browse, &QPushButton::clicked, &dlg, [&dlg, pathEdit] {
@@ -2394,11 +3048,24 @@ void MainWindow::exportImage() {
             QStringLiteral("TIFF (*.tif *.tiff);;PNG (*.png)"));
         if (!p.isEmpty()) pathEdit->setText(p);
     });
+    // Re-resolve the path whenever the pattern changes, honouring whatever
+    // directory / extension is currently in the path field.
+    connect(patternEdit, &QLineEdit::editingFinished, &dlg,
+            [&, pathEdit, patternEdit] {
+                QFileInfo cur(pathEdit->text());
+                QDir dir = cur.dir().exists() ? cur.dir() : defaultDir;
+                const QString ext = cur.suffix().isEmpty()
+                                        ? QStringLiteral("tif")
+                                        : cur.suffix();
+                pathEdit->setText(
+                    uniquePath(dir, patternEdit->text().trimmed(), ext));
+            });
     auto* pathRow = new QWidget;
     auto* pathLay = new QHBoxLayout(pathRow);
     pathLay->setContentsMargins(0, 0, 0, 0);
     pathLay->addWidget(pathEdit, 1);
     pathLay->addWidget(browse);
+    form->addRow(QStringLiteral("Name pattern"), patternEdit);
     form->addRow(QStringLiteral("Save to"), pathRow);
 
     auto* depth = new QComboBox;
@@ -2448,6 +3115,11 @@ void MainWindow::exportImage() {
     if (QFileInfo(path).suffix().isEmpty()) path += QStringLiteral(".tif");
     QSettings().setValue(QStringLiteral("lastExportDir"),
                          QFileInfo(path).absolutePath());
+    QSettings().setValue(QStringLiteral("exportNamePattern"),
+                         patternEdit->text().trimmed());
+    // Advance the sequence counter so the next export proposes a fresh number.
+    if (patternEdit->text().contains(QStringLiteral("{seq}")))
+        QSettings().setValue(QStringLiteral("exportSeq"), usedSeq + 1);
     QSettings().setValue(QStringLiteral("openAfterExport"),
                          openAfter->isChecked());
     QSettings().setValue(QStringLiteral("exportGray"),
@@ -2541,6 +3213,143 @@ void MainWindow::exportImage() {
                     }
                 } else {
                     QMessageBox::warning(this, QStringLiteral("Export failed"), err);
+                }
+            },
+            Qt::QueuedConnection);
+        busyThreads_.fetch_sub(1);
+    }).detach();
+}
+
+QString MainWindow::expandExportName(const QString& pattern, int seq) const {
+    const QString src = doc_ ? QFileInfo(doc_->path()).completeBaseName()
+                             : QStringLiteral("image");
+    const QDateTime now = QDateTime::currentDateTime();
+    QString out = pattern;
+    out.replace(QStringLiteral("{name}"), src);
+    out.replace(QStringLiteral("{date}"),
+                now.toString(QStringLiteral("yyyy-MM-dd")));
+    out.replace(QStringLiteral("{time}"),
+                now.toString(QStringLiteral("HHmmss")));
+    out.replace(QStringLiteral("{seq}"),
+                QStringLiteral("%1").arg(seq, 3, 10, QLatin1Char('0')));
+    if (out.contains(QStringLiteral("{dim}"))) {
+        const ImageInfo info = docInfo();
+        out.replace(QStringLiteral("{dim}"), QStringLiteral("%1x%2")
+                                                 .arg(info.width)
+                                                 .arg(info.height));
+    }
+    // {grain}: a readable fingerprint of what was applied — the enabled
+    // layer types joined, deduplicated.
+    if (out.contains(QStringLiteral("{grain}"))) {
+        QStringList types;
+        for (const UiLayer& l : layers_)
+            if (l.enabled) types << QString::fromStdString(l.type);
+        types.removeDuplicates();
+        QString g = types.join(QLatin1Char('-'));
+        g.remove(QRegularExpression(QStringLiteral("[^A-Za-z0-9-]")));
+        if (g.isEmpty()) g = QStringLiteral("clean");
+        if (g.size() > 40) g = g.left(40);
+        out.replace(QStringLiteral("{grain}"), g);
+    }
+    // {hash}: 6-char FNV-1a of the full stack JSON — a stable fingerprint
+    // that changes whenever any setting changes.
+    if (out.contains(QStringLiteral("{hash}"))) {
+        const std::string s = stackJson().dump();
+        uint32_t h = 2166136261u;
+        for (unsigned char c : s) {
+            h ^= c;
+            h *= 16777619u;
+        }
+        out.replace(QStringLiteral("{hash}"),
+                    QStringLiteral("%1").arg(h & 0xffffffu, 8, 16,
+                                             QLatin1Char('0')));
+    }
+    // Filesystem hygiene: strip path separators and reserved characters.
+    out.remove(QRegularExpression(QStringLiteral("[/\\\\:*?\"<>|]")));
+    return out.trimmed();
+}
+
+void MainWindow::sendToLaserRasterEngine() {
+    if (!doc_ || !doc_->isLoaded()) {
+        QMessageBox::information(
+            this, QStringLiteral("Send to Laser Raster Engine"),
+            QStringLiteral("Open an image first."));
+        return;
+    }
+    if (exporting_.load() || baking_.load()) return;
+
+    // Render the processed result to a temp file named after the source so
+    // LRE shows a sensible job title, then hand it over.
+    const QString dir =
+        QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) +
+        QStringLiteral("/to_lre");
+    QDir().mkpath(dir);
+    const QString base = QFileInfo(doc_->path()).completeBaseName();
+    const QString outPath =
+        QDir(dir).filePath(base + QStringLiteral("_grain.tif"));
+
+    WriterOptions wopt;
+    wopt.bitDepth = 16;
+    wopt.compression = "zip";
+    wopt.icc = doc_->info().icc;
+
+    exporting_.store(true);
+    setPreviewLight(PreviewLight::Amber, QStringLiteral("sending to LRE…"), 0);
+
+    auto stack = renderStack();
+    auto doc = renderDoc(); // a locked bake is handed over without re-rendering
+    busyThreads_.fetch_add(1);
+    std::thread([this, doc, stack, outPath, wopt] {
+        QString err;
+        try {
+            auto reader = openReader(doc->path().toStdString());
+            const ImageInfo& info = reader->info();
+            auto writer = openWriter(outPath.toStdString(), info.width,
+                                     info.height, info.channels, wopt);
+            ColorManager cm(info.icc, info.channels);
+            PipelineOptions opt;
+            opt.progress = [this](int64_t done, int64_t total) {
+                int p = static_cast<int>(100 * done /
+                                         std::max<int64_t>(1, total));
+                QMetaObject::invokeMethod(
+                    this,
+                    [this, p] {
+                        setPreviewLight(PreviewLight::Amber,
+                                        QStringLiteral("sending to LRE…"), p);
+                    },
+                    Qt::QueuedConnection);
+            };
+            applyGrain(*reader, *writer, *stack, cm, opt);
+            writer->finish();
+        } catch (const std::exception& e) {
+            err = QString::fromUtf8(e.what());
+        }
+        QMetaObject::invokeMethod(
+            this,
+            [this, err, outPath] {
+                exporting_.store(false);
+                if (!err.isEmpty()) {
+                    setPreviewLight(PreviewLight::Red,
+                                    QStringLiteral("send to LRE failed"));
+                    statusBar()->showMessage(
+                        QStringLiteral("Send to LRE failed: %1").arg(err),
+                        8000);
+                    return;
+                }
+                if (openInLaserRasterEngine(outPath)) {
+                    setPreviewLight(PreviewLight::Green,
+                                    QStringLiteral("sent to LRE"));
+                    statusBar()->showMessage(
+                        QStringLiteral("Sent to Laser Raster Engine"), 6000);
+                } else {
+                    setPreviewLight(PreviewLight::Red,
+                                    QStringLiteral("LRE not found"));
+                    QMessageBox::warning(
+                        this, QStringLiteral("Send to Laser Raster Engine"),
+                        QStringLiteral(
+                            "Couldn't find the Laser Raster Engine app. The "
+                            "rendered file is here:\n%1")
+                            .arg(outPath));
                 }
             },
             Qt::QueuedConnection);

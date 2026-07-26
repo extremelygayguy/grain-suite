@@ -16,7 +16,8 @@ constexpr int kHandleH = 10;
 
 BlendIfBar::BlendIfBar(QWidget* parent) : QWidget(parent) {
     setMinimumHeight(kStripH + kHandleH + 8);
-    setMinimumWidth(180);
+    // Compact floor so it can't hold the layer column wider than the splitter.
+    setMinimumWidth(110);
 }
 
 void BlendIfBar::setValues(const std::array<float, 4>& v) {

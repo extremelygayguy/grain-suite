@@ -50,7 +50,9 @@ CurveWidget::CurveWidget(QWidget* parent) : QWidget(parent) {
     lay->addWidget(tabs_);
     lay->addSpacing(kCurveHeight + 10);
     for (auto& pts : pts_) pts = {QPointF(0, 0), QPointF(1, 1)};
-    setMinimumWidth(260);
+    // Compact floor — see the note in LevelsWidget: a large minimum here
+    // would force the whole side column wider than the splitter allows.
+    setMinimumWidth(150);
 }
 
 void CurveWidget::setHistograms(const std::array<std::vector<float>, 4>& hist) {

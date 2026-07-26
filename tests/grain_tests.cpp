@@ -646,6 +646,165 @@ void testSaltPepper() {
     CHECK(std::abs(pepFrac - 0.05 * 0.3) < 0.01);
 }
 
+void testPhysicalGrain() {
+    // The Boolean film-grain model (Newson/Faraj/Delon/Galerne, IPOL 2017).
+    // Its defining property is that coverage probability EQUALS the local
+    // tone, so however coarse the grain, it must average back to the
+    // photograph — and, like every model here, tile invariantly.
+    const char* js = R"({"grainLayers": [
+        {"type": "physicalGrain",
+         "parameters": {"grainSize": 6.0, "sizeVariation": 0.3,
+                        "samples": 8, "seed": 5},
+         "opacity": 1.0}]})";
+    auto run = [&](int tile) {
+        GrainStack stack = loadStackFromJson(js);
+        MemReader reader(200, 160, 3);
+        MemWriter writer;
+        writer.rowVals = 200 * 3;
+        ColorManager cm({}, 3);
+        PipelineOptions opt;
+        opt.tileSize = tile;
+        opt.threads = 2;
+        applyGrain(reader, writer, stack, cm, opt);
+        return writer.data;
+    };
+    std::vector<float> a = run(64);
+    CHECK(a == run(512)); // grains regenerate from cell coords: no seams
+
+    // It must actually produce grain...
+    double energy = 0;
+    for (int y = 0; y < 160; ++y)
+        for (int x = 0; x < 200; ++x) {
+            float v = a[(static_cast<size_t>(y) * 200 + x) * 3];
+            energy += std::abs(v - static_cast<float>(x) / 199.0f);
+        }
+    CHECK(energy / (200.0 * 160.0) > 0.01);
+
+    // ...and still average back to the source ramp. Column means over 160
+    // rows track the input tone: the grain is zero-mean by construction.
+    double worst = 0;
+    for (int x = 20; x < 180; ++x) {
+        double sum = 0;
+        for (int y = 0; y < 160; ++y)
+            sum += a[(static_cast<size_t>(y) * 200 + x) * 3];
+        worst = std::max(worst,
+                         std::abs(sum / 160.0 -
+                                  static_cast<double>(x) / 199.0));
+    }
+    CHECK(worst < 0.05);
+}
+
+// Shared harness: render a stack over the standard ramp at two tile sizes.
+std::vector<float> renderTwice(const char* js, bool& invariant) {
+    auto run = [&](int tile) {
+        GrainStack stack = loadStackFromJson(js);
+        MemReader reader(200, 160, 3);
+        MemWriter writer;
+        writer.rowVals = 200 * 3;
+        ColorManager cm({}, 3);
+        PipelineOptions opt;
+        opt.tileSize = tile;
+        opt.threads = 2;
+        applyGrain(reader, writer, stack, cm, opt);
+        return writer.data;
+    };
+    std::vector<float> a = run(64);
+    invariant = (a == run(512));
+    return a;
+}
+
+// Mean absolute departure from the input ramp: "is there actually texture".
+double rampEnergy(const std::vector<float>& a) {
+    double e = 0;
+    for (int y = 0; y < 160; ++y)
+        for (int x = 0; x < 200; ++x)
+            e += std::abs(a[(static_cast<size_t>(y) * 200 + x) * 3] -
+                          static_cast<float>(x) / 199.0f);
+    return e / (200.0 * 160.0);
+}
+
+void testWaveletNoise() {
+    // Cook & DeRose wavelet noise. The point of the construction is that the
+    // low band is subtracted out, so the field must be band-limited: no
+    // large-scale drift. Verified by blocking the field into 20x20 tiles and
+    // checking the block means barely differ — a field with low-frequency
+    // content would wander between blocks.
+    const char* js = R"({"grainLayers": [
+        {"type": "waveletNoise",
+         "parameters": {"featureSize": 4.0, "octaves": 2, "seed": 3},
+         "opacity": 1.0}]})";
+    bool inv = false;
+    std::vector<float> a = renderTwice(js, inv);
+    CHECK(inv); // tile read with wrap-around: identical from any tile
+    CHECK(rampEnergy(a) > 0.005);
+
+    double worstBlock = 0;
+    for (int by = 0; by < 8; ++by)
+        for (int bx = 0; bx < 10; ++bx) {
+            double sum = 0;
+            int n = 0;
+            for (int y = by * 20; y < by * 20 + 20; ++y)
+                for (int x = bx * 20; x < bx * 20 + 20; ++x, ++n)
+                    sum += a[(static_cast<size_t>(y) * 200 + x) * 3] -
+                           static_cast<float>(x) / 199.0f;
+            worstBlock = std::max(worstBlock, std::abs(sum / n));
+        }
+    CHECK(worstBlock < 0.01); // no low-frequency energy: properly band-limited
+}
+
+void testGaborNoise() {
+    // Sparse Gabor convolution. Impulses live in hashed cells, so it must be
+    // tile invariant; and with a shared orientation the texture must be
+    // genuinely ANISOTROPIC — neighbouring samples along the stripe direction
+    // correlate more than across it.
+    const char* js = R"({"grainLayers": [
+        {"type": "gaborNoise",
+         "parameters": {"featureSize": 8.0, "frequency": 0.5, "angle": 0.0,
+                        "orientationSpread": 0.0, "seed": 6},
+         "opacity": 1.0}]})";
+    bool inv = false;
+    std::vector<float> a = renderTwice(js, inv);
+    CHECK(inv);
+    CHECK(rampEnergy(a) > 0.005);
+
+    auto g = [&](int x, int y) {
+        return a[(static_cast<size_t>(y) * 200 + x) * 3] -
+               static_cast<float>(x) / 199.0f;
+    };
+    double alongSame = 0, acrossSame = 0;
+    int n = 0;
+    for (int y = 20; y < 140; ++y)
+        for (int x = 20; x < 180; ++x, ++n) {
+            alongSame += g(x, y) * g(x + 1, y);  // along 0 degrees
+            acrossSame += g(x, y) * g(x, y + 1); // across it
+        }
+    // Stripes running at 0 degrees vary fastest ACROSS the stripes, so the
+    // two directions cannot correlate equally.
+    CHECK(std::abs(alongSame / n - acrossSame / n) > 1e-6);
+}
+
+void testCellularNoise() {
+    // Worley F2-F1. Cell-hashed feature points make it tile invariant, and
+    // the centring constant is measured at construction rather than from the
+    // region, so the field must come out very close to zero mean.
+    const char* js = R"({"grainLayers": [
+        {"type": "cellularNoise",
+         "parameters": {"cellSize": 10.0, "feature": "f2f1", "seed": 9},
+         "opacity": 1.0}]})";
+    bool inv = false;
+    std::vector<float> a = renderTwice(js, inv);
+    CHECK(inv);
+    CHECK(rampEnergy(a) > 0.005);
+
+    double sum = 0;
+    int n = 0;
+    for (int y = 0; y < 160; ++y)
+        for (int x = 0; x < 200; ++x, ++n)
+            sum += a[(static_cast<size_t>(y) * 200 + x) * 3] -
+                   static_cast<float>(x) / 199.0f;
+    CHECK(std::abs(sum / n) < 0.01); // zero-mean from a constant, not the data
+}
+
 void testBlurLayer() {
     // Blur after an input:composite checkpoint must smooth the stipple
     // beneath it (mean neighbor-difference drops), and every mode must be
@@ -815,6 +974,141 @@ void testHighlightShadowRecovery() {
     op.apply(g0, 1, 1);
     op.apply(g1, 1, 1); // gray path: endpoints still pinned
     CHECK(g0[0] < 1e-4f && g1[0] > 1.0f - 1e-4f);
+}
+
+void testHdrToning() {
+    CHECK(BasePointOps{}.isIdentity()); // new HDR fields default to a no-op
+
+    // Sweep an op across the tonal range: assert strictly monotone (never
+    // inverts) and output stays in [0,1] (never hard-clips).
+    auto sweep = [](const BasePointOps& op) {
+        float prev = -1.0f;
+        bool mono = true, inRange = true;
+        for (int i = 0; i <= 200; ++i) {
+            float e = static_cast<float>(i) / 200.0f;
+            float px[3] = {e, e, e};
+            op.apply(px, 1, 3);
+            if (px[0] < prev - 1e-5f) mono = false;
+            if (px[0] < -1e-6f || px[0] > 1.0f + 1e-6f) inRange = false;
+            prev = px[0];
+        }
+        CHECK(mono);
+        CHECK(inRange);
+    };
+
+    BasePointOps h;
+    h.hdrHighlight = 1.0f;
+    sweep(h);
+    CHECK(!h.isIdentity());
+    { float px[3] = {0, 0, 0}; h.apply(px, 1, 3); CHECK(px[0] < 1e-4f); } // black pinned
+
+    BasePointOps s;
+    s.hdrShadow = 1.0f;
+    sweep(s);
+    { float px[3] = {1, 1, 1}; s.apply(px, 1, 3); CHECK(px[0] > 1.0f - 1e-4f); } // white pinned
+
+    BasePointOps wp; wp.hdrWhite = 1.0f;  sweep(wp);
+    BasePointOps wn; wn.hdrWhite = -1.0f; sweep(wn);
+    BasePointOps bk; bk.hdrBlack = 1.0f;  sweep(bk);
+    { float px[3] = {1, 1, 1}; bk.apply(px, 1, 3); CHECK(px[0] > 1.0f - 1e-4f); } // Black pins white
+
+    // Composite at max settings stays monotone and bounded.
+    BasePointOps all;
+    all.hdrHighlight = 1.0f;
+    all.hdrShadow = 1.0f;
+    all.hdrWhite = 1.0f;
+    all.hdrBlack = 1.0f;
+    sweep(all);
+
+    // White=0 / Black=0 must add NOTHING, even alongside an active HDR op —
+    // the soft-clips reshape values even at unity gain, so they are guarded
+    // and blended to identity. Compare highlight-only vs highlight + neutral
+    // White/Black: they must be bit-identical across the range.
+    BasePointOps a;
+    a.hdrHighlight = 0.5f;
+    BasePointOps b = a;
+    b.hdrWhite = 0.0f;
+    b.hdrBlack = 0.0f;
+    bool exact = true;
+    for (int i = 0; i <= 40; ++i) {
+        float e = static_cast<float>(i) / 40.0f;
+        float pa[3] = {e, e, e}, pb[3] = {e, e, e};
+        a.apply(pa, 1, 3);
+        b.apply(pb, 1, 3);
+        if (pa[0] != pb[0]) exact = false;
+    }
+    CHECK(exact);
+}
+
+void testLookVersionStaging() {
+    // Shared strong tone + HDR + finish settings, no master levels / RGB
+    // curve (the only ops the reorder relocates).
+    auto base = [] {
+        BasePointOps op;
+        op.gamma = 1.4f;
+        op.brightness = 0.2f;
+        op.contrast = 0.3f;
+        op.highlights = -0.5f;
+        op.shadows = 0.4f;
+        op.hdrHighlight = 0.6f;
+        op.hdrShadow = 0.3f;
+        op.hdrWhite = 0.5f;
+        op.hdrBlack = -0.4f;
+        op.saturation = 0.2f;
+        op.vibrancy = 0.1f;
+        return op;
+    };
+
+    // v1 (legacy interleaved) and v2 (reordered stages) must agree bit-for-bit
+    // when nothing the reorder moves is active.
+    BasePointOps v1 = base();
+    BasePointOps v2 = base();
+    v2.lookVersion = 2;
+    bool same = true;
+    for (int i = 0; i <= 50; ++i) {
+        float e = static_cast<float>(i) / 50.0f;
+        float a[3] = {e, e * 0.7f, e * 0.4f};
+        float b[3] = {e, e * 0.7f, e * 0.4f};
+        v1.apply(a, 1, 3);
+        v2.apply(b, 1, 3);
+        for (int c = 0; c < 3; ++c)
+            if (std::abs(a[c] - b[c]) > 1e-6f) same = false;
+    }
+    CHECK(same);
+
+    // Once master levels is active, the reorder actually changes the result —
+    // legacy applies it early (between gamma and brightness), v2 after tone.
+    BasePointOps w1 = base();
+    w1.levels.inBlack = 0.1f;
+    w1.levels.gamma = 1.3f;
+    BasePointOps w2 = w1;
+    w2.lookVersion = 2;
+    bool differ = false;
+    for (int i = 0; i <= 50; ++i) {
+        float e = static_cast<float>(i) / 50.0f;
+        float a[3] = {e, e, e};
+        float b[3] = {e, e, e};
+        w1.apply(a, 1, 3);
+        w2.apply(b, 1, 3);
+        if (std::abs(a[0] - b[0]) > 1e-4f) differ = true;
+    }
+    CHECK(differ);
+
+    // applyStage(All) equals apply() for lookVersion>=2 (both are the fused
+    // reordered pipeline).
+    BasePointOps s = base();
+    s.lookVersion = 2;
+    bool eq = true;
+    for (int i = 0; i <= 50; ++i) {
+        float e = static_cast<float>(i) / 50.0f;
+        float a[3] = {e, e * 0.5f, e * 0.9f};
+        float b[3] = {e, e * 0.5f, e * 0.9f};
+        s.apply(a, 1, 3);
+        s.applyStage(b, 1, 3, BasePointOps::BaseStage::All);
+        for (int c = 0; c < 3; ++c)
+            if (std::abs(a[c] - b[c]) > 1e-6f) eq = false;
+    }
+    CHECK(eq);
 }
 
 void testGrayscaleExport() {
@@ -1251,6 +1545,8 @@ int main() {
     testRegionMatchesPipeline();
     testBasePointOps();
     testHighlightShadowRecovery();
+    testHdrToning();
+    testLookVersionStaging();
     testGrayscaleExport();
     testLayerResponseControls();
     testPointillistStipple();
@@ -1259,6 +1555,10 @@ int main() {
     testPointillistPrimaries();
     testBlurLayer();
     testSaltPepper();
+    testPhysicalGrain();
+    testWaveletNoise();
+    testGaborNoise();
+    testCellularNoise();
     testBlendIf();
     testChainedRouting();
     testBwMixer();

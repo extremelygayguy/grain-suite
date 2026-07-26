@@ -1,0 +1,14 @@
+{
+  "name": "Contrast mask (tame a contrasty negative)",
+  "version": "1.0",
+  "notes": "The darkroom unsharp contrast mask, with no new machinery. A blur layer emits the difference between the blurred image and the image itself, so adding a fraction k of it gives (1-k)*image + k*blur. Against a large-radius blur that pulls highlights down and lifts shadows -- compressing the LARGE-scale tonal range -- while fine detail, which the blur averages away, is barely touched. Exactly the positive mask you would sandwich with the negative. Raise Opacity for more compression, raise Radius to act over broader areas. Use this before a stipple or before the laser, which crushes shadows.",
+  "grainLayers": [
+    {
+      "type": "blur",
+      "parameters": {"mode": "gaussian", "radius": 48},
+      "opacity": 0.35,
+      "blendMode": "add",
+      "input": "composite"
+    }
+  ]
+}

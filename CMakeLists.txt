@@ -51,6 +51,10 @@ add_library(graincore STATIC
   src/io/image_io.cpp
   src/io/test_chart.cpp
   src/grain/film_grain.cpp
+  src/grain/physical_grain.cpp
+  src/grain/wavelet_noise.cpp
+  src/grain/gabor_noise.cpp
+  src/grain/cellular_noise.cpp
   src/grain/stochastic.cpp
   src/grain/spectral.cpp
   src/grain/crystal.cpp
@@ -146,6 +150,10 @@ if(Qt6_FOUND)
     src/gui/levels_widget.h
     src/gui/curve_widget.cpp
     src/gui/curve_widget.h
+    src/gui/histogram_panel.cpp
+    src/gui/histogram_panel.h
+    src/gui/panel_stack.cpp
+    src/gui/panel_stack.h
     src/gui/flow_diagram.cpp
     src/gui/flow_diagram.h
     src/gui/blendif_bar.cpp
@@ -165,7 +173,10 @@ if(Qt6_FOUND)
     MACOSX_BUNDLE_GUI_IDENTIFIER "com.graintexturegenerator.grainstudio"
     MACOSX_BUNDLE_ICON_FILE "GrainStudio.icns"
     MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
-    MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}")
+    MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
+    # Custom plist: declares document types so Finder/Dock accept drops.
+    MACOSX_BUNDLE_INFO_PLIST
+      "${CMAKE_CURRENT_SOURCE_DIR}/resources/GrainStudioInfo.plist.in")
   target_link_libraries(GrainStudio PRIVATE graincore Qt6::Widgets)
 
   # Laser Raster Engine — the LRE GUI, sharing the studio design system.

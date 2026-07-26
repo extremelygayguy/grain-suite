@@ -9,6 +9,7 @@
 #include <QFontDatabase>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QMouseEvent>
 #include <QPalette>
 #include <QSignalBlocker>
 #include <QSlider>
@@ -47,6 +48,25 @@ protected:
             }
         }
         return true; // never let the control itself act on the wheel
+    }
+};
+
+// A slider that snaps back to its neutral default when double-clicked — the
+// same action as the row's ↺ button, without travelling to it. Plain virtual
+// override, so no Q_OBJECT and no moc pass is needed.
+class ResetSlider : public QSlider {
+public:
+    explicit ResetSlider(Qt::Orientation o) : QSlider(o) {}
+    std::function<void()> onReset;
+
+protected:
+    void mouseDoubleClickEvent(QMouseEvent* e) override {
+        if (onReset) {
+            onReset();
+            e->accept();
+            return;
+        }
+        QSlider::mouseDoubleClickEvent(e);
     }
 };
 
@@ -195,7 +215,7 @@ QWidget* sliderRow(double min, double max, int decimals, double value,
     auto* lay = new QHBoxLayout(host);
     lay->setContentsMargins(0, 0, 0, 0);
     lay->setSpacing(4);
-    auto* slider = new QSlider(Qt::Horizontal);
+    auto* slider = new ResetSlider(Qt::Horizontal);
     slider->setRange(0, 1000);
     auto* spin = new QDoubleSpinBox;
     spin->setRange(min, max);
@@ -223,6 +243,9 @@ QWidget* sliderRow(double min, double max, int decimals, double value,
     reset->setAutoRaise(true);
     QObject::connect(reset, &QToolButton::clicked, spin,
                      [spin, def] { spin->setValue(def); });
+    // Double-clicking the slider is the same reset, closer to hand.
+    slider->onReset = [spin, def] { spin->setValue(def); };
+    slider->setToolTip(QStringLiteral("Double-click to reset to %1").arg(def));
     lay->addWidget(slider, 1);
     lay->addWidget(spin);
     lay->addWidget(reset);

@@ -96,7 +96,11 @@ LevelsWidget::LevelsWidget(QWidget* parent) : QWidget(parent) {
     lay->addLayout(top);
     lay->addSpacing(kHistHeight + 2 * kHandleZone);
     lay->addLayout(bottom);
-    setMinimumWidth(260);
+    // A compact floor, not a comfortable width: this widget sits in a
+    // resizable side column, and a large minimum would hold the whole column
+    // wider than the splitter allows — clipping every field above it. It
+    // grows to fill whatever width the column actually has.
+    setMinimumWidth(150);
 }
 
 void LevelsWidget::setHistograms(const std::array<std::vector<float>, 4>& hist) {

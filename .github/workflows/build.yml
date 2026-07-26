@@ -16,8 +16,14 @@ jobs:
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
       - name: Build
         run: cmake --build build
+      # Both suites. tile_tests covers the whole LRE half — layout, screening,
+      # the calibration sheet and the tone linearization — and was silently
+      # not run here, so 11 broken assertions in it once reached a "done"
+      # without anyone noticing.
       - name: Test
-        run: ./build/grain_tests
+        run: |
+          ./build/grain_tests
+          ./build/tile_tests
       - name: Deploy
         run: |
           cp -R build/GrainStudio.app dist.app

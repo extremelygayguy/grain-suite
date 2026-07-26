@@ -1,0 +1,18 @@
+{
+  "name": "Contrast mask, strong — prep for the laser",
+  "version": "1.0",
+  "notes": "The same contrast mask pushed harder, for a negative headed to a mono laser that plugs its shadows and blows its highlights. A wide blur at over half strength compresses the large-scale range hard; the shadow lift and highlight recovery underneath then place the endpoints where the paper can actually hold them. Print a wedge before trusting the numbers -- this is a starting point for YOUR paper, not a calibration.",
+  "base": {
+    "hdr": {"highlight": 0.35, "shadow": 0.30},
+    "clarity": {"amount": 0.18}
+  },
+  "grainLayers": [
+    {
+      "type": "blur",
+      "parameters": {"mode": "gaussian", "radius": 64},
+      "opacity": 0.55,
+      "blendMode": "add",
+      "input": "composite"
+    }
+  ]
+}

@@ -47,6 +47,9 @@ signals:
     void enableToggled(int layerIndex);
     void removeRequested(int layerIndex);
     void lockToggled(int layerIndex);
+    // Copy a layer above itself; reseed = give the copy a fresh seed so
+    // it lays down a different draw of the same texture.
+    void duplicateRequested(int layerIndex, bool reseed);
 
 protected:
     void paintEvent(QPaintEvent*) override;

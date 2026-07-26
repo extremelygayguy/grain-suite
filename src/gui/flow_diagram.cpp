@@ -165,8 +165,13 @@ void FlowDiagram::paintEvent(QPaintEvent*) {
         QFont f = p.font();
         f.setPointSizeF(10.5);
         p.setFont(f);
+        // Plain nodes (source, base adjustments, output) centre their label to
+        // match the source box; layer nodes carry a left enable-dot and right
+        // controls, so they read better left-aligned after the dot.
         QRectF textR = r.adjusted(withDot ? 18 : 0, 0, -rightPad, 0);
-        p.drawText(textR, Qt::AlignVCenter | Qt::AlignLeft,
+        const auto align =
+            (withDot ? Qt::AlignLeft : Qt::AlignHCenter) | Qt::AlignVCenter;
+        p.drawText(textR, align,
                    p.fontMetrics().elidedText(text, Qt::ElideRight,
                                               static_cast<int>(textR.width())));
     };
@@ -455,6 +460,15 @@ void FlowDiagram::contextMenuEvent(QContextMenuEvent* e) {
     menu.addAction(it.enabled ? QStringLiteral("Disable")
                               : QStringLiteral("Enable"),
                    [this, idx = it.layerIndex] { emit enableToggled(idx); });
+    menu.addAction(QStringLiteral("Duplicate"),
+                   [this, idx = it.layerIndex] {
+                       emit duplicateRequested(idx, false);
+                   });
+    menu.addAction(QStringLiteral("Duplicate with new seed"),
+                   [this, idx = it.layerIndex] {
+                       emit duplicateRequested(idx, true);
+                   });
+    menu.addSeparator();
     menu.addAction(QStringLiteral("Remove"),
                    [this, idx = it.layerIndex] { emit removeRequested(idx); });
     menu.addAction(it.locked

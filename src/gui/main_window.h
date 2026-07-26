@@ -13,6 +13,7 @@
 #include "core/stack.h"
 #include "gui/curve_widget.h"
 #include "gui/flow_diagram.h"
+#include "gui/histogram_panel.h"
 #include "gui/image_document.h"
 #include "gui/levels_widget.h"
 #include "gui/viewport.h"
@@ -22,10 +23,14 @@ class QFormLayout;
 class QLabel;
 class QMenu;
 class QProgressBar;
+class QScrollArea;
 class QTimer;
 class QVBoxLayout;
 
 namespace grain {
+
+class PanelStack;
+class CollapsiblePanel;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -80,6 +85,13 @@ private:
     void loadPreset();
     void savePreset();
     void exportImage();
+    // Hands the current processed result to the Laser Raster Engine (⌘P):
+    // renders the full stack to a temp file, then opens it in LRE (reusing a
+    // running LRE instance if one is up).
+    void sendToLaserRasterEngine();
+    // Expands a filename pattern (tokens like {name} {date} {seq} {grain})
+    // into a base filename — no directory, no extension.
+    QString expandExportName(const QString& pattern, int seq) const;
     void addLayer(const std::string& type);
     void removeLayer();
     void moveLayer(int delta);
@@ -128,6 +140,40 @@ private:
     LevelsWidget* levelsW_ = nullptr;
     CurveWidget* curveW_ = nullptr;
     std::array<std::vector<float>, 4> histograms_;
+
+    // Chained live histograms. A float [0,1] proxy of the source (~500k
+    // samples) is snapshotted once at load, then the base ops are replayed
+    // stage-by-stage over a copy of it so each editor shows the image
+    // ENTERING its stage: Levels backdrop = after Tone, Curves backdrop =
+    // after Tone+Levels, Output = after the full base develop.
+    std::vector<float> histProxy_;
+    int histProxyCh_ = 0;
+    int64_t histProxyN_ = 0;
+    std::array<std::vector<float>, 4> histLevelsIn_, histCurvesIn_, histOutput_;
+    QTimer* histDebounce_ = nullptr;
+    // The OUTPUT histogram lives as a reorderable/collapsible panel; recreated
+    // with the stacks on each rebuild, in whichever column it was last placed.
+    HistogramPanel* outputHist_ = nullptr;
+
+    // Two panel columns the base/histogram modules can be dragged between: the
+    // left base column and a stack below the fixed grain editor on the right.
+    PanelStack* leftStack_ = nullptr;
+    PanelStack* rightStack_ = nullptr;
+    // The layer editor's own panel — retitled to name the selected layer.
+    CollapsiblePanel* layerPanel_ = nullptr;
+    QVBoxLayout* rightStackLay_ = nullptr;
+    QScrollArea* baseScroll_ = nullptr;
+    QScrollArea* grainScroll_ = nullptr;
+    void applyPanelLayout(bool factory); // reset to default / factory layout
+    void savePanelLayoutDefault();       // remember the current arrangement
+    // GUI sessions render with the reordered contiguous stages (lookVersion
+    // 2) so the histogram backdrops match the render; loaded legacy presets
+    // keep the version they were saved with.
+    int baseLookVersion_ = 2;
+    void buildHistProxy();
+    void computeStagedHistograms();
+    static void binHistograms(const float* px, int64_t n, int ch,
+                              std::array<std::vector<float>, 4>& out);
 
     void computeHistograms();
     QLabel* statusInfo_ = nullptr;

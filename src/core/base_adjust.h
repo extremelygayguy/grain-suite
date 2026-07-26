@@ -4,6 +4,7 @@
 //
 // Order of operations: white balance (linear) -> gamma -> master levels ->
 // brightness (highlight-preserving) -> contrast -> highlights/shadows ->
+// HDR toning (highlight recovery / shadow lift / white / black) ->
 // RGB curve -> per-channel
 // levels -> per-channel curves -> luma curve -> saturation -> vibrancy.
 // Clarity and halation are neighborhood effects and run as hidden layers
@@ -51,16 +52,49 @@ struct BasePointOps {
     // pure black and white pinned, so the ops never clip or invert.
     float highlights = 0.0f;
     float shadows = 0.0f;
+    // Capture One-style HDR toning, applied per channel after the
+    // highlights/shadows bells, before the RGB curve, in the fixed order
+    // f_White(f_Black(f_Shadow(f_Highlight(e)))). Strong C1-magnitude
+    // curves; all zero is an exact no-op. Highlight/Shadow are one-sided
+    // recovery/lift (naturally identity at 0); White/Black reshape the
+    // endpoints with a soft shoulder/toe and are blended toward identity by
+    // the slider magnitude so 0 is bit-exact and there is no jump off zero.
+    // Applied per channel (like the bells): recovered highlights desaturate
+    // slightly vs a luminance-only variant — consistent with the bells.
+    float hdrHighlight = 0.0f; // 0..1 highlight recovery (pulls highlights down)
+    float hdrShadow = 0.0f;    // 0..1 shadow lift (opens shadows)
+    float hdrWhite = 0.0f;     // -1..1 white point: gain + soft shoulder
+    float hdrBlack = 0.0f;     // -1..1 black point: offset + soft toe
     Curve curve;             // RGB curve, applied per channel; empty = identity
     Curve curveLuma;         // luminance curve (additive luma shift)
     Curve curveCh[3];        // per-channel curves
+
+    // Look version. 1 (default) runs the legacy interleaved apply() body, so
+    // every existing preset and golden render reproduces bit-for-bit. 2+
+    // runs the reordered contiguous stages below (Tone -> Levels -> Curves
+    // -> Finish), which give each histogram editor a clean "image entering
+    // this stage" backdrop. New GUI sessions write 2.
+    int lookVersion = 1;
+
+    // Contiguous stages for lookVersion >= 2. Tone = WB, gamma, brightness,
+    // contrast, highlights/shadows, HDR. Levels = master + per-channel
+    // levels. Curves = RGB + per-channel + luma curves. Finish =
+    // saturation + vibrancy. All runs the four in order in one pass.
+    enum class BaseStage { Tone, Levels, Curves, Finish, All };
 
     bool isIdentity() const;
 
     // In place on interleaved encoded float rows; alpha untouched. Color
     // ops (WB, per-channel levels/curves, saturation, vibrancy) are skipped
     // for gray images; the luma curve applies to the gray value directly.
+    // Dispatches on lookVersion.
     void apply(float* rows, int pixelCount, int channels) const;
+
+    // Runs a single reordered stage (or All) over the buffer. Used for the
+    // lookVersion>=2 render path (All) and for building the chained live
+    // histograms, which snapshot the proxy between stages.
+    void applyStage(float* rows, int pixelCount, int channels,
+                    BaseStage stage) const;
 };
 
 } // namespace grain

@@ -18,6 +18,10 @@
 #include "grain/pointillist.h"
 #include "grain/salt_pepper.h"
 #include "grain/spectral.h"
+#include "grain/cellular_noise.h"
+#include "grain/gabor_noise.h"
+#include "grain/physical_grain.h"
+#include "grain/wavelet_noise.h"
 #include "grain/stochastic.h"
 #include "grain/voronoi_stipple.h"
 
@@ -61,6 +65,54 @@ std::shared_ptr<const GrainModel> makeFilmGrain(const json& params) {
     if (params.contains("toneCurve")) p.toneCurve = curveFromJson(params["toneCurve"]);
     p.seed = seedFromJson(params);
     return std::make_shared<FilmGrain>(std::move(p));
+}
+
+std::shared_ptr<const GrainModel> makeWaveletNoise(const json& params) {
+    WaveletNoiseParams p;
+    p.featureSize = params.value("featureSize", p.featureSize);
+    p.octaves = params.value("octaves", p.octaves);
+    p.lacunarity = params.value("lacunarity", p.lacunarity);
+    p.gain = params.value("gain", p.gain);
+    p.amplitude = params.value("amplitude", p.amplitude);
+    p.seed = seedFromJson(params);
+    return std::make_shared<WaveletNoise>(std::move(p));
+}
+
+std::shared_ptr<const GrainModel> makeGaborNoise(const json& params) {
+    GaborNoiseParams p;
+    p.featureSize = params.value("featureSize", p.featureSize);
+    p.frequency = params.value("frequency", p.frequency);
+    p.angleDeg = params.value("angle", p.angleDeg);
+    if (params.contains("orientationSpread"))
+        p.orientationSpread = pct(params["orientationSpread"]);
+    p.impulses = params.value("impulses", p.impulses);
+    p.amplitude = params.value("amplitude", p.amplitude);
+    p.seed = seedFromJson(params);
+    return std::make_shared<GaborNoise>(std::move(p));
+}
+
+std::shared_ptr<const GrainModel> makeCellularNoise(const json& params) {
+    CellularNoiseParams p;
+    p.cellSize = params.value("cellSize", p.cellSize);
+    if (params.contains("feature"))
+        p.feature = cellularFeatureFromString(params["feature"].get<std::string>());
+    if (params.contains("metric"))
+        p.metric = cellularMetricFromString(params["metric"].get<std::string>());
+    if (params.contains("jitter")) p.jitter = pct(params["jitter"]);
+    p.amplitude = params.value("amplitude", p.amplitude);
+    p.seed = seedFromJson(params);
+    return std::make_shared<CellularNoise>(std::move(p));
+}
+
+std::shared_ptr<const GrainModel> makePhysicalGrain(const json& params) {
+    PhysicalGrainParams p;
+    p.grainSizeUm = params.value("grainSize", params.value("grainSizeUm", p.grainSizeUm));
+    p.sizeVariation = params.value("sizeVariation", p.sizeVariation);
+    p.samples = params.value("samples", p.samples);
+    p.filterSigma = params.value("filterSigma", p.filterSigma);
+    p.amplitude = params.value("amplitude", p.amplitude);
+    p.seed = seedFromJson(params);
+    return std::make_shared<PhysicalGrain>(std::move(p));
 }
 
 std::shared_ptr<const GrainModel> makeStochastic(const json& params) {
@@ -241,6 +293,8 @@ std::shared_ptr<const GrainModel> makeSaltPepper(const json& params) {
 // clarity/halation into hidden layers prepended to the grain stack.
 void parseBase(const json& base, GrainStack& stack) {
     BasePointOps& ops = stack.pointOps;
+    // Absent (legacy presets) => 1 => bit-identical interleaved order.
+    ops.lookVersion = base.value("lookVersion", 1);
     if (base.contains("whiteBalance")) {
         const json& wb = base["whiteBalance"];
         ops.temp = wb.value("temp", 0.0f);
@@ -266,6 +320,13 @@ void parseBase(const json& base, GrainStack& stack) {
     ops.contrast = base.value("contrast", 0.0f);
     ops.highlights = base.value("highlights", 0.0f);
     ops.shadows = base.value("shadows", 0.0f);
+    if (base.contains("hdr") && base["hdr"].is_object()) {
+        const json& h = base["hdr"];
+        ops.hdrHighlight = h.value("highlight", 0.0f);
+        ops.hdrShadow = h.value("shadow", 0.0f);
+        ops.hdrWhite = h.value("white", 0.0f);
+        ops.hdrBlack = h.value("black", 0.0f);
+    }
     ops.saturation = base.value("saturation", 0.0f);
     ops.vibrancy = base.value("vibrancy", 0.0f);
     if (base.contains("curve")) ops.curve = curveFromJson(base["curve"]);
@@ -317,6 +378,10 @@ GrainStack loadStackFromJson(const std::string& jsonText) {
         layer.type = jl.at("type").get<std::string>();
         const json params = jl.value("parameters", json::object());
         if (layer.type == "filmGrain") layer.model = makeFilmGrain(params);
+        else if (layer.type == "physicalGrain") layer.model = makePhysicalGrain(params);
+        else if (layer.type == "waveletNoise") layer.model = makeWaveletNoise(params);
+        else if (layer.type == "gaborNoise") layer.model = makeGaborNoise(params);
+        else if (layer.type == "cellularNoise") layer.model = makeCellularNoise(params);
         else if (layer.type == "stochastic") layer.model = makeStochastic(params);
         else if (layer.type == "spectral") layer.model = makeSpectral(params);
         else if (layer.type == "crystal") layer.model = makeCrystal(params);
@@ -371,7 +436,8 @@ GrainStack loadStackFromJson(const std::string& jsonText) {
         } else
             throw std::runtime_error(
                 "unknown grain layer type \"" + layer.type +
-                "\" (supported: filmGrain, stochastic, spectral, crystal, "
+                "\" (supported: filmGrain, physicalGrain, waveletNoise, gaborNoise, "
+                "cellularNoise, stochastic, spectral, crystal, "
                 "halation, pointillist, inkStipple, voronoiStipple, blur, "
                 "highPass, saltPepper, blackWhite, invert, hueSat, "
                 "gradientMap)");

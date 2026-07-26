@@ -19,7 +19,11 @@
       "Read(//private/tmp/**)",
       "Bash(sips -z 600 800 -s format png chart_portra.png --out portra_small.png)",
       "Bash(sips -c 400 500 --cropOffset 300 200 chart_portra.png -s format png --out portra_crop.png)",
-      "Bash(/opt/homebrew/bin/tiffinfo chart_trix.tif)"
+      "Bash(/opt/homebrew/bin/tiffinfo chart_trix.tif)",
+      "Bash(grep -n \"LCMS_VERSION\" /opt/homebrew/include/lcms2.h 2>/dev/null | head -5)",
+      "Read(//opt/homebrew/Cellar/little-cms2/2.19/include/**)",
+      "Bash(python3 -)",
+      "Bash(./build/grain_tests)"
     ]
   }
 }
