@@ -31,6 +31,7 @@
 #include <QRegularExpression>
 #include <QSlider>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QSpinBox>
@@ -73,6 +74,41 @@ namespace grain {
 namespace {
 
 using nlohmann::json;
+
+// QScrollArea does not propagate its content's minimum width to a splitter.
+// With horizontal scrolling disabled it can therefore hide the right edge
+// of an otherwise correctly laid-out form. Keep the splitter's width floor
+// tied to the content, including changes after rebuilding or expanding it.
+class ControlScrollArea : public QScrollArea {
+protected:
+    bool event(QEvent* e) override {
+        const bool result = QScrollArea::event(e);
+        if (e->type() == QEvent::LayoutRequest ||
+            e->type() == QEvent::Show || e->type() == QEvent::StyleChange)
+            updateWidthFloor();
+        return result;
+    }
+
+    bool eventFilter(QObject* watched, QEvent* e) override {
+        const bool result = QScrollArea::eventFilter(watched, e);
+        if (watched == widget() &&
+            (e->type() == QEvent::LayoutRequest || e->type() == QEvent::Resize))
+            updateWidthFloor();
+        return result;
+    }
+
+private:
+    void updateWidthFloor() {
+        if (!widget()) return;
+        const int contentWidth = std::max(widget()->minimumSizeHint().width(),
+                                          widget()->minimumWidth());
+        // Reserve the scrollbar even when it is hidden so opening panels
+        // cannot steal horizontal space from their controls.
+        const int floor = std::max(260, contentWidth + 2 * frameWidth() +
+                                           verticalScrollBar()->sizeHint().width());
+        if (minimumWidth() != floor) setMinimumWidth(floor);
+    }
+};
 
 // ---------------------------------------------------------------- units
 //
@@ -638,15 +674,13 @@ TileWindow::TileWindow() {
     calApply_ =
         QSettings().value(QStringLiteral("cal/apply"), true).toBool();
     autoBindProfile();
-    controlScroll_ = new QScrollArea;
+    controlScroll_ = new ControlScrollArea;
     controlScroll_->setWidget(buildControls());
     controlScroll_->setWidgetResizable(true);
     controlScroll_->setFrameShape(QFrame::NoFrame);
-    // The control column owns a fixed-ish width band: it never scrolls
-    // sideways (fields shrink/elide to fit instead) and can't be crushed
-    // below a usable minimum by the viewport.
+    // The content determines the minimum usable width; the preview takes
+    // the remaining space. Long combo text can still elide within a field.
     controlScroll_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    controlScroll_->setMinimumWidth(260);
 
     auto* split = new QSplitter;
     split->addWidget(controlScroll_);
@@ -654,7 +688,7 @@ TileWindow::TileWindow() {
     split->setStretchFactor(0, 0);      // panel holds its width
     split->setStretchFactor(1, 1);      // viewport takes the slack
     split->setCollapsible(0, false);    // never collapse the controls
-    split->setSizes({340, 940});
+    split->setSizes({300, 980});
     setCentralWidget(split);
 
     // --- toolbar ---
@@ -663,13 +697,12 @@ TileWindow::TileWindow() {
     tb->addAction(QStringLiteral("Open Images…"), this,
                   &TileWindow::openImages);
     tb->addSeparator();
-    auto* liveAct = tb->addAction(QStringLiteral("Live Preflight"));
+    auto* liveAct = tb->addAction(QStringLiteral("Auto-update preview"));
     liveAct->setCheckable(true);
     liveAct->setChecked(true);
     liveAct->setShortcut(Qt::Key_Space);
     liveAct->setToolTip(
-        QStringLiteral("Re-render the exact screened preflight after every "
-                       "change (Space toggles)"));
+        QStringLiteral("Update the preview after each change (Space)."));
     connect(liveAct, &QAction::toggled, this, [this](bool on) {
         autoPreflight_ = on;
         if (on)
@@ -677,7 +710,7 @@ TileWindow::TileWindow() {
         else
             updatePreview();
     });
-    tb->addAction(QStringLiteral("Render Preflight"),
+    tb->addAction(QStringLiteral("Update preview"),
                   QKeySequence(QStringLiteral("Ctrl+R")), this,
                   &TileWindow::renderPreflight);
     tb->addAction(QStringLiteral("Export PDF…"),
@@ -693,12 +726,11 @@ TileWindow::TileWindow() {
     // own separator rather than among the render/export group. Ctrl+P is
     // printPoster's and Ctrl+K is free.
     tb->addSeparator();
-    tb->addAction(QStringLiteral("Printer Calibration"),
+    tb->addAction(QStringLiteral("Calibrate printer…"),
                   QKeySequence(QStringLiteral("Ctrl+K")), this,
                   &TileWindow::openCalibration)
         ->setToolTip(QStringLiteral(
-            "Measure this printer's tone by eye and correct it: print a "
-            "target, match it on screen, apply the correction (Ctrl+K)"));
+            "Create a printer calibration by matching printed patches on screen."));
     tb->addSeparator();
     tb->addWidget(new QLabel(QStringLiteral(" Zoom: ")));
     zoomBox_ = new QComboBox;
@@ -745,7 +777,7 @@ TileWindow::TileWindow() {
     // into the macOS application menu, which would bury the one control that
     // switches a measured correction off.
     auto* calMenu = menuBar()->addMenu(QStringLiteral("Calibrate"));
-    calMenu->addAction(QStringLiteral("Printer Calibration…"),
+    calMenu->addAction(QStringLiteral("Calibrate printer…"),
                        QKeySequence(QStringLiteral("Ctrl+K")), this,
                        &TileWindow::openCalibration);
     calMenu->addAction(QStringLiteral("Load Printer Profile…"), this, [this] {
@@ -792,13 +824,11 @@ TileWindow::TileWindow() {
     // The global off switch (§8.8 recovery (g)). Same checkable-action +
     // QSettings shape as "Show Printable Area Border" below.
     auto* applyAct =
-        calMenu->addAction(QStringLiteral("Apply Printer Linearization"));
+        calMenu->addAction(QStringLiteral("Apply calibration"));
     applyAct->setCheckable(true);
     applyAct->setChecked(calApply_);
     applyAct->setToolTip(QStringLiteral(
-        "Apply the measured transfer LUT of the bound printer profile to "
-        "every screened render. Off prints uncorrected, exactly as before "
-        "the printer was calibrated."));
+        "Apply the calibration for these print settings."));
     connect(applyAct, &QAction::toggled, this, [this](bool on) {
         calApply_ = on;
         QSettings().setValue(QStringLiteral("cal/apply"), on);
@@ -1080,8 +1110,7 @@ QWidget* TileWindow::buildControls() {
     marginForm->addRow(QStringLiteral(""), linkLR);
     marginForm->addRow(QStringLiteral(""), linkTB);
     auto* linkHint = new QLabel(QStringLiteral(
-        "Drag the amber handles on the poster to set margins. Both links "
-        "on keeps all four equal."));
+        "Drag the orange handles to adjust margins. Enable both links to keep all margins equal."));
     linkHint->setWordWrap(true);
     linkHint->setStyleSheet(QStringLiteral("color:#8a8a8a;font-size:11px;"));
     marginForm->addRow(linkHint);
@@ -1223,15 +1252,9 @@ QWidget* TileWindow::buildControls() {
         specChanged();
     });
     colorForm->addRow(QStringLiteral("Working space"), gammaBox);
-    auto* colorHint = new QLabel(QStringLiteral(
-        "The encoding tone tools and the 8-bit quantize work in. Tagged "
-        "and color sources convert appearance-preserving (the print does "
-        "not change); untagged grayscale files are READ as this gamma, so "
-        "for them it changes tone directly."));
-    colorHint->setWordWrap(true);
-    colorHint->setStyleSheet(
-        QStringLiteral("color: #8a8a8a; font-size: 11px;"));
-    colorForm->addRow(colorHint);
+    gammaBox->setToolTip(QStringLiteral(
+        "Sets the grayscale gamma. Untagged grayscale images are interpreted "
+        "using this setting."));
 
     // --- TONE (16-bit adjustments before the 8-bit screen quantize) ---
     auto* toneBox = addPanel(QStringLiteral("tone"), QStringLiteral("TONE"));
@@ -1313,9 +1336,7 @@ QWidget* TileWindow::buildControls() {
         specChanged();
     });
     dotRow_->setToolTip(
-        QStringLiteral("Smallest printed cluster in device pixels. Lasers "
-                       "often can't develop isolated single dots — 2 px "
-                       "prints more reliably at 1200 dpi."));
+        QStringLiteral("Larger dots may print more reliably. Check the result on your printer."));
     // Seed: locked to a repeatable pattern by default; unlock to re-roll
     // or type one in.
     auto* seedRow = new QWidget;
@@ -1331,8 +1352,7 @@ QWidget* TileWindow::buildControls() {
     lockBtn->setChecked(true);
     lockBtn->setText(QStringLiteral("🔒"));
     lockBtn->setToolTip(
-        QStringLiteral("Seed locked: the dot pattern is identical on every "
-                       "render. Unlock to randomize or enter a seed."));
+        QStringLiteral("Lock the seed to keep the same dot pattern."));
     auto* diceBtn = new QToolButton;
     diceBtn->setText(QStringLiteral("🎲"));
     diceBtn->setToolTip(QStringLiteral("Randomize the dot pattern"));
@@ -1383,18 +1403,12 @@ QWidget* TileWindow::buildControls() {
         screenForm_->setRowVisible(seedRow, mask);
         screenForm_->setRowVisible(thresholdRow_, i == 4);
         static const char* kHints[] = {
-            "Stochastic FM screen: even, grainless texture. Dot size sets "
-            "the smallest printed cluster.",
-            "Uncorrelated noise — coarse, sandpaper-like grain. The "
-            "roughest texture.",
-            "Classic AM halftone: dots grow from centers — the most "
-            "toner-reliable screen. Size comes from frequency (lpi).",
-            "Sharpest detail rendition. Dot size > 1 trades detail for "
-            "toner reliability.",
-            "No screening — thresholds the image directly. For artwork "
-            "that is already dithered (stipples from Grain Studio).",
-            "Continuous 8-bit pages; the printer driver does its own "
-            "dithering. For comparison proofs.",
+            "Evenly distributed dots.",
+            "Randomly distributed dots.",
+            "Halftone dots controlled by frequency and angle.",
+            "Distributes dots to reproduce image tones.",
+            "Converts to black and white at the selected threshold.",
+            "Sends grayscale output for the printer to screen.",
         };
         screenHint->setText(QString::fromUtf8(kHints[i]));
     };
@@ -1430,8 +1444,14 @@ QWidget* TileWindow::buildControls() {
                           cb->sizePolicy().verticalPolicy());
         cb->setMinimumWidth(52);
     }
-    for (QFormLayout* fl : host->findChildren<QFormLayout*>())
+    for (QFormLayout* fl : host->findChildren<QFormLayout*>()) {
         fl->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+        fl->setRowWrapPolicy(QFormLayout::WrapLongRows);
+        // The panel and host already provide the inset. Avoid a third ring
+        // of padding; let longer rows put the field below its label when
+        // the divider is pulled inward.
+        fl->setContentsMargins(0, 0, 0, 0);
+    }
 
     // The levels histogram and tone curve ship with a 260px minimum width
     // (fine for Grain Studio's wider panel). Here that minimum would hold
@@ -1447,6 +1467,7 @@ QWidget* TileWindow::buildControls() {
 void TileWindow::rebuildControls() {
     if (QWidget* old = controlScroll_->takeWidget()) old->deleteLater();
     controlScroll_->setWidget(buildControls());
+    updateLayoutStatus();
 }
 
 // ------------------------------------------------------ output / print panel
@@ -1490,8 +1511,7 @@ QWidget* TileWindow::buildOutputGroup() {
     calToggleBtn_->setCheckable(true);
     calToggleBtn_->setChecked(calApply_);
     calToggleBtn_->setToolTip(QStringLiteral(
-        "Apply the bound profile's transfer LUT to every screened render "
-        "(same switch as Calibrate ▸ Apply Printer Linearization)"));
+        "Apply the calibration for these print settings."));
     connect(calToggleBtn_, &QPushButton::toggled, this, [this](bool on) {
         if (on == calApply_) return;
         calApply_ = on;
@@ -1508,12 +1528,6 @@ QWidget* TileWindow::buildOutputGroup() {
     form->addRow(calRow);
     refreshCalibrationRow();
 
-    auto* note = new QLabel(QStringLiteral(
-        "Sent 1:1 (print-scaling = none), gray. These settings persist "
-        "across images and successive prints — set them once."));
-    note->setWordWrap(true);
-    note->setStyleSheet(QStringLiteral("color: #8a8a8a; font-size: 11px;"));
-    form->addRow(note);
     return box;
 }
 
@@ -1531,15 +1545,15 @@ void TileWindow::refreshCalibrationRow() {
     }
     if (!calPill_) return;
     if (calLut_.empty()) {
+        calPill_->setToolTip(QString());
         setStatusLight(calPill_, StatusLight::Amber,
-                       QStringLiteral("uncorrected — no profile for these "
-                                      "settings"));
+                       QStringLiteral("No matching calibration"));
         return;
     }
     const QString name = QFileInfo(calProfilePath_).completeBaseName();
     if (!calApply_) {
         setStatusLight(calPill_, StatusLight::Red,
-                       QStringLiteral("%1 — switched OFF").arg(name));
+                       QStringLiteral("%1 — off").arg(name));
         return;
     }
     switch (calBind_.status) {
@@ -1807,8 +1821,7 @@ void TileWindow::openCalibration() {
                     calBind_ = screen::BindResult{
                         screen::BindStatus::Exact,
                         {},
-                        "measured under exactly these settings, this session "
-                        "only"};
+                        "Applied for this session only."};
                     refreshCalibrationRow();
                 }
                 specChanged();
@@ -2373,6 +2386,34 @@ void TileWindow::syncMarginFields() {
     marginSyncing_ = false;
 }
 
+void TileWindow::updateLayoutStatus() {
+    if (!layoutValid_ || !statusInfo_) return;
+    const Unit u = static_cast<Unit>(unit_);
+    const auto length = [u](double mm) {
+        const double value = mmToUnit(mm, u);
+        if (u == Unit::InchFraction) {
+            FractionSpinBox formatter;
+            return formatter.textFromValue(value);
+        }
+        return QString::number(value, 'f', u == Unit::Mm ? 0 : unitDecimals(u));
+    };
+    const auto size = [&](double w, double h) {
+        return QStringLiteral("%1 × %2%3")
+            .arg(length(w), length(h), unitSuffix(u));
+    };
+    const int pages = static_cast<int>(lo_.sheets.size());
+    statusInfo_->setText(QStringLiteral("%1 %2 · %3 · %4 dpi")
+        .arg(pages)
+        .arg(pages == 1 ? QStringLiteral("sheet") : QStringLiteral("sheets"))
+        .arg(size(lo_.assembledWmm, lo_.assembledHmm)).arg(lo_.dpi));
+    statusInfo_->setToolTip(QStringLiteral(
+        "Grid: %1 × %2 sheets\nArtwork: %3\nOverlap: %4%5\n"
+        "Poster: %6 × %7 px\nPrintable sheet: %8 × %9 px")
+        .arg(lo_.cols).arg(lo_.rows).arg(size(lo_.artWmm, lo_.artHmm))
+        .arg(length(lo_.overlapMm), unitSuffix(u))
+        .arg(lo_.planeW).arg(lo_.planeH).arg(lo_.sheetPxW).arg(lo_.sheetPxH));
+}
+
 void TileWindow::resolveLayout() {
     if (srcW_ <= 0) {
         layoutValid_ = false;
@@ -2383,7 +2424,7 @@ void TileWindow::resolveLayout() {
         const int64_t oldH = layoutValid_ ? lo_.planeH : -1;
         lo_ = tile::solveLayout(spec_, srcW_, srcH_);
         layoutValid_ = true;
-        statusInfo_->setText(QString::fromStdString(tile::layoutReport(lo_)));
+        updateLayoutStatus();
         viewport_->setLayout(lo_);
         viewport_->setMargins(tile::mmToPx(spec_.marginLeft, spec_.dpi),
                               tile::mmToPx(spec_.marginRight, spec_.dpi),
@@ -2410,18 +2451,18 @@ void TileWindow::updatePreview() {
     if (resultCurrent()) {
         viewport_->setPreview(exactView(), v);
         setLight(Light::Green,
-                 grayMode_ ? QStringLiteral("preflight: exact gray plane")
-                          : QStringLiteral("preflight: pixel-exact dots"));
+                 grayMode_ ? QStringLiteral("Grayscale preview")
+                          : QStringLiteral("Screened preview"));
     } else {
         viewport_->setPreview(draftView(), v);
         if (rendering_) {
-            setLight(Light::Amber, QStringLiteral("rendering preflight…"));
+            setLight(Light::Amber, QStringLiteral("Updating preview…"));
         } else if (!exporting_) {
             setLight(Light::Amber,
                      autoPreflight_
-                         ? QStringLiteral("draft — updating…")
+                         ? QStringLiteral("Draft preview — updating…")
                          : QStringLiteral(
-                               "draft — preflight off (Space re-enables)"));
+                               "Draft preview"));
         }
     }
 }
@@ -2558,7 +2599,7 @@ void TileWindow::renderPreflight() {
     if (imagePath_.isEmpty() || !layoutValid_ || rendering_ || exporting_)
         return;
     rendering_ = true;
-    setLight(Light::Amber, QStringLiteral("rendering preflight…"));
+    setLight(Light::Amber, QStringLiteral("Updating preview…"));
     progress_->setVisible(true);
     progress_->setRange(0, 1000);
     progress_->setValue(0);
@@ -2631,7 +2672,7 @@ void TileWindow::renderPreflight() {
                     progress_->setVisible(false);
                     setLight(Light::Red, QStringLiteral("render failed"));
                     QMessageBox::warning(
-                        this, QStringLiteral("Preflight failed"), msg);
+                        this, QStringLiteral("Preview failed"), msg);
                     emit preflightFinished(false);
                 },
                 Qt::QueuedConnection);

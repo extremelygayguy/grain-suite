@@ -226,7 +226,7 @@ const char* verdictFor(const RoundQuality& q) {
 // that fires on an ordinary round is noise the user learns to scroll past.
 void appendRoundNotes(RoundQuality& q) {
     if (q.sigmaLstar >= 5.0)
-        q.notes.push_back("Your two settles disagree by a lot.");
+        q.notes.push_back("Repeated matches differ. Review the matches.");
     if (q.duplicateLstar >= 7.0)
         q.notes.push_back("Repeat patches disagree.");
     if (q.whiteUniformityLstar >= 5.0)

@@ -24,6 +24,7 @@ jobs:
         run: |
           ./build/grain_tests
           ./build/tile_tests
+          QT_QPA_PLATFORM=offscreen ./build/lre_ui_tests
       - name: Deploy
         run: |
           cp -R build/GrainStudio.app dist.app

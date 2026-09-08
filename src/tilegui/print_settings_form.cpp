@@ -337,12 +337,7 @@ void PrintSettingsForm::updateQualityNote() {
     }
     qualityBox_->setToolTip(
         QStringLiteral(
-            "Quality IS the resolution control on this queue: resolution is "
-            "not a settable option, but the queue's PPD maps each quality "
-            "keyword straight to the device resolution — %1 dpi.\n\n"
-            "Screen at the resolution you print at. A plane screened finer "
-            "than the selected resolution is downsampled inside the printer, "
-            "which destroys the dot structure.")
+            "Quality sets the printer resolution: %1 dpi. Use the same resolution for the layout and printer.")
             .arg(pairs.join(QStringLiteral(" · "))));
 }
 

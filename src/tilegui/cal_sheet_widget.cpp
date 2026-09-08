@@ -513,12 +513,7 @@ bool CalSheetWidget::exactnessOk() const {
 
 QString CalSheetWidget::exactnessProblem() const {
     if (exactnessOk()) return QString();
-    return tr("Display scale is %1x, which is not a whole number. The "
-              "reference dither cannot be drawn one image pixel per screen "
-              "pixel, and the compositor filters it into a flat grey whose "
-              "value depends on the panel — the measurement would look fine "
-              "and be wrong. Switch the reference to Solid grey, or set this "
-              "display to a 100% or 200% scale.")
+    return tr("Dither reference requires whole-number display scaling. Current scale: %1×. Use Solid gray or switch to 100% or 200%.")
         .arg(devicePixelRatioF(), 0, 'f', 2);
 }
 
@@ -1182,12 +1177,12 @@ void CalSheetWidget::drawStatusBar(QPainter& p) const {
                     .arg(completedCount())
                     .arg(static_cast<int>(cells_.size()));
         if (twoSettle_ && c.settles < 2)
-            left += QStringLiteral("   settle %1 of 2").arg(c.settles + 1);
+            left += QStringLiteral("   match %1 of 2").arg(c.settles + 1);
         if (c.skipped) left += QStringLiteral("   skipped");
     }
     const double sp = spreadLstar(active_);
     if (std::isfinite(sp))
-        left += QStringLiteral("   spread %1 dL*").arg(sp, 0, 'f', 1);
+        left += QStringLiteral("   difference %1 ΔL*").arg(sp, 0, 'f', 1);
     if (reveal_ && validPatch(active_) &&
         cells_[static_cast<size_t>(active_)].has) {
         const double v = cells_[static_cast<size_t>(active_)].value;
@@ -1224,8 +1219,7 @@ void CalSheetWidget::drawWarning(QPainter& p) const {
     p.setPen(statusColor(StatusLight::Amber));
     p.drawText(strip.adjusted(8, 0, -8, 0),
                static_cast<int>(Qt::AlignVCenter | Qt::AlignLeft),
-               tr("Fractional display scale %1x — the dither is not exact. "
-                  "Switch to Solid grey.")
+               tr("Display scale: %1×. Switch to Solid gray or use whole-number scaling.")
                    .arg(devicePixelRatioF(), 0, 'f', 2));
 }
 

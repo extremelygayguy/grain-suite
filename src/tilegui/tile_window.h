@@ -224,6 +224,7 @@ private:
     // --- model ---
     void specChanged();      // any layout/screen parameter edited
     void resolveLayout();
+    void updateLayoutStatus();
     void schedulePreview();
     void updatePreview();    // regenerate the viewport image for the view
     QImage draftView() const;

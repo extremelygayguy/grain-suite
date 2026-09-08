@@ -1547,7 +1547,7 @@ void testQualityFlags() {
         CHECK(q.sigmaLstar > 5.0);
         bool said = false;
         for (const std::string& n : q.notes)
-            if (n.find("two settles disagree") != std::string::npos)
+            if (n.find("Repeated matches differ") != std::string::npos)
                 said = true;
         CHECK(said);
     }

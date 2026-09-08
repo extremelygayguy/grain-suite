@@ -472,7 +472,7 @@ BindResult bindProfile(const ProfileBinding& profile,
     if (profile.screen == ScreenType::Threshold ||
         live.screen == ScreenType::Threshold) {
         r.status = BindStatus::Unusable;
-        r.summary = "A fixed threshold screen has no tone to linearize.";
+        r.summary = "Calibration is unavailable for Threshold.";
         return r;
     }
 

@@ -23,6 +23,8 @@
 #include <QRadioButton>
 #include <QSettings>
 #include <QStackedWidget>
+#include <QScrollArea>
+#include <QToolButton>
 #include <QVBoxLayout>
 
 #include <QStringList>
@@ -135,11 +137,8 @@ protected:
                         white_ ? 190 : 70));
         p.drawText(rect().adjusted(24, 24, -24, -24),
                    Qt::AlignTop | Qt::AlignLeft,
-                   white_ ? QStringLiteral("WHITE FIELD — hold the paper "
-                                           "beside it. Any key to close.")
-                          : QStringLiteral("BLACK FIELD — look for lamp and "
-                                           "window reflections. Any key to "
-                                           "close."));
+                   white_ ? QStringLiteral("Hold the paper beside the screen. Press any key to close.")
+                          : QStringLiteral("Look for reflections. Press any key to close."));
     }
     void keyPressEvent(QKeyEvent*) override { close(); }
     void mousePressEvent(QMouseEvent*) override { close(); }
@@ -366,8 +365,7 @@ protected:
         p.setPen(QColor(0x8a, 0x8a, 0x8a));
         p.drawText(QRectF(box.left(), box.bottom() + 4, box.width(), 18),
                    Qt::AlignHCenter,
-                   QStringLiteral("coverage  ·  white = measured response P  "
-                                  "·  orange = transfer T  ·  dashed = linear"));
+                   QStringLiteral("Coverage · White: measured response · Orange: correction · Dashed: linear"));
     }
 
 private:
@@ -516,9 +514,7 @@ void CalibrationWindow::refreshBinding() {
         if (bind_.status != screen::BindStatus::Exact &&
             bind_.status != screen::BindStatus::Tolerated)
             say(QStringLiteral(
-                    "The print settings no longer match the sheets already "
-                    "measured in this session — %1. Finish or discard this "
-                    "session before changing them.")
+                    "Print settings differ from the measured sheets: %1. Finish or discard this calibration before changing settings.")
                     .arg(QString::fromStdString(bind_.summary)));
         refreshDecide();
         return;
@@ -583,14 +579,14 @@ void CalibrationWindow::refreshBinding() {
     if (screenEcho_) {
         const screen::ScreenParams& sp = owner_->sp_;
         QStringList lines;
-        lines << QStringLiteral("screen: %1, dot %2 px   [key]")
+        lines << QStringLiteral("screen: %1, dot %2 px  ")
                      .arg(QString::fromUtf8(screen::screenTypeName(sp.type)))
                      .arg(sp.dotSize);
         if (sp.type == screen::ScreenType::ClusteredDot)
-            lines << QStringLiteral("ruling: %1 lpi at %2°   [key]")
+            lines << QStringLiteral("ruling: %1 lpi at %2°  ")
                          .arg(num(sp.lpi, 1))
                          .arg(num(sp.angleDeg, 1));
-        lines << QStringLiteral("resolution: %1 dpi   [key]").arg(sp.dpi);
+        lines << QStringLiteral("resolution: %1 dpi  ").arg(sp.dpi);
         lines << QStringLiteral("gray gamma: %1").arg(num(sp.grayGamma, 2));
         lines << QStringLiteral("highlight cutoff: %1")
                      .arg(sp.highlightCutoff > 0.0f
@@ -608,19 +604,15 @@ void CalibrationWindow::refreshBinding() {
     const bool unusable = bind_.status == screen::BindStatus::Unusable;
     if (unusable) {
         setPill(profilePill_, screen::BindStatus::Unusable,
-                QStringLiteral("A fixed threshold screen has no tone to "
-                               "linearize."));
+                QStringLiteral("Calibration is unavailable for Threshold."));
         detail << QStringLiteral(
-            "maskThreshold returns a constant for Threshold, so a monotone LUT "
-            "would only relocate one black/white cut point. Pick the screen "
-            "you will actually print with.");
+            "Select another screen to calibrate.");
     } else if (haveStored_ && (bind_.status == screen::BindStatus::Exact ||
                                bind_.status == screen::BindStatus::Tolerated)) {
         setPill(profilePill_, bind_.status,
-                QStringLiteral("%1 profile, %2 round%3, saved %4, max "
-                               "correction %5%")
-                    .arg(profile_.approved ? QStringLiteral("Approved")
-                                           : QStringLiteral("Unapproved"))
+                QStringLiteral("%1 · %2 round%3 · Saved %4 · Max correction %5%")
+                    .arg(profile_.approved ? QStringLiteral("Auto-apply on")
+                                           : QStringLiteral("Auto-apply off"))
                     .arg(profile_.retainedRoundCount())
                     .arg(profile_.retainedRoundCount() == 1
                              ? QString()
@@ -629,12 +621,10 @@ void CalibrationWindow::refreshBinding() {
                     .arg(num(profile_.transfer.maxCorrection * 100.0, 0)));
     } else if (haveStored_) {
         setPill(profilePill_, bind_.status,
-                QStringLiteral("A profile exists for this printer but does "
-                               "not describe these settings."));
+                QStringLiteral("This profile uses different print settings."));
     } else {
         setPill(profilePill_, screen::BindStatus::Mismatched,
-                QStringLiteral("No profile for these settings — this printer "
-                               "is uncorrected."));
+                QStringLiteral("No matching calibration."));
     }
     for (const std::string& d : bind_.differences)
         detail << QStringLiteral("• %1").arg(QString::fromStdString(d));
@@ -644,8 +634,7 @@ void CalibrationWindow::refreshBinding() {
     const bool cutoffOn = owner_->sp_.highlightCutoff > 0.0f;
     if (cutoffOn)
         detail << QStringLiteral(
-                      "Highlight cutoff is %1. Measure with it OFF — LRE will "
-                      "suggest a value from the measured ink onset afterwards.")
+                      "Set highlight cutoff to 0 before calibrating. Current value: %1.")
                       .arg(num(owner_->sp_.highlightCutoff, 3));
     if (cutoffZeroBtn_) cutoffZeroBtn_->setVisible(cutoffOn);
 
@@ -657,9 +646,7 @@ void CalibrationWindow::refreshBinding() {
     const int devDpi = output_ ? output_->selectedDpi() : 0;
     if (devDpi > 0 && devDpi != owner_->sp_.dpi)
         detail << QStringLiteral(
-                      "This queue's \"%1\" quality selects %2 dpi, but the "
-                      "plane is screened at %3 dpi. Calibrate at the "
-                      "resolution the printer will actually image.")
+                      "Printer: %2 dpi (%1). Layout: %3 dpi. Match these before calibrating.")
                       .arg(owner_->printQuality_)
                       .arg(devDpi)
                       .arg(owner_->sp_.dpi);
@@ -705,9 +692,7 @@ QWidget* CalibrationWindow::buildSetup() {
     screenEcho_->setStyleSheet(QStringLiteral("font-size:12px;"));
     screenLay->addWidget(screenEcho_);
     screenLay->addWidget(hint(QStringLiteral(
-        "Fields marked [key] are part of the profile's binding: the correction "
-        "is valid only for this exact combination, because dot gain is a "
-        "perimeter effect. Calibrate in the screen you actually work in.")));
+        "This calibration applies only to matching print settings.")));
     lay->addWidget(section(QStringLiteral("SCREEN"), screenLay));
 
     auto* profLay = new QVBoxLayout;
@@ -731,7 +716,7 @@ QWidget* CalibrationWindow::buildSetup() {
     modeBox_ = new QComboBox;
     modeBox_->addItem(QStringLiteral("Screen dither (recommended)"),
                       static_cast<int>(screen::MatchMode::AreaMix));
-    modeBox_->addItem(QStringLiteral("Solid grey"),
+    modeBox_->addItem(QStringLiteral("Solid gray"),
                       static_cast<int>(screen::MatchMode::FlatGray));
     optForm->addRow(QStringLiteral("Match against"), modeBox_);
 
@@ -739,26 +724,20 @@ QWidget* CalibrationWindow::buildSetup() {
     for (const GridChoice& g : gridChoices())
         gridBox_->addItem(QString::fromUtf8(g.label));
     gridBox_->setToolTip(QStringLiteral(
-        "How many rungs the ladder measures. The sheet lays them out as one "
-        "contiguous strip of abutting swatches and wraps onto another row "
-        "rather than let a swatch go too narrow to match comfortably, so the "
-        "row count is derived, not chosen."));
+        "Number of tones to match on the calibration sheet."));
     optForm->addRow(QStringLiteral("Steps"), gridBox_);
     connect(gridBox_, &QComboBox::activated, this,
             [this](int) { applyGridChoice(); });
 
     quickCheck_ = new QCheckBox(
-        QStringLiteral("Quick mode (one settle per patch)"));
+        QStringLiteral("Quick mode: match each patch once"));
     quickCheck_->setToolTip(QStringLiteral(
-        "Halves the time and loses the per-patch precision estimate: the fit "
-        "then weights every patch by one assumed sigma instead of the "
-        "observed |ascending - descending| / 2."));
+        "Faster, but repeatability cannot be measured."));
     optForm->addRow(quickCheck_);
-    secondPassCheck_ = new QCheckBox(QStringLiteral("Second pass"));
+    secondPassCheck_ = new QCheckBox(QStringLiteral("Review matches"));
     secondPassCheck_->setChecked(true);
     secondPassCheck_->setToolTip(QStringLiteral(
-        "Walk the cells once more in the now-converged context. Each revisit "
-        "is a small nudge; about a minute for the sheet."));
+        "Review each patch after completing the first pass."));
     optForm->addRow(secondPassCheck_);
 
     // Solid grey is the cross-check path, and the only one that consults the
@@ -774,11 +753,7 @@ QWidget* CalibrationWindow::buildSetup() {
                           static_cast<int>(screen::DisplayEncoding::PurePower));
     dispLay->addRow(QStringLiteral("Display encoding"), encodingBox_);
     dispLay->addRow(hint(QStringLiteral(
-        "Solid grey inherits the display model's error, which the dither does "
-        "not: the dither's luminance is a spatial mixture of display black and "
-        "display white, the two values the endpoint normalization already "
-        "divides out, so panel gamma, ICC profile, brightness and ambient "
-        "never enter the arithmetic.")));
+        "Results depend on your display’s tonal response.")));
     optForm->addRow(displayRow_);
     displayRow_->setVisible(false);
     connect(modeBox_, &QComboBox::activated, this, [this](int) {
@@ -790,13 +765,12 @@ QWidget* CalibrationWindow::buildSetup() {
     lay->addStretch(1);
 
     auto* btns = new QHBoxLayout;
-    startFreshBtn_ = new QPushButton(QStringLiteral("Start fresh "
-                                                    "(uncorrected)"));
+    startFreshBtn_ = new QPushButton(QStringLiteral("Start new calibration"));
     connect(startFreshBtn_, &QPushButton::clicked, this,
             &CalibrationWindow::startFresh);
     btns->addWidget(startFreshBtn_);
     continueBtn_ =
-        new QPushButton(QStringLiteral("Continue from existing profile"));
+        new QPushButton(QStringLiteral("Refine existing calibration"));
     connect(continueBtn_, &QPushButton::clicked, this,
             &CalibrationWindow::continueExisting);
     btns->addWidget(continueBtn_);
@@ -804,12 +778,9 @@ QWidget* CalibrationWindow::buildSetup() {
     connect(loadBtn, &QPushButton::clicked, this,
             &CalibrationWindow::loadProfileDialog);
     btns->addWidget(loadBtn);
-    unsafeBtn_ = new QPushButton(QStringLiteral("Apply anyway (unsafe)"));
+    unsafeBtn_ = new QPushButton(QStringLiteral("Start from mismatched profile"));
     unsafeBtn_->setToolTip(QStringLiteral(
-        "Continue from a profile whose binding does not match these settings. "
-        "Dot gain does not transfer between printers, papers or screens, so "
-        "the starting transfer will be wrong — the loop can still converge "
-        "from it, but round 1 will read as badly non-linear."));
+        "Use this profile as a starting point. It must be recalibrated for the selected print settings."));
     connect(unsafeBtn_, &QPushButton::clicked, this,
             &CalibrationWindow::continueExisting);
     btns->addWidget(unsafeBtn_);
@@ -937,12 +908,10 @@ QWidget* CalibrationWindow::buildEnvironment() {
 
     auto* checkLay = new QVBoxLayout;
     static const char* kTexts[4] = {
-        "Auto-brightness, Night Shift and True Tone are off, and brightness is "
-        "fixed for the whole session.",
-        "No lamp and no window is reflected in the panel.",
+        "Auto-brightness, Night Shift and True Tone are off. Screen brightness is fixed.",
+        "No lamps or windows are reflected in the screen.",
         "The screen is at least as bright as the paper.",
-        "I will hold the sheet at the angle where the darkest patch looks "
-        "darkest, and keep that angle.",
+        "Hold the sheet at a fixed angle where the black patch looks darkest.",
     };
     for (int i = 0; i < 4; ++i) {
         envCheck_[i] = new QCheckBox(QString::fromUtf8(kTexts[i]));
@@ -967,12 +936,7 @@ QWidget* CalibrationWindow::buildEnvironment() {
     // The two non-obvious ones, spelled out. Both are first-order error
     // sources that nothing downstream can detect.
     checkLay->addWidget(hint(QStringLiteral(
-        "If the screen is dimmer than the paper, the paper-white match clips "
-        "at the panel's maximum and the endpoint normalization every other "
-        "patch depends on collapses — silently.\n"
-        "Laser toner is glossier than paper, so the solid-black patch's "
-        "apparent lightness swings enormously with viewing angle. Fixing the "
-        "angle is worth more than any other single precaution here.")));
+        "Increase screen brightness if paper white is too bright to match. Keep the paper angle fixed to avoid reflections from the toner.")));
     lay->addWidget(section(QStringLiteral("BEFORE YOU START"), checkLay));
 
     auto* flareLay = new QVBoxLayout;
@@ -981,9 +945,9 @@ QWidget* CalibrationWindow::buildEnvironment() {
         const char* label;
         double value;
     };
-    static const Flare kFlares[3] = {{"none (0.002)", 0.002},
-                                     {"faint (0.006)", 0.006},
-                                     {"obvious (0.020)", 0.020}};
+    static const Flare kFlares[3] = {{"None", 0.002},
+                                     {"Faint", 0.006},
+                                     {"Obvious", 0.020}};
     auto* flareRow = new QHBoxLayout;
     flareRow->addWidget(new QLabel(
         QStringLiteral("Room reflection in the black field:")));
@@ -996,11 +960,7 @@ QWidget* CalibrationWindow::buildEnvironment() {
     flareRow->addStretch(1);
     flareLay->addLayout(flareRow);
     flareLay->addWidget(hint(QStringLiteral(
-        "Veiling glare is common-mode and cancels in the endpoint "
-        "normalization, so it is recorded rather than measured — it is here so "
-        "a round stays re-interpretable years later, not because the fit needs "
-        "it. In overlay mode rest the sheet ON the glass; never press on the "
-        "panel.")));
+        "In overlay mode, rest the sheet gently against the glass without pressing.")));
     lay->addWidget(section(QStringLiteral("VIEWING"), flareLay));
     lay->addStretch(1);
 
@@ -1009,7 +969,7 @@ QWidget* CalibrationWindow::buildEnvironment() {
     connect(back, &QPushButton::clicked, this, [this] { goTo(Setup); });
     btns->addWidget(back);
     btns->addStretch(1);
-    envNextBtn_ = new QPushButton(QStringLiteral("Continue →"));
+    envNextBtn_ = new QPushButton(QStringLiteral("Continue"));
     connect(envNextBtn_, &QPushButton::clicked, this, [this] {
         const int id = flareGroup_->checkedId();
         display_.flare = kFlares[id < 0 || id > 2 ? 1 : id].value;
@@ -1208,7 +1168,7 @@ QWidget* CalibrationWindow::buildPrintSheet() {
     left->addWidget(printBtn_);
 
     printedBtn_ = new QPushButton(
-        QStringLiteral("The sheet has printed — continue →"));
+        QStringLiteral("Continue to matching"));
     printedBtn_->setEnabled(false);
     connect(printedBtn_, &QPushButton::clicked, this, [this] {
         if (serialGateText_)
@@ -1222,11 +1182,7 @@ QWidget* CalibrationWindow::buildPrintSheet() {
     left->addWidget(printedBtn_);
 
     left->addWidget(hint(QStringLiteral(
-        "One landscape page, sent 1:1 with print-scaling = none. The highlight "
-        "cutoff is forced to 0 for a measurement round: it is a discontinuous "
-        "floor applied AFTER the transfer, so it would crush exactly the "
-        "highlights this sheet exists to measure. It is an OUTPUT of the fit, "
-        "not an input.")));
+        "Highlight cutoff is disabled for calibration sheets.")));
     left->addStretch(1);
 
     auto* btns = new QHBoxLayout;
@@ -1242,8 +1198,6 @@ QWidget* CalibrationWindow::buildPrintSheet() {
     sheetPreview_->setMinimumWidth(360);
     sheetPreview_->setStyleSheet(
         QStringLiteral("background:#161616;border:1px solid #333333;"));
-    sheetPreview_->setText(QStringLiteral("The sheet appears here once it is "
-                                         "rendered."));
     lay->addWidget(sheetPreview_, 1);
     return page;
 }
@@ -1360,11 +1314,11 @@ QWidget* CalibrationWindow::buildMatch() {
     gateLay->addWidget(serialGateText_);
     auto* gateRow = new QHBoxLayout;
     gateRow->addStretch(1);
-    auto* yes = new QPushButton(QStringLiteral("Yes — that is my sheet"));
+    auto* yes = new QPushButton(QStringLiteral("Confirm sheet"));
     connect(yes, &QPushButton::clicked, this,
             &CalibrationWindow::beginMatching);
     gateRow->addWidget(yes);
-    auto* wrong = new QPushButton(QStringLiteral("Wrong sheet — reprint"));
+    auto* wrong = new QPushButton(QStringLiteral("Back to printing"));
     connect(wrong, &QPushButton::clicked, this, [this] {
         if (serialGate_) serialGate_->hide();
         goTo(PrintSheet);
@@ -1408,10 +1362,7 @@ QWidget* CalibrationWindow::buildMatch() {
                 if (QMessageBox::question(
                         this, QStringLiteral("Display scaling"),
                         why + QStringLiteral(
-                                  "\n\nSwitch this round to the solid-grey "
-                                  "reference? It is exact at any scale, but it "
-                                  "inherits the display model's error, which "
-                                  "the dither does not."),
+                                  "\n\nSwitch to Solid gray? Results depend on your display’s tonal response."),
                         QMessageBox::Yes | QMessageBox::No) ==
                     QMessageBox::Yes) {
                     modeBox_->setCurrentIndex(1);
@@ -1437,12 +1388,12 @@ QWidget* CalibrationWindow::buildMatch() {
     auto* back = new QPushButton(QStringLiteral("Back"));
     connect(back, &QPushButton::clicked, this, [this] { goTo(PrintSheet); });
     barLay->addWidget(back);
-    secondPassBtn_ = new QPushButton(QStringLiteral("Second pass →"));
+    secondPassBtn_ = new QPushButton(QStringLiteral("Review matches"));
     secondPassBtn_->setEnabled(false);
     connect(secondPassBtn_, &QPushButton::clicked, this,
             &CalibrationWindow::beginSecondPass);
     barLay->addWidget(secondPassBtn_);
-    computeBtn_ = new QPushButton(QStringLiteral("Compute Correction →"));
+    computeBtn_ = new QPushButton(QStringLiteral("Calculate correction"));
     computeBtn_->setEnabled(false);
     connect(computeBtn_, &QPushButton::clicked, this,
             &CalibrationWindow::computeCorrection);
@@ -1534,8 +1485,7 @@ void CalibrationWindow::onSpread(int patch, double spreadLstar) {
     // performance, so the cell is worth redoing on the spot rather than
     // discovering it on the review page.
     if (spreadLstar > 8.0 && sheetView_ && patch == sheetView_->active())
-        say(QStringLiteral("This cell's two settles disagree by %1 dL*. "
-                           "Backspace re-matches it from scratch.")
+        say(QStringLiteral("Repeated matches differ by %1 ΔL*. Press Backspace to match this patch again.")
                 .arg(num(spreadLstar, 1)));
     updateMatchBar();
 }
@@ -1572,10 +1522,10 @@ void CalibrationWindow::updateMatchBar() {
                     .arg(sheetView_->completedCount())
                     .arg(sheet_.patches.size());
     if (std::isfinite(sp))
-        s += QStringLiteral("   spread %1 dL*").arg(num(sp, 1));
+        s += QStringLiteral("   difference %1 ΔL*").arg(num(sp, 1));
     s += QStringLiteral("   serial %1")
              .arg(QString::fromStdString(sheet_.serial));
-    if (inSecondPass_) s += QStringLiteral("   SECOND PASS");
+    if (inSecondPass_) s += QStringLiteral("   Review");
     const bool wide = std::isfinite(sp) && sp > 8.0;
     matchBar_->setStyleSheet(
         wide ? QStringLiteral("font-family:'DIN Engschrift Std';"
@@ -1583,8 +1533,7 @@ void CalibrationWindow::updateMatchBar() {
              : QStringLiteral("font-family:'DIN Engschrift Std';"
                               "font-size:13px;color:#8a8a8a;"));
     if (wide)
-        s += QStringLiteral("   — the two settles disagree; press Backspace to "
-                            "redo this cell");
+        s += QStringLiteral("   — matches differ; press Backspace to retry");
     matchBar_->setText(s);
 
     const bool ready = matchIsSufficient();
@@ -1608,8 +1557,7 @@ void CalibrationWindow::beginSecondPass() {
         sheetView_->randomizeActiveStart();
     }
     sheetView_->setFocus();
-    say(QStringLiteral("Second pass: the same cells again, in the context they "
-                       "have now converged into. Each revisit is a nudge."));
+    say(QStringLiteral("Review each patch and adjust the match if needed."));
     updateMatchBar();
 }
 
@@ -1689,17 +1637,37 @@ QWidget* CalibrationWindow::buildReview() {
     verdictPill_->setWordWrap(true);
     right->addWidget(verdictPill_);
 
+    auto* detailsToggle = new QToolButton;
+    detailsToggle->setText(QStringLiteral("Measurement details"));
+    detailsToggle->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    detailsToggle->setArrowType(Qt::RightArrow);
+    detailsToggle->setCheckable(true);
+    auto* details = new QScrollArea;
+    details->setWidgetResizable(true);
+    details->setFrameShape(QFrame::NoFrame);
+    details->setMinimumHeight(180);
+    auto* detailsBody = new QWidget;
+    auto* detailsLay = new QVBoxLayout(detailsBody);
+    detailsLay->setContentsMargins(0, 0, 0, 0);
+    details->setWidget(detailsBody);
+    details->hide();
+    connect(detailsToggle, &QToolButton::toggled, details,
+            [detailsToggle, details](bool expanded) {
+                details->setVisible(expanded);
+                detailsToggle->setArrowType(expanded ? Qt::DownArrow : Qt::RightArrow);
+            });
+
     qualityTable_ = new QLabel;
     qualityTable_->setStyleSheet(QStringLiteral(
         "font-family:'DIN Engschrift Std';font-size:12px;color:#cfcfd4;"));
     auto* qLay = new QVBoxLayout;
     qLay->addWidget(qualityTable_);
-    right->addWidget(section(QStringLiteral("MEASUREMENT"), qLay));
+    detailsLay->addWidget(section(QStringLiteral("MEASUREMENT"), qLay));
 
     limitsLabel_ = hint(QString());
     auto* lLay = new QVBoxLayout;
     lLay->addWidget(limitsLabel_);
-    right->addWidget(section(QStringLiteral("HONEST LIMITS"), lLay));
+    right->addWidget(section(QStringLiteral("PRINT LIMITS"), lLay));
 
     // Revealed HERE for the first time. If the observer could see which cells
     // repeat they would match them identically and the repeatability figure
@@ -1708,28 +1676,31 @@ QWidget* CalibrationWindow::buildReview() {
     outlierLabel_ = hint(QString());
     auto* dLay = new QVBoxLayout;
     dLay->addWidget(duplicateLabel_);
-    dLay->addWidget(outlierLabel_);
-    right->addWidget(section(QStringLiteral("REPEATABILITY"), dLay));
+    detailsLay->addWidget(section(QStringLiteral("REPEATABILITY"), dLay));
+    detailsLay->addStretch(1);
+    right->addWidget(outlierLabel_);
+    right->addWidget(detailsToggle);
+    right->addWidget(details, 1);
     right->addStretch(1);
 
     auto* btns = new QVBoxLayout;
-    rematchBtn_ = new QPushButton(QStringLiteral("Re-match Outliers…"));
+    rematchBtn_ = new QPushButton(QStringLiteral("Review inconsistent matches…"));
     connect(rematchBtn_, &QPushButton::clicked, this,
             &CalibrationWindow::rematchOutliers);
     btns->addWidget(rematchBtn_);
-    dropOldestBtn_ = new QPushButton(QStringLiteral("Drop Oldest Round"));
+    dropOldestBtn_ = new QPushButton(QStringLiteral("Discard oldest round"));
     connect(dropOldestBtn_, &QPushButton::clicked, this,
             &CalibrationWindow::dropOldestRound);
     btns->addWidget(dropOldestBtn_);
-    discardBtn_ = new QPushButton(QStringLiteral("Discard This Round"));
+    discardBtn_ = new QPushButton(QStringLiteral("Discard this round"));
     connect(discardBtn_, &QPushButton::clicked, this,
             &CalibrationWindow::discardRound);
     btns->addWidget(discardBtn_);
-    nextRoundBtn_ = new QPushButton(QStringLiteral("Print Next Round →"));
+    nextRoundBtn_ = new QPushButton(QStringLiteral("Print next round"));
     connect(nextRoundBtn_, &QPushButton::clicked, this,
             &CalibrationWindow::printNextRound);
     btns->addWidget(nextRoundBtn_);
-    acceptBtn_ = new QPushButton(QStringLiteral("Accept & Save →"));
+    acceptBtn_ = new QPushButton(QStringLiteral("Continue to save"));
     connect(acceptBtn_, &QPushButton::clicked, this,
             [this] { goTo(Decide); });
     btns->addWidget(acceptBtn_);
@@ -1753,7 +1724,7 @@ void CalibrationWindow::refreshReview() {
     // The verdict names the FIGURE that decided it, never just a word: "REDO"
     // with no number is an instruction the user cannot act on.
     StatusLight light = StatusLight::Green;
-    QString why = QStringLiteral("settles agree to %1 dL*")
+    QString why = QStringLiteral("Repeated matches differ by %1 ΔL*")
                       .arg(num(q.sigmaLstar, 1));
     if (q.verdict == "USABLE") light = StatusLight::Amber;
     if (q.verdict == "REDO") light = StatusLight::Red;
@@ -1788,9 +1759,9 @@ void CalibrationWindow::refreshReview() {
              .arg(fit_.patchesSkipped);
     t << QStringLiteral("rounds pooled         %1").arg(fit_.roundsUsed);
     if (q.whiteClipped)
-        t << QStringLiteral("WARNING paper white pinned at the light limit");
+        t << QStringLiteral("Paper white reached the adjustment limit.");
     if (q.blackFloored)
-        t << QStringLiteral("WARNING solid black pinned at the dark limit");
+        t << QStringLiteral("Solid black reached the adjustment limit.");
     qualityTable_->setText(t.join(QStringLiteral("\n")));
 
     // The smallest nominal coverage whose commanded device coverage reaches a
@@ -1805,28 +1776,21 @@ void CalibrationWindow::refreshReview() {
     QStringList lim;
     if (fit_.shadowPlateau < 0.999)
         lim << QStringLiteral(
-                   "Tones above nominal %1 print identically: the printer "
-                   "saturates at device coverage %2 and cannot go darker.")
+                   "Shadows above %1 coverage print at the same density (printer limit: %2).")
                    .arg(num(nominalReaching(fit_.shadowPlateau), 2))
                    .arg(num(fit_.shadowPlateau, 2));
     lim << QStringLiteral(
-        "Correction below 3 PCT coverage is not reliably measurable by eye — "
-        "use the min-dot ladder for the highlight cutoff.");
+        "Use the dot-size test to check the highlight cutoff. Coverage below 3% is difficult to judge by eye.");
     if (fit_.recommendedCutoff > 0.0)
         lim << QStringLiteral(
                    "With a cutoff of %1, nominal coverages below %2 will print "
                    "blank.")
                    .arg(num(fit_.recommendedCutoff, 3))
                    .arg(num(nominalReaching(fit_.recommendedCutoff), 3));
-    lim << QStringLiteral(
-        "Only about 184 of the 256 LUT bins are ever addressed at gamma 2.2, "
-        "and coverages above 0.99 are unreachable through the 8-bit plane.");
     if (owner_->sp_.type == screen::ScreenType::ClusteredDot &&
         fit_.maxCorrection > 0.15)
         lim << QStringLiteral(
-            "Clustered-dot delivers roughly 33 distinct ink levels per cell at "
-            "600 dpi / 106 lpi. A correction this large may contour on real "
-            "artwork even though these flat patches measure cleanly.");
+            "This correction may produce visible tonal steps with clustered-dot screening. Check a proof of your artwork.");
     limitsLabel_->setText(lim.join(QStringLiteral("\n\n")));
 
     // Duplicates, revealed as pairs.
@@ -1849,8 +1813,8 @@ void CalibrationWindow::refreshReview() {
     }
     duplicateLabel_->setText(
         dup.isEmpty()
-            ? QStringLiteral("No hidden duplicates in this round.")
-            : QStringLiteral("Hidden duplicate cells (unmarked until now):\n") +
+            ? QStringLiteral("No repeated patches in this round.")
+            : QStringLiteral("Repeated patches:\n") +
                   dup.join(QStringLiteral("\n")));
 
     QStringList out;
@@ -1861,10 +1825,8 @@ void CalibrationWindow::refreshReview() {
         out << (cell.isEmpty() ? QString::number(i) : cell);
     }
     outlierLabel_->setText(
-        out.isEmpty() ? QStringLiteral("No cell disagrees with the fitted "
-                                       "curve by more than 0.02.")
-                      : QStringLiteral("Cells the fit had to move: %1. "
-                                       "Re-match them without reprinting.")
+        out.isEmpty() ? QStringLiteral("No inconsistent matches found.")
+                      : QStringLiteral("Review patches %1. Use the same printed sheet.")
                             .arg(out.join(QStringLiteral(", "))));
     if (rematchBtn_) rematchBtn_->setEnabled(!q.outliers.empty());
     if (dropOldestBtn_)
@@ -1894,15 +1856,11 @@ void CalibrationWindow::refreshReview() {
     if (converged) {
         acceptBtn_->setDefault(true);
         acceptBtn_->setFocus();
-        say(QStringLiteral("Converged: this sheet already prints within the "
-                           "measurement's own noise. Another round cannot "
-                           "improve it."));
+        say(QStringLiteral("Differences are within measurement uncertainty. You can save this calibration."));
     } else {
         nextRoundBtn_->setDefault(true);
         nextRoundBtn_->setFocus();
-        say(QStringLiteral("Print the next round to refine this: it prints "
-                           "through the correction just fitted, so it is a "
-                           "validation sheet as well as a measurement."));
+        say(QStringLiteral("Print another round to check and refine the correction."));
     }
 }
 
@@ -1917,9 +1875,7 @@ void CalibrationWindow::rematchOutliers() {
     sheetView_->show();
     sheetView_->setFocus();
     goTo(Match);
-    say(QStringLiteral("Re-matching %1 cell(s) on the sheet you already have. "
-                       "Compute again when they are done — the fit recomputes "
-                       "with no reprint.")
+    say(QStringLiteral("Review %1 patches on the same sheet, then calculate the correction again.")
             .arg(o.size()));
     updateMatchBar();
 }
@@ -1931,14 +1887,12 @@ void CalibrationWindow::discardRound() {
         profile_.rounds.erase(profile_.rounds.begin() + roundIndex_);
     refit();
     if (profile_.rounds.empty()) {
-        say(QStringLiteral("Round discarded. Nothing is measured; print a "
-                           "sheet to start again."));
+        say(QStringLiteral("Round discarded. Print a new calibration sheet to continue."));
         goTo(PrintSheet);
         return;
     }
     roundIndex_ = static_cast<int>(profile_.rounds.size());
-    say(QStringLiteral("Round discarded; the correction is re-derived from the "
-                       "remaining %1 round(s).")
+    say(QStringLiteral("Round discarded. Correction updated from %1 remaining rounds.")
             .arg(profile_.retainedRoundCount()));
     goTo(Review);
 }
@@ -1960,7 +1914,7 @@ void CalibrationWindow::dropOldestRound() {
         setStatusLight(statusPill_, StatusLight::Red, fitError_);
         return;
     }
-    say(QStringLiteral("Oldest round dropped; re-derived from %1 round(s).")
+    say(QStringLiteral("Oldest round discarded. Correction updated from %1 remaining rounds.")
             .arg(profile_.retainedRoundCount()));
     refreshReview();
 }
@@ -1983,25 +1937,16 @@ QWidget* CalibrationWindow::buildDecide() {
     auto* bLay = new QVBoxLayout;
     bLay->addWidget(bindTable_);
     bLay->addWidget(hint(QStringLiteral(
-        "Exactly what the profile is keyed on. Change any of these and the "
-        "correction stops applying, on purpose: dot gain is a perimeter effect "
-        "and does not transfer.")));
-    lay->addWidget(section(QStringLiteral("BINDING"), bLay));
+        "This calibration applies only to matching print settings.")));
+    lay->addWidget(section(QStringLiteral("PRINT SETTINGS"), bLay));
 
     auto* optLay = new QVBoxLayout;
     autoApplyCheck_ = new QCheckBox(QStringLiteral(
-        "Use this profile automatically when these print settings are "
-        "selected."));
+        "Apply automatically for matching print settings"));
     autoApplyCheck_->setChecked(true);
     optLay->addWidget(autoApplyCheck_);
     cutoffCheck_ = new QCheckBox;
     optLay->addWidget(cutoffCheck_);
-    optLay->addWidget(hint(QStringLiteral(
-        "Only APPROVED profiles are ever applied automatically, so leaving the "
-        "first box unticked saves the measurements without letting them touch "
-        "artwork on the next launch. Deleting the file is always safe: no "
-        "profile means the identity transfer, which is exactly the behaviour "
-        "before this printer was calibrated.")));
     lay->addWidget(section(QStringLiteral("APPLY"), optLay));
     lay->addStretch(1);
 
@@ -2026,9 +1971,7 @@ QWidget* CalibrationWindow::buildDecide() {
     btns->addWidget(saveAs);
     auto* proof = new QPushButton(QStringLiteral("Print Proof Sheet"));
     proof->setToolTip(QStringLiteral(
-        "One more sheet through the accepted correction WITH the recommended "
-        "highlight cutoff — the combination real artwork will print through, "
-        "which a measurement round deliberately never uses."));
+        "Print a proof using the correction and selected highlight cutoff."));
     connect(proof, &QPushButton::clicked, this, [this] {
         if (!fitOk_) return;
         tile::CalSheetSpec cs = sheetSpec();
@@ -2061,11 +2004,11 @@ QWidget* CalibrationWindow::buildDecide() {
             setStatusLight(statusPill_, StatusLight::Red, msg);
     });
     btns->addWidget(proof);
-    auto* revert = new QPushButton(QStringLiteral("Revert to Previous"));
+    auto* revert = new QPushButton(QStringLiteral("Restore previous correction"));
     connect(revert, &QPushButton::clicked, this,
             &CalibrationWindow::revertToPrevious);
     btns->addWidget(revert);
-    auto* reset = new QPushButton(QStringLiteral("Reset to Linear"));
+    auto* reset = new QPushButton(QStringLiteral("Disable correction"));
     connect(reset, &QPushButton::clicked, this,
             &CalibrationWindow::resetToUncorrected);
     btns->addWidget(reset);
@@ -2089,22 +2032,22 @@ void CalibrationWindow::refreshDecide() {
     }
     const screen::ProfileBinding& b = profile_.binding;
     QStringList t;
-    t << QStringLiteral("queue        %1").arg(QString::fromStdString(b.queue));
-    t << QStringLiteral("media        %1")
+    t << QStringLiteral("Printer      %1").arg(QString::fromStdString(b.queue));
+    t << QStringLiteral("Media        %1")
              .arg(QString::fromStdString(b.mediaType));
-    t << QStringLiteral("quality      %1")
+    t << QStringLiteral("Quality      %1")
              .arg(QString::fromStdString(b.quality));
-    t << QStringLiteral("source       %1")
+    t << QStringLiteral("Source       %1")
              .arg(QString::fromStdString(b.source));
-    t << QStringLiteral("resolution   %1 dpi").arg(b.dpi);
-    t << QStringLiteral("screen       %1, dot %2 px")
+    t << QStringLiteral("Resolution   %1 dpi").arg(b.dpi);
+    t << QStringLiteral("Screen       %1, dot %2 px")
              .arg(QString::fromUtf8(screen::screenTypeName(b.screen)))
              .arg(b.dotSize);
     if (b.screen == screen::ScreenType::ClusteredDot)
-        t << QStringLiteral("ruling       %1 lpi at %2°")
+        t << QStringLiteral("Frequency    %1 lpi at %2°")
                  .arg(num(b.lpi, 1))
                  .arg(num(b.angleDeg, 1));
-    t << QStringLiteral("(recorded)   paper %1 x %2 mm, margin %3 mm, gamma %4")
+    t << QStringLiteral("Paper %1 × %2 mm · Margin %3 mm · Gamma %4")
              .arg(num(b.paperW, 1))
              .arg(num(b.paperH, 1))
              .arg(num(b.hardwareMargin, 2))
@@ -2115,11 +2058,9 @@ void CalibrationWindow::refreshDecide() {
     cutoffCheck_->setEnabled(haveCutoff);
     cutoffCheck_->setText(
         haveCutoff
-            ? QStringLiteral("Also set the highlight cutoff to %1 (the "
-                             "measured ink onset).")
+            ? QStringLiteral("Set highlight cutoff to %1")
                   .arg(num(fit_.recommendedCutoff, 3))
-            : QStringLiteral("No highlight cutoff is recommended: ink onset "
-                             "was not detected."));
+            : QStringLiteral("No highlight cutoff recommended"));
     if (!haveCutoff) cutoffCheck_->setChecked(false);
     if (saveApplyBtn_) saveApplyBtn_->setEnabled(fitOk_);
 }
@@ -2188,8 +2129,7 @@ void CalibrationWindow::acceptAndSave() {
 
 void CalibrationWindow::revertToPrevious() {
     if (profile_.lutPrevious.size() != screen::kTransferSize) {
-        say(QStringLiteral("This profile has no previous transfer to revert "
-                           "to."));
+        say(QStringLiteral("No previous correction is available."));
         return;
     }
     // A straight swap in memory. The rounds are untouched, so the next
@@ -2198,15 +2138,14 @@ void CalibrationWindow::revertToPrevious() {
     std::swap(profile_.transfer.lut, profile_.lutPrevious);
     fit_.lut = profile_.transfer.lut;
     emit transferApplied(profile_.transfer.lut, 0.0f, foundPath_);
-    say(QStringLiteral("Reverted to the previously approved transfer."));
+    say(QStringLiteral("Previous correction restored."));
 }
 
 void CalibrationWindow::resetToUncorrected() {
     // Clears without touching disk: the file, and every raw round in it, is
     // still there to be re-applied or re-derived.
     emit transferCleared();
-    say(QStringLiteral("Printing uncorrected. Nothing was written to disk — "
-                       "the profile on disk is unchanged."));
+    say(QStringLiteral("Calibration disabled for this session. The saved profile is unchanged."));
     goTo(Setup);
 }
 
