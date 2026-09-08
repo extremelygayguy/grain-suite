@@ -1,0 +1,185 @@
+#include <QApplication>
+#include <QFile>
+#include <QDir>
+#include <QCheckBox>
+#include <QDialog>
+#include <QLineEdit>
+#include <QMessageBox>
+#include <QMouseEvent>
+#include <QSettings>
+#include <QSlider>
+#include <QTemporaryDir>
+#include <QTimer>
+#include <QUndoStack>
+#include <iostream>
+#include <stdexcept>
+
+#include "gui/file_safety.h"
+#include "gui/main_window.h"
+
+namespace grain {
+struct MainWindowTestAccess {
+    static nlohmann::json state(const MainWindow& w) { return w.stackJson(); }
+    static void add(MainWindow& w) { w.addLayer("stochastic"); }
+    static void remove(MainWindow& w) { w.removeLayer(); }
+    static void reorder(MainWindow& w) { w.flow_->reorderRequested(0, 1); }
+    static void duplicate(MainWindow& w) { w.flow_->duplicateRequested(0, true); }
+    static void toggle(MainWindow& w) { w.flow_->enableToggled(0); }
+    static void exportImage(MainWindow& w) { w.exportImage(); }
+    static void base(MainWindow& w, double value) {
+        w.baseJson_["gamma"] = value;
+        w.rebuildStack();
+    }
+    static QSlider* slider(MainWindow& w) { return w.editorHost_->findChild<QSlider*>(); }
+};
+}
+
+namespace {
+void check(bool ok, const char* message) {
+    if (!ok) throw std::runtime_error(message);
+}
+QByteArray read(const QString& path) {
+    QFile file(path);
+    check(file.open(QIODevice::ReadOnly), "open saved file");
+    return file.readAll();
+}
+template<class F> void mustFail(F fn, const char* message) {
+    bool failed = false;
+    try { fn(); } catch (const std::exception&) { failed = true; }
+    check(failed, message);
+}
+}
+
+int main(int argc, char** argv) {
+    QApplication app(argc, argv);
+    QTemporaryDir dir;
+    if (!dir.isValid()) return 1;
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir.path());
+    app.setOrganizationName("GrainUiTests");
+    app.setApplicationName("EditingSafety");
+    using namespace grain;
+    using Access = MainWindowTestAccess;
+    try {
+        const QString preset = dir.filePath("look.json");
+        saveFileAtomically(preset, "original");
+        saveFileAtomically(preset, "replacement");
+        check(read(preset) == "replacement", "atomic save replaces complete file");
+        mustFail([&] { saveFileAtomically(dir.filePath("missing/look.json"), "data"); },
+                 "save must report an inaccessible destination");
+        mustFail([&] { saveFileAtomically(dir.path(), "data"); },
+                 "save must reject a directory");
+
+        for (const QString& suffix : {"png", "PNG", "tif", "TIF", "tiff", "TiFf"}) {
+            const QString output = dir.filePath("photo.v2." + suffix);
+            const QString plate = grainPlatePath(output);
+            check(plate == dir.filePath("photo.v2_plate." + suffix), "plate naming preserves extension and dots");
+            saveFileAtomically(output, "previous image");
+            saveFileAtomically(plate, "previous plate");
+            QString abandoned;
+            {
+                StagedImageExport pending(output);
+                abandoned = pending.path();
+                saveFileAtomically(abandoned, "incomplete render");
+                check(read(output) == "previous image", "render must not touch destination");
+            }
+            check(!QFile::exists(abandoned), "aborted render cleans its temporary file");
+            check(read(output) == "previous image", "aborted render preserves old output");
+            StagedImageExport image(output), grain(plate);
+            const float pixels[] = {0.2f, 0.4f, 0.6f};
+            for (auto* staged : {&image, &grain}) {
+                auto writer = openWriter(staged->path().toStdString(), 1, 1, 3, {});
+                writer->writeRows(1, pixels);
+                writer->finish();
+            }
+            image.commit();
+            check(read(plate) == "previous plate", "image commit never overwrites plate");
+            grain.commit();
+            for (const QString& path : {output, plate}) {
+                auto reader = openReader(path.toStdString());
+                float decoded[3];
+                reader->readRows(1, decoded);
+                check(std::abs(decoded[1] - 0.4f) < 0.001f, "committed image decodes correctly");
+            }
+        }
+
+        MainWindow window;
+        auto* history = window.findChild<QUndoStack*>();
+        check(history && !history->canUndo(), "initial look is not an undo action");
+        const auto initial = Access::state(window);
+        auto roundTrip = [&](auto edit) {
+            const auto before = Access::state(window);
+            edit();
+            const auto after = Access::state(window);
+            check(before != after, "edit changes look");
+            history->undo();
+            check(Access::state(window) == before, "undo restores exact settings");
+            history->redo();
+            check(Access::state(window) == after, "redo restores exact settings");
+        };
+        roundTrip([&] { Access::add(window); });
+        roundTrip([&] { Access::duplicate(window); });
+        roundTrip([&] { Access::reorder(window); });
+        roundTrip([&] { Access::toggle(window); });
+        roundTrip([&] { Access::remove(window); });
+        roundTrip([&] { Access::base(window, 1.25); });
+        saveFileAtomically(preset, QByteArray::fromStdString(initial.dump()));
+        roundTrip([&] { check(window.loadPresetPath(preset), "load valid preset"); });
+
+        // Drive the actual slider callback through many values in one mouse
+        // gesture: one Undo must return all the way to the original value.
+        const auto beforeDrag = Access::state(window);
+        const int count = history->count();
+        QMouseEvent press(QEvent::MouseButtonPress, QPointF(1, 1), QPointF(1, 1),
+                          Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(&window, &press);
+        auto* slider = Access::slider(window);
+        check(slider, "layer has a slider");
+        const int value = slider->value();
+        for (int i = 1; i <= 6; ++i) slider->setValue(value + i);
+        QMouseEvent release(QEvent::MouseButtonRelease, QPointF(1, 1), QPointF(1, 1),
+                            Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(&window, &release);
+        check(history->count() == count + 1, "one drag is one undo command");
+        const auto afterDrag = Access::state(window);
+        history->undo();
+        check(Access::state(window) == beforeDrag, "undo whole slider gesture");
+        history->redo();
+        check(Access::state(window) == afterDrag, "redo whole slider gesture");
+        history->undo();
+        Access::base(window, 1.4);
+        check(!history->canRedo(), "a new edit discards the redo branch");
+        while (history->canUndo()) history->undo();
+        check(Access::state(window) == initial, "full history returns to initial look");
+
+        // Exercise the real export dialog with ONLY the plate already on
+        // disk. Cancelling its overwrite prompt must leave both files alone.
+        check(window.openImagePath(dir.filePath("photo.v2.PNG")), "open source for export dialog");
+        const QString exportPath = dir.filePath("new-output.PNG");
+        const QString existingPlate = grainPlatePath(exportPath);
+        saveFileAtomically(existingPlate, "keep this plate");
+        bool askedAboutPlate = false;
+        QTimer::singleShot(0, [&] {
+            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            check(dialog, "export dialog opens");
+            dialog->findChild<QLineEdit*>("exportPath")->setText(exportPath);
+            dialog->findChild<QCheckBox*>("exportGrainPlate")->setChecked(true);
+            QTimer::singleShot(0, [&] {
+                auto* question = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+                check(question, "existing plate triggers overwrite confirmation");
+                askedAboutPlate = question->text().contains(existingPlate);
+                question->done(QMessageBox::No);
+            });
+            dialog->accept();
+        });
+        Access::exportImage(window);
+        check(askedAboutPlate, "confirmation names the actual plate destination");
+        check(read(existingPlate) == "keep this plate" && !QFile::exists(exportPath),
+              "declining plate overwrite changes neither destination");
+        std::cout << "Grain editing history, gesture grouping, preset replacement and atomic file safety passed.\n";
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+    return 0;
+}

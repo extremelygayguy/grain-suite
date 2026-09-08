@@ -7,6 +7,10 @@
 #include <QLineEdit>
 #include <QPushButton>
 #include <QDir>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QHeaderView>
+#include <QTableWidget>
 #include <QDesktopServices>
 #include <QDoubleSpinBox>
 #include <QDragEnterEvent>
@@ -63,6 +67,7 @@
 #include "screen/plane_writer.h"
 #include "screen/transfer.h"
 #include "tile/marks.h"
+#include "tile/layout_optimizer.h"
 #include "tile/sheet_raster.h"
 #include "tilegui/calibration_window.h"
 #include "tilegui/poster_viewport.h"
@@ -74,6 +79,41 @@ namespace grain {
 namespace {
 
 using nlohmann::json;
+
+class LayoutPreview : public QWidget {
+public:
+    explicit LayoutPreview(const QImage& image) : image_(image) {
+        setMinimumSize(280, 260);
+    }
+    void setLayout(const tile::PosterLayout& layout) {
+        layout_ = layout;
+        update();
+    }
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.fillRect(rect(), QColor("#161616"));
+        if (layout_.planeW <= 0 || layout_.planeH <= 0) return;
+        const QRectF bounds = QRectF(rect()).adjusted(16, 16, -16, -16);
+        const double scale = std::min(bounds.width() / layout_.planeW,
+                                      bounds.height() / layout_.planeH);
+        const QPointF origin(bounds.center().x() - layout_.planeW * scale / 2,
+                              bounds.center().y() - layout_.planeH * scale / 2);
+        const auto map = [&](const tile::Rect64& r) {
+            return QRectF(origin.x() + r.x * scale, origin.y() + r.y * scale,
+                           r.w * scale, r.h * scale);
+        };
+        p.fillRect(QRectF(origin, QSizeF(layout_.planeW * scale,
+                                          layout_.planeH * scale)), Qt::white);
+        p.setRenderHint(QPainter::SmoothPixmapTransform);
+        p.drawImage(map(layout_.artRect), image_);
+        p.setPen(QPen(grain::accent(), 1));
+        for (const auto& sheet : layout_.sheets) p.drawRect(map(sheet.plane));
+    }
+private:
+    QImage image_;
+    tile::PosterLayout layout_;
+};
 
 // QScrollArea does not propagate its content's minimum width to a splitter.
 // With horizontal scrolling disabled it can therefore hide the right edge
@@ -674,6 +714,17 @@ TileWindow::TileWindow() {
     calApply_ =
         QSettings().value(QStringLiteral("cal/apply"), true).toBool();
     autoBindProfile();
+    optimizeAct_ = new QAction(QStringLiteral("Optimize layout"), this);
+    optimizeAct_->setEnabled(false);
+    optimizeAct_->setToolTip(QStringLiteral(
+        "Find a better fit using up to the current sheet count, without shrinking or cropping the image."));
+    connect(optimizeAct_, &QAction::triggered, this,
+            [this] { optimizeLayout(false); });
+    compareLayoutsAct_ = new QAction(QStringLiteral("Compare layouts…"), this);
+    compareLayoutsAct_->setEnabled(false);
+    connect(compareLayoutsAct_, &QAction::triggered, this,
+            [this] { optimizeLayout(true); });
+
     controlScroll_ = new ControlScrollArea;
     controlScroll_->setWidget(buildControls());
     controlScroll_->setWidgetResizable(true);
@@ -691,46 +742,42 @@ TileWindow::TileWindow() {
     split->setSizes({300, 980});
     setCentralWidget(split);
 
-    // --- toolbar ---
-    auto* tb = addToolBar(QStringLiteral("Main"));
-    tb->setMovable(false);
-    tb->addAction(QStringLiteral("Open Images…"), this,
-                  &TileWindow::openImages);
-    tb->addSeparator();
-    auto* liveAct = tb->addAction(QStringLiteral("Auto-update preview"));
+    // Actions are shared between menus and toolbar so each shortcut has
+    // one owner and enabled/check states remain consistent.
+    auto* openAct = new QAction(QStringLiteral("Open images…"), this);
+    openAct->setShortcut(QKeySequence::Open);
+    connect(openAct, &QAction::triggered, this, &TileWindow::openImages);
+    auto* liveAct = new QAction(QStringLiteral("Auto-update preview"), this);
     liveAct->setCheckable(true);
     liveAct->setChecked(true);
     liveAct->setShortcut(Qt::Key_Space);
-    liveAct->setToolTip(
-        QStringLiteral("Update the preview after each change (Space)."));
+    liveAct->setToolTip(QStringLiteral("Update the preview after each change (Space)."));
     connect(liveAct, &QAction::toggled, this, [this](bool on) {
         autoPreflight_ = on;
-        if (on)
-            renderDebounce_->start();
-        else
-            updatePreview();
+        if (on) renderDebounce_->start();
+        else updatePreview();
     });
-    tb->addAction(QStringLiteral("Update preview"),
-                  QKeySequence(QStringLiteral("Ctrl+R")), this,
-                  &TileWindow::renderPreflight);
-    tb->addAction(QStringLiteral("Export PDF…"),
-                  QKeySequence(QStringLiteral("Ctrl+E")), this,
-                  &TileWindow::exportPdf);
-    tb->addAction(QStringLiteral("Export All…"), this,
-                  &TileWindow::exportAllPdfs);
-    tb->addSeparator();
-    tb->addAction(QStringLiteral("Print…"),
-                  QKeySequence(QStringLiteral("Ctrl+P")), this,
-                  &TileWindow::printPoster);
-    // Calibration is an OUTPUT-PATH action, so it sits with Print behind its
-    // own separator rather than among the render/export group. Ctrl+P is
-    // printPoster's and Ctrl+K is free.
-    tb->addSeparator();
-    tb->addAction(QStringLiteral("Calibrate printer…"),
-                  QKeySequence(QStringLiteral("Ctrl+K")), this,
-                  &TileWindow::openCalibration)
-        ->setToolTip(QStringLiteral(
-            "Create a printer calibration by matching printed patches on screen."));
+    auto* refreshAct = new QAction(QStringLiteral("Update preview"), this);
+    refreshAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+R")));
+    connect(refreshAct, &QAction::triggered, this, &TileWindow::renderPreflight);
+    auto* exportAct = new QAction(QStringLiteral("Export PDF…"), this);
+    exportAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+E")));
+    connect(exportAct, &QAction::triggered, this, &TileWindow::exportPdf);
+    auto* exportAllAct = new QAction(QStringLiteral("Export all PDFs…"), this);
+    exportAllAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+E")));
+    connect(exportAllAct, &QAction::triggered, this, &TileWindow::exportAllPdfs);
+    auto* printAct = new QAction(QStringLiteral("Print…"), this);
+    printAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+P")));
+    connect(printAct, &QAction::triggered, this, &TileWindow::printPoster);
+    auto* calibrateAct = new QAction(QStringLiteral("Calibrate printer…"), this);
+    calibrateAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+K")));
+    calibrateAct->setToolTip(QStringLiteral(
+        "Create a printer calibration by matching printed patches on screen."));
+    connect(calibrateAct, &QAction::triggered, this, &TileWindow::openCalibration);
+
+    auto* tb = addToolBar(QStringLiteral("Main"));
+    tb->setMovable(false);
+    tb->addAction(openAct);
     tb->addSeparator();
     tb->addWidget(new QLabel(QStringLiteral(" Zoom: ")));
     zoomBox_ = new QComboBox;
@@ -741,45 +788,56 @@ TileWindow::TileWindow() {
         viewport_->setZoom(zooms[i]);
     });
     tb->addWidget(zoomBox_);
+    auto* previewButton = new QToolButton;
+    previewButton->setText(QStringLiteral("Preview"));
+    previewButton->setPopupMode(QToolButton::InstantPopup);
+    auto* previewMenu = new QMenu(previewButton);
+    previewMenu->addAction(liveAct);
+    previewMenu->addAction(refreshAct);
+    previewButton->setMenu(previewMenu);
+    tb->addWidget(previewButton);
+    auto* spacer = new QWidget;
+    spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    tb->addWidget(spacer);
+    auto* exportButton = new QToolButton;
+    exportButton->setDefaultAction(exportAct);
+    exportButton->setPopupMode(QToolButton::MenuButtonPopup);
+    auto* exportMenu = new QMenu(exportButton);
+    exportMenu->addAction(exportAllAct);
+    exportButton->setMenu(exportMenu);
+    tb->addWidget(exportButton);
+    tb->addAction(printAct);
 
-    // --- menus ---
     auto* fileMenu = menuBar()->addMenu(QStringLiteral("File"));
-    fileMenu->addAction(QStringLiteral("Open Images…"), QKeySequence::Open,
-                        this, &TileWindow::openImages);
-    fileMenu->addSeparator();
-    fileMenu->addAction(QStringLiteral("Load Layout Preset…"), this,
-                        &TileWindow::loadLayoutPreset);
-    fileMenu->addAction(QStringLiteral("Save Layout Preset…"),
-                        QKeySequence::Save, this,
-                        &TileWindow::saveLayoutPreset);
-    fileMenu->addSeparator();
-    fileMenu->addAction(QStringLiteral("Export PDF…"),
-                        QKeySequence(QStringLiteral("Ctrl+E")), this,
-                        &TileWindow::exportPdf);
-    fileMenu->addAction(QStringLiteral("Export All PDFs…"),
-                        QKeySequence(QStringLiteral("Ctrl+Shift+E")), this,
-                        &TileWindow::exportAllPdfs);
-
     auto* editMenu = menuBar()->addMenu(QStringLiteral("Edit"));
+    auto* layoutMenu = menuBar()->addMenu(QStringLiteral("Layout"));
+    auto* viewMenu = menuBar()->addMenu(QStringLiteral("View"));
+    auto* calMenu = menuBar()->addMenu(QStringLiteral("Printer"));
+    auto* settingsMenu = menuBar()->addMenu(QStringLiteral("Settings"));
+    fileMenu->addAction(openAct);
+    fileMenu->addSeparator();
+    fileMenu->addAction(exportAct);
+    fileMenu->addAction(exportAllAct);
+    fileMenu->addSeparator();
+    fileMenu->addAction(printAct);
+
     editMenu->addAction(QStringLiteral("Undo"), QKeySequence::Undo, this,
                         &TileWindow::undo);
     editMenu->addAction(QStringLiteral("Redo"), QKeySequence::Redo, this,
                         &TileWindow::redo);
 
-    auto* batchMenu = menuBar()->addMenu(QStringLiteral("Batch"));
-    batchMenu->addAction(
-        QStringLiteral("Apply Current Settings to All Images"), this,
-        &TileWindow::applySettingsToAll);
-    batchMenu->addAction(QStringLiteral("Export All PDFs…"), this,
-                         &TileWindow::exportAllPdfs);
+    layoutMenu->addAction(optimizeAct_);
+    layoutMenu->addAction(compareLayoutsAct_);
+    layoutMenu->addSeparator();
+    layoutMenu->addAction(QStringLiteral("Load layout preset…"), this,
+                           &TileWindow::loadLayoutPreset);
+    layoutMenu->addAction(QStringLiteral("Save layout preset…"), QKeySequence::Save,
+                           this, &TileWindow::saveLayoutPreset);
+    layoutMenu->addSeparator();
+    layoutMenu->addAction(QStringLiteral("Apply settings to all images"), this,
+                           &TileWindow::applySettingsToAll);
 
-    // A top-level menu of its own, NOT a Settings submenu: Qt merges Settings
-    // into the macOS application menu, which would bury the one control that
-    // switches a measured correction off.
-    auto* calMenu = menuBar()->addMenu(QStringLiteral("Calibrate"));
-    calMenu->addAction(QStringLiteral("Calibrate printer…"),
-                       QKeySequence(QStringLiteral("Ctrl+K")), this,
-                       &TileWindow::openCalibration);
+    calMenu->addAction(calibrateAct);
     calMenu->addAction(QStringLiteral("Load Printer Profile…"), this, [this] {
         const QString dir = QString::fromStdString(screen::userProfileDir());
         const QString path = QFileDialog::getOpenFileName(
@@ -836,7 +894,9 @@ TileWindow::TileWindow() {
         specChanged();  // the LUT is a render input: re-preflight
     });
 
-    auto* viewMenu = menuBar()->addMenu(QStringLiteral("View"));
+    viewMenu->addAction(liveAct);
+    viewMenu->addAction(refreshAct);
+    viewMenu->addSeparator();
     viewMenu->addAction(QStringLiteral("Zoom to 100%"),
                         QKeySequence(QStringLiteral("Ctrl+1")), this, [this] {
                             viewport_->setZoom(1.0);
@@ -890,7 +950,6 @@ TileWindow::TileWindow() {
         }
     });
 
-    auto* settingsMenu = menuBar()->addMenu(QStringLiteral("Settings"));
     auto* openAfter =
         settingsMenu->addAction(QStringLiteral("Open PDF after export"));
     openAfter->setCheckable(true);
@@ -1175,6 +1234,13 @@ QWidget* TileWindow::buildControls() {
     }
     modeStack_->setCurrentIndex(static_cast<int>(spec_.mode));
     posterForm->addRow(modeStack_);
+    auto* optimizeButton = new QToolButton;
+    optimizeButton->setDefaultAction(optimizeAct_);
+    optimizeButton->setPopupMode(QToolButton::MenuButtonPopup);
+    auto* optimizeMenu = new QMenu(optimizeButton);
+    optimizeMenu->addAction(compareLayoutsAct_);
+    optimizeButton->setMenu(optimizeMenu);
+    posterForm->addRow(optimizeButton);
     connect(modeBox, &QComboBox::activated, this, [this](int i) {
         spec_.mode = i == 0   ? tile::SizeMode::Grid
                      : i == 1 ? tile::SizeMode::Size
@@ -2010,6 +2076,8 @@ void TileWindow::resetToEmpty() {
     bits_.reset();
     gray8_.reset();
     layoutValid_ = false;
+    optimizeAct_->setEnabled(false);
+    compareLayoutsAct_->setEnabled(false);
     paramRev_ = 1;
     resultRev_ = 0;
     docTabs_->setVisible(false);
@@ -2022,6 +2090,105 @@ void TileWindow::resetToEmpty() {
 }
 
 // ---------------------------------------------------------------- actions
+
+void TileWindow::optimizeLayout(bool compare) {
+    if (!layoutValid_ || exporting_) return;
+    const auto options = tile::optimizeLayouts(spec_, srcW_, srcH_);
+    if (options.empty()) return;
+    int selected = 0;
+    const int oldPages = static_cast<int>(lo_.sheets.size());
+    if (compare) {
+        QDialog dialog(this);
+        dialog.setWindowTitle(QStringLiteral("Compare layouts"));
+        dialog.resize(940, 520);
+        auto* root = new QVBoxLayout(&dialog);
+        auto* note = new QLabel(QStringLiteral(
+            "Up to %1 sheets. The image won’t shrink. Margins and overlap stay the same.").arg(oldPages));
+        note->setWordWrap(true);
+        root->addWidget(note);
+        auto* content = new QHBoxLayout;
+        auto* table = new QTableWidget(static_cast<int>(options.size()), 5);
+        table->setHorizontalHeaderLabels({QStringLiteral("Layout"), QStringLiteral("Sheets"),
+            QStringLiteral("Paper"), QStringLiteral("Image size"), QStringLiteral("Paper use")});
+        table->setSelectionBehavior(QAbstractItemView::SelectRows);
+        table->setSelectionMode(QAbstractItemView::SingleSelection);
+        table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        table->verticalHeader()->hide();
+        table->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+        table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+        table->setMinimumWidth(520);
+        table->setToolTip(QStringLiteral("Paper use is image area divided by the total area of all sheets."));
+        for (int i = 0; i < static_cast<int>(options.size()); ++i) {
+            const auto& option = options[static_cast<size_t>(i)];
+            QString label = QStringLiteral("%1 × %2").arg(option.layout.cols).arg(option.layout.rows);
+            if (option.current) label += QStringLiteral(" · Current");
+            if (i == 0) label += QStringLiteral(" · Best use");
+            const QStringList cells{label, QString::number(option.layout.sheets.size()),
+                option.spec.sheet.landscape ? QStringLiteral("Landscape") : QStringLiteral("Portrait"),
+                option.imageScale < 1.005 ? QStringLiteral("Same size")
+                    : QStringLiteral("+%1%").arg((option.imageScale - 1) * 100, 0, 'f', 0),
+                QStringLiteral("%1%").arg(option.paperUse * 100, 0, 'f', 1)};
+            for (int c = 0; c < cells.size(); ++c)
+                table->setItem(i, c, new QTableWidgetItem(cells[c]));
+        }
+        content->addWidget(table, 3);
+        auto* previewColumn = new QVBoxLayout;
+        auto* preview = new LayoutPreview(thumb_);
+        auto* dimensions = new QLabel;
+        dimensions->setWordWrap(true);
+        previewColumn->addWidget(preview, 1);
+        previewColumn->addWidget(dimensions);
+        content->addLayout(previewColumn, 2);
+        root->addLayout(content, 1);
+        const auto showOption = [&](int row) {
+            if (row < 0) return;
+            const auto& option = options[static_cast<size_t>(row)];
+            preview->setLayout(option.layout);
+            const Unit unit = static_cast<Unit>(unit_);
+            const auto length = [unit](double mm) {
+                if (unit == Unit::InchFraction) {
+                    FractionSpinBox formatter;
+                    return formatter.textFromValue(mmToUnit(mm, unit));
+                }
+                return QString::number(mmToUnit(mm, unit), 'f', unitDecimals(unit));
+            };
+            dimensions->setText(QStringLiteral("Image: %1 × %2%3\nGrid: %4 across × %5 down")
+                .arg(length(option.layout.artWmm), length(option.layout.artHmm), unitSuffix(unit))
+                .arg(option.layout.cols).arg(option.layout.rows));
+        };
+        connect(table, &QTableWidget::currentCellChanged, &dialog,
+                [showOption](int row, int, int, int) { showOption(row); });
+        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        buttons->button(QDialogButtonBox::Ok)->setText(QStringLiteral("Apply layout"));
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        root->addWidget(buttons);
+        table->selectRow(0);
+        showOption(0);
+        if (dialog.exec() != QDialog::Accepted) return;
+        selected = table->currentRow();
+        if (selected < 0) return;
+    }
+    const auto& chosen = options[static_cast<size_t>(selected)];
+    if (chosen.current) {
+        statusBar()->showMessage(selected == 0
+            ? QStringLiteral("Current layout already makes the best paper use without shrinking the image.")
+            : QStringLiteral("Current layout kept."), 7000);
+        return;
+    }
+    // Keep this discrete action separate from any pending slider edit.
+    undoTimer_->stop();
+    commitUndoState();
+    spec_ = chosen.spec;
+    rebuildControls();
+    specChanged();
+    undoTimer_->stop();
+    commitUndoState();
+    viewport_->fitAndCenter();
+    zoomBox_->setCurrentIndex(0);
+    statusBar()->showMessage(QStringLiteral("%1 → %2 sheets · %3% paper use · Undo to restore")
+        .arg(oldPages).arg(chosen.layout.sheets.size()).arg(chosen.paperUse * 100, 0, 'f', 1), 8000);
+}
 
 void TileWindow::openImages() {
     const QStringList paths = QFileDialog::getOpenFileNames(
@@ -2249,7 +2416,7 @@ bool TileWindow::loadLayoutPresetFile(const QString& path) {
     rebuildControls();
     specChanged();
     statusBar()->showMessage(
-        QStringLiteral("Loaded layout preset %1 — Batch menu applies it to "
+        QStringLiteral("Loaded layout preset %1 — Layout menu applies it to "
                        "all images")
             .arg(QFileInfo(path).fileName()),
         6000);
@@ -2284,6 +2451,7 @@ void TileWindow::applySnapshot(const Snapshot& s) {
     gs_ = s.gs;
     tone_ = s.tone;
     grayMode_ = s.grayMode;
+    autoBindProfile();
     rebuildControls();         // reflect restored values in every widget
     ++paramRev_;
     resolveLayout();
@@ -2415,6 +2583,8 @@ void TileWindow::updateLayoutStatus() {
 }
 
 void TileWindow::resolveLayout() {
+    optimizeAct_->setEnabled(false);
+    compareLayoutsAct_->setEnabled(false);
     if (srcW_ <= 0) {
         layoutValid_ = false;
         return;
@@ -2424,6 +2594,8 @@ void TileWindow::resolveLayout() {
         const int64_t oldH = layoutValid_ ? lo_.planeH : -1;
         lo_ = tile::solveLayout(spec_, srcW_, srcH_);
         layoutValid_ = true;
+        optimizeAct_->setEnabled(true);
+        compareLayoutsAct_->setEnabled(true);
         updateLayoutStatus();
         viewport_->setLayout(lo_);
         viewport_->setMargins(tile::mmToPx(spec_.marginLeft, spec_.dpi),

@@ -1,4 +1,11 @@
 #include <QApplication>
+#include <QAction>
+#include <QFile>
+#include <QDialog>
+#include <QLabel>
+#include <QStatusBar>
+#include <QTimer>
+#include <QTableWidget>
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QEvent>
@@ -7,6 +14,7 @@
 #include <QSplitter>
 #include <QTemporaryDir>
 #include <iostream>
+#include <map>
 
 #include "gui/panel_stack.h"
 #include "gui/style_kit.h"
@@ -80,6 +88,65 @@ int main(int argc, char** argv) {
             check(unit, win.width());
         }
     }
+    // Menu and toolbar entries must share actions, especially shortcuts.
+    std::map<QString, QAction*> shortcuts;
+    QAction *optimize = nullptr, *compare = nullptr, *undo = nullptr, *redo = nullptr;
+    for (QAction* action : win.findChildren<QAction*>()) {
+        if (action->text() == "Auto-update preview") action->setChecked(false);
+        if (action->text() == "Optimize layout") optimize = action;
+        if (action->text() == "Compare layouts…") compare = action;
+        if (action->text() == "Undo") undo = action;
+        if (action->text() == "Redo") redo = action;
+        if (action->shortcut().isEmpty()) continue;
+        const auto key = action->shortcut().toString();
+        if (!shortcuts.emplace(key, action).second) {
+            std::cerr << "Duplicate shortcut: " << key.toStdString() << '\n';
+            ++failures;
+        }
+    }
+    if (!optimize || !compare || !undo || !redo || optimize->isEnabled()) return 1;
+    QImage fixture(120, 80, QImage::Format_RGB32);
+    fixture.fill(Qt::gray);
+    const QString imagePath = settings.path() + "/image.png";
+    if (!fixture.save(imagePath) || !win.openImagePath(imagePath)) return 1;
+    QFile preset(settings.path() + "/layout.json");
+    if (!preset.open(QIODevice::WriteOnly)) return 1;
+    preset.write(R"({"tileStudioLayout":1,"sheet":{},"poster":{"gridCols":1,"gridRows":6},"color":{},"tone":{"levels":{},"curve":[[0,0],[1,1]]},"screen":{}})");
+    preset.close();
+    if (!win.loadLayoutPresetFile(preset.fileName())) return 1;
+    settle();
+    const auto summary = [&] {
+        for (QLabel* label : win.statusBar()->findChildren<QLabel*>())
+            if (label->text().contains(" dpi")) return label->text();
+        return QString();
+    };
+    const QString original = summary();
+    bool sawComparison = false;
+    QTimer::singleShot(0, &win, [&] {
+        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        auto* table = dialog ? dialog->findChild<QTableWidget*>() : nullptr;
+        sawComparison = table && table->rowCount() > 1;
+        if (dialog) dialog->reject();
+    });
+    compare->trigger();
+    if (!sawComparison || summary() != original) {
+        std::cerr << "Compare layouts must preview alternatives without changing the job on Cancel.\n";
+        ++failures;
+    }
+    optimize->trigger();
+    settle();
+    const QString optimized = summary();
+    if (!original.startsWith("6 sheets") || !optimized.startsWith("1 sheet")) {
+        std::cerr << "Optimize did not reduce the inefficient six-sheet fixture: "
+                  << optimized.toStdString() << '\n';
+        ++failures;
+    }
+    undo->trigger();
+    settle();
+    if (summary() != original) { std::cerr << "Optimizer Undo failed.\n"; ++failures; }
+    redo->trigger();
+    settle();
+    if (summary() != optimized) { std::cerr << "Optimizer Redo failed.\n"; ++failures; }
     if (failures) return 1;
     std::cout << "LRE sidebar fits at minimum and wide splitter sizes, across all units and panel expansion.\n";
     return 0;

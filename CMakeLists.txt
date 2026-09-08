@@ -70,6 +70,7 @@ add_library(graincore STATIC
   src/io/pdf_io.cpp
   src/io/print_cups.cpp
   src/tile/layout.cpp
+  src/tile/layout_optimizer.cpp
   src/tile/marks.cpp
   src/tile/sheet_raster.cpp
   src/tile/cal_sheet.cpp
@@ -142,6 +143,8 @@ if(Qt6_FOUND)
     src/gui/app_main.cpp
     src/gui/main_window.cpp
     src/gui/main_window.h
+    src/gui/file_safety.cpp
+    src/gui/file_safety.h
     src/gui/style_kit.cpp
     src/gui/style_kit.h
     src/gui/viewport.cpp
@@ -258,7 +261,16 @@ if(TARGET LaserRasterEngine)
   set_tests_properties(lre_ui_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()
 
+if(TARGET GrainStudio)
+  get_target_property(GRAIN_UI_SOURCES GrainStudio SOURCES)
+  list(REMOVE_ITEM GRAIN_UI_SOURCES src/gui/app_main.cpp ${GRAINSTUDIO_ICON})
+  add_executable(grain_ui_tests tests/grain_ui_tests.cpp ${GRAIN_UI_SOURCES})
+  target_link_libraries(grain_ui_tests PRIVATE graincore Qt6::Widgets)
+  add_test(NAME grain_ui_tests COMMAND grain_ui_tests)
+  set_tests_properties(grain_ui_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+endif()
+
 foreach(t graingen lre make_icon make_tile_icon GrainStudio LaserRasterEngine
-          grain_tests tile_tests lre_ui_tests)
+          grain_tests tile_tests lre_ui_tests grain_ui_tests)
   grain_warnings(${t})
 endforeach()

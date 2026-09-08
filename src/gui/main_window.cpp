@@ -1,6 +1,7 @@
 #include "gui/main_window.h"
 
 #include "gui/blendif_bar.h"
+#include "gui/file_safety.h"
 
 #include <QApplication>
 #include <QCheckBox>
@@ -49,6 +50,8 @@
 #include <QToolBar>
 #include <QToolButton>
 #include <QVBoxLayout>
+#include <QUndoStack>
+#include <QUndoCommand>
 
 #include <fstream>
 #include <thread>
@@ -60,6 +63,79 @@
 #include "io/test_chart.h"
 
 namespace grain {
+
+class MainWindow::EditCommand : public QUndoCommand {
+public:
+    EditCommand(MainWindow* window, EditState before, EditState after,
+                uint64_t gesture)
+        : window_(window), before_(std::move(before)), after_(std::move(after)),
+          gesture_(gesture) {
+        setText(before_.layers.size() < after_.layers.size() ? QStringLiteral("Add layer")
+                : before_.layers.size() > after_.layers.size() ? QStringLiteral("Remove layer")
+                : before_.base != after_.base ? QStringLiteral("Base adjustments")
+                : QStringLiteral("Layer edit"));
+    }
+    void undo() override { window_->restoreEditState(before_); }
+    void redo() override {
+        // The controls already applied the initial edit. Rebuilding them
+        // inside their own valueChanged callback would delete the sender.
+        if (firstRedo_) firstRedo_ = false;
+        else window_->restoreEditState(after_);
+    }
+    int id() const override { return gesture_ ? 1 : -1; }
+    bool mergeWith(const QUndoCommand* other) override {
+        const auto* edit = dynamic_cast<const EditCommand*>(other);
+        if (!edit || !gesture_ || gesture_ != edit->gesture_) return false;
+        after_ = edit->after_;
+        return true;
+    }
+private:
+    MainWindow* window_;
+    EditState before_, after_;
+    uint64_t gesture_;
+    bool firstRedo_ = true;
+};
+
+MainWindow::EditState MainWindow::editState() const {
+    return {layers_, baseJson_, baseLookVersion_, selectedLayer_};
+}
+
+void MainWindow::restoreEditState(const EditState& state) {
+    restoringEdit_ = true;
+    activeGesture_ = 0;
+    layers_ = state.layers;
+    baseJson_ = state.base;
+    baseLookVersion_ = state.lookVersion;
+    selectedLayer_ = state.selection;
+    rebuildStack(); // also invalidates incompatible baked checkpoints
+    rebuildBaseEditor();
+    refreshLayerList(selectedLayer_);
+    lastEditState_ = editState();
+    lastEditJson_ = stackJson().dump();
+    restoringEdit_ = false;
+}
+
+void MainWindow::recordEdit() {
+    if (!undoStack_ || restoringEdit_) return;
+    const std::string current = stackJson().dump();
+    if (current == lastEditJson_) return;
+    auto next = editState();
+    undoStack_->push(new EditCommand(this, lastEditState_, next, activeGesture_));
+    lastEditState_ = std::move(next);
+    lastEditJson_ = current;
+}
+
+bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
+    auto* widget = qobject_cast<QWidget*>(watched);
+    if (widget && (widget == this || isAncestorOf(widget))) {
+        if (event->type() == QEvent::MouseButtonPress && !activeGesture_)
+            activeGesture_ = ++nextGesture_;
+        else if (event->type() == QEvent::MouseButtonRelease ||
+                 event->type() == QEvent::WindowDeactivate)
+            activeGesture_ = 0;
+    }
+    return QMainWindow::eventFilter(watched, event);
+}
 
 namespace {
 
@@ -365,6 +441,7 @@ MainWindow::MainWindow() {
     flowLay->addWidget(flow_);
     connect(flow_, &FlowDiagram::layerSelected, this, [this](int idx) {
         selectedLayer_ = idx;
+        lastEditState_.selection = idx;
         rebuildEditor();
     });
     connect(flow_, &FlowDiagram::reorderRequested, this,
@@ -678,9 +755,23 @@ MainWindow::MainWindow() {
     });
 
     addLayer("filmGrain"); // start with one layer so controls are visible
+    undoStack_ = new QUndoStack(this);
+    undoStack_->setUndoLimit(200);
+    lastEditState_ = editState();
+    lastEditJson_ = stackJson().dump();
+    auto* editMenu = new QMenu(QStringLiteral("Edit"), this);
+    menuBar()->insertMenu(viewMenu->menuAction(), editMenu);
+    auto* undo = undoStack_->createUndoAction(this, QStringLiteral("Undo"));
+    undo->setShortcuts(QKeySequence::Undo);
+    editMenu->addAction(undo);
+    auto* redo = undoStack_->createRedoAction(this, QStringLiteral("Redo"));
+    redo->setShortcuts(QKeySequence::Redo);
+    editMenu->addAction(redo);
+    qApp->installEventFilter(this);
 }
 
 MainWindow::~MainWindow() {
+    qApp->removeEventFilter(this);
     renderGen_.fetch_add(1);
     while (busyThreads_.load() > 0)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -716,6 +807,10 @@ bool MainWindow::openImagePath(const QString& path) {
         return false;
     }
     doc_ = std::move(doc);
+    // A new source begins a new editing session, retaining its current look.
+    if (undoStack_) undoStack_->clear();
+    lastEditState_ = editState();
+    lastEditJson_ = stackJson().dump();
     discardLock({});
     const ImageInfo& info = doc_->info();
     statusInfo_->setText(QStringLiteral("%1 — %2 × %3 · %4 channel(s) · %5-bit%6")
@@ -1154,6 +1249,7 @@ void MainWindow::toggleLockAt(int layerIndex) {
 void MainWindow::rebuildStack() {
     try {
         stack_ = std::make_shared<GrainStack>(loadStackFromJson(stackJson().dump()));
+        recordEdit();
         if (lockedLayer_ >= 0) {
             if (lockedLayer_ >= static_cast<int>(layers_.size()) ||
                 prefixDumpFor(lockedLayer_) != lockedPrefixJson_)
@@ -1265,9 +1361,13 @@ void MainWindow::savePreset() {
         QDir::current().filePath(QStringLiteral("presets/my_preset.json")),
         QStringLiteral("Grain presets (*.json)"));
     if (path.isEmpty()) return;
-    std::ofstream f(path.toStdString());
-    f << stackJson().dump(2) << "\n";
-    statusBar()->showMessage(QStringLiteral("Preset saved"), 3000);
+    try {
+        saveFileAtomically(path, QByteArray::fromStdString(stackJson().dump(2) + "\n"));
+        statusBar()->showMessage(QStringLiteral("Preset saved"), 3000);
+    } catch (const std::exception& e) {
+        QMessageBox::warning(this, QStringLiteral("Save Preset failed"),
+                             QString::fromUtf8(e.what()));
+    }
 }
 
 void MainWindow::addLayer(const std::string& type) {
@@ -2435,7 +2535,7 @@ void MainWindow::rebuildBaseEditor() {
     // fresh each rebuild in whichever column it currently belongs to.
     outputHist_ = new HistogramPanel;
     homeOf(QStringLiteral("output"))
-        ->addPanel(QStringLiteral("output"), QStringLiteral("OUTPUT"),
+        ->addPanel(QStringLiteral("output"), QStringLiteral("BASE OUTPUT"),
                    outputHist_);
 
     if (doc_ &&
@@ -3040,6 +3140,7 @@ void MainWindow::exportImage() {
         "fingerprint · {dim} pixel size"));
     auto* pathEdit =
         new QLineEdit(uniquePath(defaultDir, pattern, QStringLiteral("tif")));
+    pathEdit->setObjectName(QStringLiteral("exportPath"));
     pathEdit->setMinimumWidth(380);
     auto* browse = new QPushButton(QStringLiteral("Browse…"));
     connect(browse, &QPushButton::clicked, &dlg, [&dlg, pathEdit] {
@@ -3077,6 +3178,7 @@ void MainWindow::exportImage() {
     auto* comp = new QComboBox;
     comp->addItems({QStringLiteral("zip"), QStringLiteral("lzw"), QStringLiteral("none")});
     auto* plate = new QCheckBox(QStringLiteral("Also export grain plate"));
+    plate->setObjectName(QStringLiteral("exportGrainPlate"));
     auto* openAfter = new QCheckBox(
         QStringLiteral("Open in default app when done"));
     openAfter->setChecked(
@@ -3113,6 +3215,35 @@ void MainWindow::exportImage() {
     QString path = pathEdit->text().trimmed();
     if (path.isEmpty()) return;
     if (QFileInfo(path).suffix().isEmpty()) path += QStringLiteral(".tif");
+    const QString suffix = QFileInfo(path).suffix().toLower();
+    if (suffix != QStringLiteral("tif") && suffix != QStringLiteral("tiff") &&
+        suffix != QStringLiteral("png")) {
+        QMessageBox::warning(this, QStringLiteral("Export"),
+                             QStringLiteral("Choose a TIFF or PNG filename."));
+        return;
+    }
+    const bool wantPlate = plate->isChecked();
+    const QString platePath = grainPlatePath(path);
+    QStringList destinations{path};
+    if (wantPlate) destinations << platePath;
+    QStringList existing;
+    for (const QString& destination : destinations) {
+        const QFileInfo target(destination);
+        if (target.isDir() || (!target.canonicalFilePath().isEmpty() &&
+            target.canonicalFilePath() == QFileInfo(doc_->path()).canonicalFilePath())) {
+            QMessageBox::warning(this, QStringLiteral("Export"),
+                QStringLiteral("Choose an output file separate from the source image:\n%1")
+                    .arg(destination));
+            return;
+        }
+        if (target.exists()) existing << QDir::toNativeSeparators(target.absoluteFilePath());
+    }
+    if (!existing.isEmpty() &&
+        QMessageBox::question(this, QStringLiteral("Export"),
+            QStringLiteral("Overwrite these existing files?\n\n%1")
+                .arg(existing.join(QLatin1Char('\n'))),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+        return;
     QSettings().setValue(QStringLiteral("lastExportDir"),
                          QFileInfo(path).absolutePath());
     QSettings().setValue(QStringLiteral("exportNamePattern"),
@@ -3127,12 +3258,6 @@ void MainWindow::exportImage() {
     QSettings().setValue(QStringLiteral("exportGrayGamma"),
                          graySpace->currentIndex());
     const bool openWhenDone = openAfter->isChecked();
-    if (QFileInfo::exists(path) &&
-        QMessageBox::question(this, QStringLiteral("Export"),
-                              QStringLiteral("%1 already exists. Overwrite?")
-                                  .arg(QFileInfo(path).fileName())) !=
-            QMessageBox::Yes)
-        return;
 
     WriterOptions wopt;
     wopt.bitDepth = depth->currentIndex() == 0 ? 16 : 8;
@@ -3142,7 +3267,6 @@ void MainWindow::exportImage() {
     wopt.grayscale = colour->currentIndex() == 1;
     const double kGrayGammas[] = {2.2, 1.8, 1.0};
     wopt.grayGamma = kGrayGammas[std::clamp(graySpace->currentIndex(), 0, 2)];
-    bool wantPlate = plate->isChecked();
 
     exporting_.store(true);
     progress_->setVisible(true);
@@ -3151,15 +3275,17 @@ void MainWindow::exportImage() {
 
     auto stack = renderStack();
     auto doc = renderDoc(); // a locked bake exports without re-rendering it
+    auto plateStack = stack_; // grain plates always represent the whole look
     busyThreads_.fetch_add(1);
-    std::thread([this, doc, stack, path, wopt, wantPlate, openWhenDone] {
+    std::thread([this, doc, stack, plateStack, path, platePath, wopt, wantPlate, openWhenDone] {
         QString err;
         try {
             // Re-stream from disk through the out-of-core pipeline: exports
             // of any size run in bounded memory regardless of the preview.
             auto reader = openReader(doc->path().toStdString());
             const ImageInfo& info = reader->info();
-            auto writer = openWriter(path.toStdString(), info.width,
+            StagedImageExport stagedImage(path);
+            auto writer = openWriter(stagedImage.path().toStdString(), info.width,
                                      info.height, info.channels, wopt);
             ColorManager cm(info.icc, info.channels);
             PipelineOptions opt;
@@ -3171,17 +3297,21 @@ void MainWindow::exportImage() {
             };
             applyGrain(*reader, *writer, *stack, cm, opt);
             writer->finish();
+            writer.reset();
+            std::unique_ptr<StagedImageExport> stagedPlate;
             if (wantPlate) {
                 WriterOptions popt = wopt;
                 popt.icc.clear();
-                QString platePath = path;
-                platePath.replace(QRegularExpression(QStringLiteral("\\.(tif|tiff|png)$")),
-                                  QStringLiteral("_plate.\\1"));
-                auto pw = openWriter(platePath.toStdString(), info.width,
+                stagedPlate = std::make_unique<StagedImageExport>(platePath);
+                auto pw = openWriter(stagedPlate->path().toStdString(), info.width,
                                      info.height, 3, popt);
-                renderGrainPlate(info.width, info.height, *pw, *stack, opt);
+                renderGrainPlate(info.width, info.height, *pw, *plateStack, opt);
                 pw->finish();
             }
+            // Neither destination changes if rendering either image fails.
+            // Each commit is atomic; two files cannot commit as one transaction.
+            stagedImage.commit();
+            if (stagedPlate) stagedPlate->commit();
         } catch (const std::exception& e) {
             err = QString::fromUtf8(e.what());
         }

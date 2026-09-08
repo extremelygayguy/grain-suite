@@ -31,6 +31,7 @@
 #include "screen/transfer.h"
 #include "tile/cal_sheet.h"
 #include "tile/layout.h"
+#include "tile/layout_optimizer.h"
 #include "tile/marks.h"
 #include "tile/sheet_raster.h"
 
@@ -68,6 +69,86 @@ PosterSpec basicSpec() {
     s.overlap = 10;
     s.dpi = 600;
     return s;
+}
+
+void testLayoutOptimizer() {
+    PosterSpec spec = basicSpec();
+    spec.gridCols = 1;
+    spec.gridRows = 6;
+    const auto before = solveLayout(spec, 6000, 4000);
+    const auto options = optimizeLayouts(spec, 6000, 4000);
+    CHECK(!options.empty());
+    if (options.empty()) return;
+    CHECK(options.front().layout.sheets.size() < before.sheets.size());
+    CHECK(options.front().layout.artRect.w >= before.artRect.w);
+    CHECK(options.front().layout.artRect.h >= before.artRect.h);
+    // Applying Optimize twice must leave the same best arrangement.
+    const auto again = optimizeLayouts(options.front().spec, 6000, 4000);
+    CHECK(again.front().current);
+
+    // Every offered alternative preserves image size and all print controls.
+    for (double ratio : {0.1, 0.5, 1.0, 1.5, 4.0, 10.0}) {
+        for (int count : {1, 4, 6, 7, 20}) {
+            PosterSpec s = basicSpec();
+            s.gridCols = count;
+            s.gridRows = 1;
+            s.marginLeft = 5;
+            s.marginRight = 12;
+            s.marginTop = 9;
+            s.marginBottom = 7;
+            s.order = SheetOrder::Serpentine;
+            const int64_t w = static_cast<int64_t>(1000 * ratio);
+            const auto original = solveLayout(s, w, 1000);
+            const auto ranked = optimizeLayouts(s, w, 1000);
+            CHECK(!ranked.empty());
+            int current = 0;
+            double previousUse = 2;
+            for (const auto& option : ranked) {
+                current += option.current ? 1 : 0;
+                CHECK(option.layout.sheets.size() <= original.sheets.size());
+                CHECK(option.layout.artRect.w >= original.artRect.w);
+                CHECK(option.layout.artRect.h >= original.artRect.h);
+                CHECK(option.paperUse <= previousUse + 0.000001);
+                CHECK(option.paperUse > 0 && option.paperUse <= 1);
+                CHECK(option.spec.marginLeft == s.marginLeft);
+                CHECK(option.spec.marginRight == s.marginRight);
+                CHECK(option.spec.marginTop == s.marginTop);
+                CHECK(option.spec.marginBottom == s.marginBottom);
+                CHECK(option.spec.overlap == s.overlap);
+                CHECK(option.spec.dpi == s.dpi);
+                CHECK(option.spec.order == s.order);
+                CHECK(option.spec.sheet.paperW == s.sheet.paperW);
+                CHECK(option.spec.sheet.paperH == s.sheet.paperH);
+                CHECK(option.spec.sheet.hardwareMargin == s.sheet.hardwareMargin);
+                previousUse = option.paperUse;
+            }
+            CHECK(current == 1);
+        }
+    }
+    // Physical-size and source-scale jobs retain their exact size settings.
+    for (SizeMode mode : {SizeMode::Size, SizeMode::Scale}) {
+        PosterSpec s = basicSpec();
+        s.mode = mode;
+        s.targetW = 280;
+        s.targetH = 190;
+        s.scale = 2;
+        const int64_t w = mode == SizeMode::Size ? 2800 : 3000;
+        const int64_t h = mode == SizeMode::Size ? 1900 : 2000;
+        const auto original = solveLayout(s, w, h);
+        const auto ranked = optimizeLayouts(s, w, h);
+        CHECK(ranked.front().layout.sheets.size() < original.sheets.size());
+        for (const auto& option : ranked) {
+            CHECK(option.spec.mode == mode);
+            CHECK(option.spec.targetW == s.targetW && option.spec.targetH == s.targetH);
+            CHECK(option.spec.scale == s.scale);
+            CHECK(option.layout.artRect.w == original.artRect.w);
+            CHECK(option.layout.artRect.h == original.artRect.h);
+        }
+    }
+    bool rejected = false;
+    try { optimizeLayouts(spec, 0, 100); }
+    catch (const std::runtime_error&) { rejected = true; }
+    CHECK(rejected);
 }
 
 void testLayoutCoverage() {
@@ -3411,6 +3492,7 @@ void testEndToEndSyntheticPrinter() {
 } // namespace
 
 int main() {
+    testLayoutOptimizer();
     testLayoutCoverage();
     testLayoutModes();
     testOrdering();

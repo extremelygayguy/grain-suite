@@ -93,6 +93,20 @@ open build/GrainStudio.app            # or pass an image:
 - **Menus & shortcuts**: File → Open Recent (last 10 files); View → Zoom
   to 100% (⌘1), Zoom to Fit & Center (⌘0), Zoom to 200% (⌘2); Open ⌘O,
   Export ⌘E, Save Preset ⌘S, Space toggles preview.
+- **Editing history**: Edit → Undo (⌘Z) / Redo (⇧⌘Z) restores layer
+  additions, deletion, duplication, order, parameters, routing, seeds, base
+  adjustments, and preset loading. A slider or curve drag is one undo step.
+  History holds up to 200 steps for the current image; opening another image
+  starts fresh history with the current look. History is in memory only.
+- **Saving safely**: presets are written atomically and failed writes report
+  an error. Image and optional grain-plate exports render to temporary files
+  first, then each destination is replaced atomically. Both existing output
+  paths are included in the overwrite prompt, and exporting over the source
+  image is rejected. Temporary staging requires additional free disk space;
+  the two final file replacements are separate transactions.
+- **Base Output histogram**: measures the base point adjustments before
+  grain, effect layers, and neighbourhood effects; it is not a final-render
+  histogram.
 - **Routing & Signal Flow**: every layer has an *Input* switch. "original
   image" = parallel tap — the layer renders from the source and its result
   sums into the chain (stacking two stipples this way sums their inks; a

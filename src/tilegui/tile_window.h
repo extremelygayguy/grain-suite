@@ -24,6 +24,7 @@
 #include "tilegui/print_settings_form.h"
 
 class QComboBox;
+class QAction;
 class QCheckBox;
 class QDoubleSpinBox;
 class QFormLayout;
@@ -154,6 +155,9 @@ private:
     void applySettingsToAll();
     void saveLayoutPreset();
     void loadLayoutPreset();
+    void optimizeLayout(bool compare);
+    QAction* optimizeAct_ = nullptr;
+    QAction* compareLayoutsAct_ = nullptr;
 
     // --- output / print settings (app-wide, NOT per-image) ---
     // These persist across image switches and successive prints, so the

@@ -26,6 +26,7 @@ class QProgressBar;
 class QScrollArea;
 class QTimer;
 class QVBoxLayout;
+class QUndoStack;
 
 namespace grain {
 
@@ -54,6 +55,7 @@ private:
 public:
 
 protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
     void dragEnterEvent(QDragEnterEvent* e) override;
     void dropEvent(QDropEvent* e) override;
 
@@ -61,6 +63,7 @@ private:
     // The GUI's source of truth is preset-shaped JSON per layer; the engine
     // stack is rebuilt from it on every change, so save/load presets and the
     // CLI behave identically.
+    friend struct MainWindowTestAccess;
     struct UiLayer {
         std::string type;
         nlohmann::json params;
@@ -80,6 +83,23 @@ private:
                    blendIfUnder[2] == 1 && blendIfUnder[3] == 1;
         }
     };
+
+    struct EditState {
+        std::vector<UiLayer> layers;
+        nlohmann::json base;
+        int lookVersion = 2;
+        int selection = -1;
+    };
+    class EditCommand;
+    EditState editState() const;
+    void restoreEditState(const EditState& state);
+    void recordEdit();
+    QUndoStack* undoStack_ = nullptr;
+    EditState lastEditState_;
+    std::string lastEditJson_;
+    bool restoringEdit_ = false;
+    uint64_t nextGesture_ = 0;
+    uint64_t activeGesture_ = 0;
 
     void openImage();
     void loadPreset();
