@@ -43,6 +43,8 @@ add_library(graincore STATIC
   src/core/curve.cpp
   src/core/base_adjust.cpp
   src/core/stack.cpp
+  src/core/parameter_spec.cpp
+  src/core/numeric_edit.cpp
   src/core/pipeline.cpp
   src/io/tiff_io.cpp
   src/io/png_io.cpp

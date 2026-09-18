@@ -1,6 +1,7 @@
 // Engine correctness tests. The headline test is tile invariance: rendering
 // with different tile sizes must produce bit-identical output, which proves
 // the out-of-core pipeline is seam-free by construction.
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -12,6 +13,8 @@
 #include "core/blend.h"
 #include "core/color.h"
 #include "core/curve.h"
+#include "core/numeric_edit.h"
+#include "core/parameter_spec.h"
 #include "core/pipeline.h"
 #include "core/rng.h"
 #include "core/stack.h"
@@ -781,6 +784,165 @@ void testBlurPrecision() {
     CHECK(std::abs(r11 - r19) > 1e-3f); // not both truncated to the same L=2
 }
 
+void testParameterSpecTable() {
+    // Independent inventory of every scalar control the editors expose (the
+    // sliderRow sites of MainWindow::rebuildEditor/rebuildBaseEditor plus
+    // export DPI). Each must have exactly one descriptor, and there must be
+    // no undeclared extras.
+    struct K { const char* m; const char* k; const char* v; };
+    static const K kExpected[] = {
+        {"filmGrain","iso",""},{"filmGrain","grainSize",""},{"filmGrain","colorSaturation",""},{"filmGrain","amplitude",""},
+        {"stochastic","density",""},{"stochastic","discSizeMin",""},{"stochastic","discSizeMax",""},{"stochastic","colorNoiseAmount",""},{"stochastic","amplitude",""},
+        {"spectral","customExponent",""},{"spectral","freqLow",""},{"spectral","freqHigh",""},{"spectral","anisotropy",""},{"spectral","angle",""},{"spectral","amplitude",""},
+        {"crystal","grainSize",""},{"crystal","variability",""},{"crystal","layers",""},{"crystal","filling",""},{"crystal","sensitivity",""},{"crystal","amplitude",""},
+        {"pointillist","sizeMin",""},{"pointillist","sizeMax",""},{"pointillist","vertices",""},{"pointillist","angle",""},{"pointillist","angleRange",""},
+        {"pointillist","warpMin",""},{"pointillist","warpMax",""},{"pointillist","lengthMin",""},{"pointillist","lengthMax",""},{"pointillist","segments",""},
+        {"pointillist","spacingMin",""},{"pointillist","spacingMax",""},{"pointillist","phases",""},{"pointillist","jitter",""},{"pointillist","buckets",""},{"pointillist","bucketSaturation",""},
+        {"inkStipple","blurRadius",""},{"inkStipple","lift",""},{"inkStipple","noiseScale",""},{"inkStipple","noiseAmount",""},{"inkStipple","minRadius",""},
+        {"inkStipple","rippleAmount",""},{"inkStipple","rippleScale",""},{"inkStipple","sharpen",""},
+        {"voronoiStipple","spacing",""},{"voronoiStipple","hysteresis",""},{"voronoiStipple","maxRadius",""},{"voronoiStipple","iterations",""},{"voronoiStipple","samples",""},
+        {"voronoiStipple","dotScale",""},{"voronoiStipple","minRadius",""},{"voronoiStipple","jitter",""},{"voronoiStipple","gamma",""},
+        {"saltPepper","amount",""},{"saltPepper","balance",""},{"saltPepper","size",""},
+        {"blur","radius","gaussian"},{"blur","radius","bokeh"},{"blur","radius","motion"},{"blur","radius","spin"},{"blur","radius","zoom"},
+        {"blur","radius","surface"},{"blur","radius","kuwahara"},{"blur","angle","motion"},{"blur","threshold","surface"},{"blur","highlightBoost","bokeh"},
+        {"blackWhite","reds",""},{"blackWhite","yellows",""},{"blackWhite","greens",""},{"blackWhite","cyans",""},{"blackWhite","blues",""},{"blackWhite","magentas",""},
+        {"highPass","radius",""},{"highPass","amount",""},{"invert","amount",""},
+        {"hueSat","hue",""},{"hueSat","saturation",""},{"hueSat","vibrancy",""},{"hueSat","lightness",""},{"gradientMap","midPos",""},
+        {"halation","threshold",""},{"halation","radius",""},{"halation","strength",""},{"halation","tint.r",""},{"halation","tint.g",""},{"halation","tint.b",""},
+        {"layer","opacity",""},{"layer","shadows",""},{"layer","highlights",""},{"layer","channelGain.r",""},{"layer","channelGain.g",""},{"layer","channelGain.b",""},
+        {"base","gamma",""},{"base","brightness",""},{"base","contrast",""},{"base","highlights",""},{"base","shadows",""},{"base","clarity.amount",""},
+        {"base","whiteBalance.temp",""},{"base","whiteBalance.tint",""},{"base","saturation",""},{"base","vibrancy",""},
+        {"export","dpi",""},
+    };
+    const size_t nExpected = sizeof(kExpected) / sizeof(kExpected[0]);
+    CHECK(parameterSpecs().size() == nExpected);
+    for (const K& e : kExpected) {
+        const ParameterSpec* s = findParameterSpec(e.m, e.k, e.v);
+        CHECK(s != nullptr);
+        if (!s) std::printf("  missing descriptor %s.%s[%s]\n", e.m, e.k, e.v);
+    }
+    // Every descriptor is structurally valid and ids are unique.
+    std::vector<std::string> ids;
+    for (const ParameterSpec& s : parameterSpecs()) {
+        std::string why;
+        bool ok = validateParameterSpec(s, &why);
+        CHECK(ok);
+        if (!ok) std::printf("  invalid spec: %s\n", why.c_str());
+        CHECK(s.baseStepTicks >= 1);
+        CHECK(s.minTicks() <= s.defaultTicks() && s.defaultTicks() <= s.maxTicks());
+        ids.push_back(s.id());
+    }
+    std::sort(ids.begin(), ids.end());
+    CHECK(std::adjacent_find(ids.begin(), ids.end()) == ids.end());
+
+    // True counts are integer (quantum 1, base step 1); the fractional Poisson
+    // impulse-style parameters are not counts.
+    for (auto id : std::vector<std::pair<const char*, const char*>>{
+             {"crystal","layers"},{"pointillist","vertices"},{"pointillist","segments"},
+             {"pointillist","phases"},{"pointillist","buckets"},{"voronoiStipple","iterations"},
+             {"voronoiStipple","samples"},{"saltPepper","size"}}) {
+        const ParameterSpec* s = findParameterSpec(id.first, id.second);
+        CHECK(s && s->isCount() && s->quantumDecimals == 0 && s->baseStepTicks == 1);
+    }
+    const ParameterSpec* kuw = findParameterSpec("blur", "radius", "kuwahara");
+    CHECK(kuw && kuw->isCount() && kuw->min == 1 && kuw->max == 16);
+    const ParameterSpec* surf = findParameterSpec("blur", "radius", "surface");
+    CHECK(surf && !surf->isCount() && surf->min == 0.5 && surf->max == 16);
+    CHECK(findParameterSpec("gaborNoise", "impulses") == nullptr); // not in this tree
+    // Continuous controls keep their base nudge and gain one finer tick.
+    const ParameterSpec* amp = findParameterSpec("filmGrain", "amplitude");
+    CHECK(amp && amp->quantumDecimals == 3 && amp->baseStepTicks == 10);
+    const ParameterSpec* iso = findParameterSpec("filmGrain", "iso");
+    CHECK(iso && !iso->isCount() && iso->quantumDecimals == 1 && iso->baseStepTicks == 10);
+    // Deliberate quantisation is marked, not "corrected".
+    CHECK(findParameterSpec("blur", "radius", "bokeh")->quantisation ==
+          Quantisation::DeliberatelyQuantised);
+    CHECK(findParameterSpec("inkStipple", "minRadius")->quantisation ==
+          Quantisation::DeliberatelyQuantised);
+    // UI edit domain is separate from the wider engine preset domain.
+    const ParameterSpec* hr = findParameterSpec("halation", "radius");
+    CHECK(hr && hr->inEngineDomain(2500) && !hr->inUiDomain(2500));
+    // Blur radius descriptors agree with the engine's effective radius.
+    const std::pair<const char*, BlurMode> modes[] = {
+        {"gaussian", BlurMode::Gaussian}, {"bokeh", BlurMode::Bokeh},
+        {"motion", BlurMode::Motion}, {"spin", BlurMode::Spin},
+        {"zoom", BlurMode::Zoom}, {"surface", BlurMode::Surface},
+        {"kuwahara", BlurMode::Kuwahara}};
+    for (const auto& m : modes) {
+        const ParameterSpec* s = findParameterSpec("blur", "radius", m.first);
+        CHECK(s != nullptr);
+        if (!s) continue;
+        CHECK(effectiveBlurRadius(m.second, static_cast<float>(s->min)) == static_cast<float>(s->min));
+        CHECK(effectiveBlurRadius(m.second, static_cast<float>(s->max)) == static_cast<float>(s->max));
+        CHECK(effectiveBlurRadius(m.second, 1000.0f) == static_cast<float>(s->max));
+    }
+}
+
+void testNumericEdit() {
+    ParameterSpec unit{"t", "u", "", "", ParamKind::Continuous, 0, 1,
+                       std::nan(""), std::nan(""), 0.5, 3, 10, Quantisation::None};
+    ParameterSpec whole{"t", "n", "", "", ParamKind::Count, 0, 100,
+                        std::nan(""), std::nan(""), 5, 0, 1, Quantisation::None};
+    CHECK(validateParameterSpec(unit) && validateParameterSpec(whole));
+
+    // 100 Up nudges end exactly at 1, 100 Down return exactly to 0 (no
+    // accumulated binary drift: this is integer tick arithmetic).
+    int64_t t = 0;
+    for (int i = 0; i < 100; ++i) t = nudgeTicks(t, +1, false, false, unit);
+    CHECK(t == 1000 && ticksToValue(t, unit) == 1.0);
+    for (int i = 0; i < 100; ++i) t = nudgeTicks(t, -1, false, false, unit);
+    CHECK(t == 0 && ticksToValue(t, unit) == 0.0);
+    CHECK(nudgeTicks(1000, +1, false, false, unit) == 1000); // clamps
+    CHECK(nudgeTicks(0, -1, false, false, unit) == 0);
+    // Modifiers from 0.1: Shift x10, Option /10, Shift+Option cancel.
+    CHECK(nudgeTicks(100, +1, true, false, unit) == 200);  // .1 -> .2
+    CHECK(nudgeTicks(100, +1, false, true, unit) == 101);  // .1 -> .101
+    CHECK(nudgeTicks(100, +1, true, true, unit) == 110);   // .1 -> .11
+    // Grid origin is zero: an off-grid start lands on the next multiple.
+    CHECK(nudgeTicks(123, +1, false, false, unit) == 130);
+    CHECK(nudgeTicks(123, -1, false, false, unit) == 120);
+    // Integers never gain fractional values.
+    CHECK(nudgeTicks(5, +1, false, true, whole) == 6);
+    CHECK(nudgeTicks(5, +1, true, false, whole) == 10);
+    CHECK(nudgeTicks(5, -1, false, true, whole) == 4);
+
+    // Committed parsing: clamp finite out-of-range, reject junk and overflow.
+    CHECK(parseCommittedNumber("-2", unit).value() == 0);
+    CHECK(parseCommittedNumber("2", unit).value() == 1000);
+    CHECK(parseCommittedNumber("0.25", unit).value() == 250);
+    CHECK(parseCommittedNumber(" +.5 ", unit).value() == 500);
+    for (const char* bad : {"", " ", "nan", "inf", "-inf", "1x", "1e3", "--1",
+                            "1.2.3", ".", "+", "99999999999999999999999",
+                            "1,000.5", "1,5", "0x10"})
+        CHECK(!parseCommittedNumber(bad, unit).has_value());
+    // Ties round away from zero on the exact decimal text.
+    CHECK(decimalToTicks("0.0005", 3).value() == 1);
+    CHECK(decimalToTicks("-0.0005", 3).value() == -1);
+    CHECK(decimalToTicks("0.0004999", 3).value() == 0);
+    CHECK(decimalToTicks("1.5", 0).value() == 2);
+    CHECK(snapToTicks(0.0005, unit).value() == 1);
+    CHECK(snapToTicks(0.30000000000000004, unit).value() == 300); // 0.1 + 0.2
+    CHECK(!snapToTicks(std::nan(""), unit).has_value());
+    CHECK(snapToTicks(1e300, unit).value() == 1000 && snapToTicks(-1e-300 - 5, unit).value() == 0);
+    CHECK(snapToTicks(1e-300, unit).value() == 0);
+    // Locale: exactly one decimal separator is accepted, passed explicitly.
+    CHECK(decimalToTicks("1,5", 3, ',').value() == 1500);
+    CHECK(!decimalToTicks("1.5", 3, ',').has_value());
+    // Parse/format round trips are identical.
+    for (int64_t k : {int64_t(0), int64_t(1), int64_t(123), int64_t(999), int64_t(1000), int64_t(-1), int64_t(-1500)}) {
+        std::string txt = formatTicks(k, unit);
+        CHECK(decimalToTicks(txt, 3).value() == k);
+        CHECK(formatTicks(decimalToTicks(txt, 3).value(), unit) == txt);
+    }
+    CHECK(formatTicks(1, unit) == "0.001" && formatTicks(-1500, unit) == "-1.500");
+    CHECK(formatTicks(7, whole) == "7");
+    // Imported values are never re-quantised for display.
+    CHECK(!isOnGrid(0.123456, unit) && isOnGrid(0.123, unit));
+    CHECK(formatValue(0.123456, unit) == "0.123456");
+    CHECK(formatValue(0.123, unit) == "0.123");
+    CHECK(formatValue(0.5, unit) == "0.500");
+}
+
 void testBwMixer() {
     // Pure red at reds weight w -> gray = w exactly (PS decomposition).
     GrainStack stack = loadStackFromJson(R"({"grainLayers": [
@@ -1323,6 +1485,8 @@ int main() {
     testPointillistPrimaries();
     testBlurLayer();
     testBlurPrecision();
+    testParameterSpecTable();
+    testNumericEdit();
     testSaltPepper();
     testBlendIf();
     testChainedRouting();
