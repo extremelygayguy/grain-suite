@@ -45,6 +45,7 @@ add_library(graincore STATIC
   src/core/stack.cpp
   src/core/parameter_spec.cpp
   src/core/numeric_edit.cpp
+  src/core/numeric_control.cpp
   src/core/pipeline.cpp
   src/io/tiff_io.cpp
   src/io/png_io.cpp
@@ -137,6 +138,8 @@ if(Qt6_FOUND)
     src/gui/flow_diagram.h
     src/gui/blendif_bar.cpp
     src/gui/blendif_bar.h
+    src/gui/numeric_control.cpp
+    src/gui/numeric_control.h
     src/gui/image_document.cpp
     ${STUDIO_FONTS}
     ${GRAINSTUDIO_ICON}

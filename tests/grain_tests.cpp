@@ -13,6 +13,7 @@
 #include "core/blend.h"
 #include "core/color.h"
 #include "core/curve.h"
+#include "core/numeric_control.h"
 #include "core/numeric_edit.h"
 #include "core/parameter_spec.h"
 #include "core/pipeline.h"
@@ -943,6 +944,182 @@ void testNumericEdit() {
     CHECK(formatValue(0.5, unit) == "0.500");
 }
 
+void testNumericController() {
+    using NC = NumericController;
+    ParameterSpec unit{"t", "u", "", "", ParamKind::Continuous, 0, 1,
+                       std::nan(""), std::nan(""), 0.5, 3, 10, Quantisation::None};
+    ParameterSpec neg{"t", "n", "", "", ParamKind::Continuous, -1, 1,
+                      std::nan(""), std::nan(""), 0.0, 3, 10, Quantisation::None};
+    const ParameterSpec* iter = findParameterSpec("voronoiStipple", "iterations");
+    const ParameterSpec* layers = findParameterSpec("crystal", "layers");
+    CHECK(iter && layers);
+
+    // --- click/drag position -> tick mapping: exact integer arithmetic ---
+    CHECK(NC::ticksFromSliderPosition(0, 200, unit) == 0);
+    CHECK(NC::ticksFromSliderPosition(200, 200, unit) == 1000);
+    CHECK(NC::ticksFromSliderPosition(100, 200, unit) == 500);
+    CHECK(NC::ticksFromSliderPosition(1, 200, unit) == 5);
+    CHECK(NC::ticksFromSliderPosition(1, 400, unit) == 3);     // 2.5 rounds half up
+    CHECK(NC::ticksFromSliderPosition(-50, 200, unit) == 0);   // clamps
+    CHECK(NC::ticksFromSliderPosition(999, 200, unit) == 1000);
+    CHECK(NC::ticksFromSliderPosition(7, 0, unit) == 0);       // degenerate span
+    CHECK(NC::ticksFromSliderPosition(0, 200, neg) == -1000);
+    CHECK(NC::ticksFromSliderPosition(100, 200, neg) == 0);    // exact centre
+    CHECK(NC::ticksFromSliderPosition(200, 200, neg) == 1000);
+    // Every pixel position lands on a tick inside the range, monotonically,
+    // and the same input always gives the same output (no drift).
+    int64_t prev = -1;
+    for (int p = 0; p <= 173; ++p) {
+        int64_t t = NC::ticksFromSliderPosition(p, 173, unit);
+        CHECK(t >= 0 && t <= 1000 && t >= prev);
+        CHECK(t == NC::ticksFromSliderPosition(p, 173, unit));
+        prev = t;
+    }
+    CHECK(prev == 1000);
+    // Counts map onto integers only.
+    for (int p = 0; p <= 97; ++p) {
+        int64_t t = NC::ticksFromSliderPosition(p, 97, *iter);
+        CHECK(t >= 0 && t <= 12);
+    }
+
+    // --- live vs commit lifecycle ---
+    {
+        NC c(unit, 0.25);
+        CHECK(!c.liveToTicks(300)); // no gesture: ignored
+        CHECK(c.value() == 0.25);
+        c.beginGesture();
+        int live = 0;
+        for (int64_t t = 260; t <= 700; t += 4) live += c.liveToTicks(t) ? 1 : 0;
+        CHECK(live == 111); // one live update per changed tick
+        auto committed = c.endGesture();
+        CHECK(committed.has_value() && *committed == 0.7); // exactly one commit
+        CHECK(!c.endGesture().has_value());                 // not again
+        CHECK(!c.gestureActive());
+        // Press + release with no change: nothing to commit.
+        c.beginGesture();
+        CHECK(!c.endGesture().has_value());
+        // A drag that returns to where it began commits nothing.
+        c.beginGesture();
+        c.liveToTicks(900);
+        c.liveToTicks(700);
+        CHECK(!c.endGesture().has_value());
+        // Live values clamp at the exact UI bounds.
+        c.beginGesture();
+        c.liveToTicks(99999);
+        CHECK(c.value() == 1.0);
+        c.liveToTicks(-99999);
+        CHECK(c.value() == 0.0);
+        CHECK(c.endGesture().value() == 0.0);
+    }
+
+    // --- imported off-grid value: shown unchanged, snapped only on edit ---
+    {
+        NC c(unit, 0.123456);
+        CHECK(c.value() == 0.123456 && c.text() == "0.123456");
+        CHECK(c.sliderPosition() == 123);
+        c.beginGesture(); // grabbing the handle without moving...
+        CHECK(!c.endGesture().has_value());
+        CHECK(c.value() == 0.123456); // ...does not quantise
+        NC::Result r;
+        CHECK(c.commitText("0.123456", '.', &r) == NC::TextOutcome::Unchanged); // Enter on unedited text
+        CHECK(c.value() == 0.123456);
+        CHECK(c.commitText("0.123", '.', &r) == NC::TextOutcome::Committed);    // a real edit snaps
+        CHECK(r.changed && c.value() == 0.123 && c.text() == "0.123");
+        // Nudging an off-grid value never skips a step.
+        NC up(unit, 0.123456), down(unit, 0.123456), near(unit, 0.1296);
+        CHECK(up.nudge(+1, false, false).value == 0.13);
+        CHECK(down.nudge(-1, false, false).value == 0.12);
+        CHECK(near.nudge(+1, false, false).value == 0.13); // 0.1296 -> 0.130, not 0.140
+        // programmatic set is exact and silent
+        NC s(unit, 0.5);
+        s.setValueSilently(0.123456);
+        CHECK(s.value() == 0.123456 && s.text() == "0.123456");
+        // An imported value beyond the UI range is shown as-is until edited.
+        NC out(unit, 7.5);
+        CHECK(out.value() == 7.5 && out.text() == "7.5");
+        CHECK(out.nudge(-1, false, false).value == 0.99); // brought inside on edit
+    }
+
+    // --- all modifier combinations on an on-grid value ---
+    {
+        auto from = [&](bool shift, bool option, int dir) {
+            NC c(unit, 0.1);
+            return c.nudge(dir, shift, option).value;
+        };
+        CHECK(from(false, false, +1) == 0.11);
+        CHECK(from(true, false, +1) == 0.2);   // Shift x10
+        CHECK(from(false, true, +1) == 0.101); // Option /10
+        CHECK(from(true, true, +1) == 0.11);   // both cancel
+        CHECK(from(false, false, -1) == 0.09);
+        CHECK(from(true, false, -1) == 0.0);
+        CHECK(from(false, true, -1) == 0.099);
+        CHECK(from(true, true, -1) == 0.09);
+    }
+
+    // --- counts never gain fractional values, Option included ---
+    {
+        NC c(*iter, 8);
+        CHECK(c.nudge(+1, false, true).value == 9);   // Option: no fraction
+        CHECK(c.nudge(+1, true, false).value == 10);  // Shift: next multiple of 10
+        CHECK(c.nudge(+1, true, false).value == 12);  // then clamps at the max
+        CHECK(c.nudge(-1, true, true).value == 11);   // Shift+Option cancel: step 1
+        NC d(*layers, 6);
+        CHECK(d.nudge(-1, false, true).value == 5);
+        for (int i = 0; i < 40; ++i) {
+            double v = d.nudge(i % 2 ? -1 : +1, i % 3 == 0, i % 5 == 0).value;
+            CHECK(v == std::floor(v) && v >= 1 && v <= 12);
+        }
+        NC::Result r;
+        CHECK(c.commitText("7.6", '.', &r) == NC::TextOutcome::Committed);
+        CHECK(r.value == std::floor(r.value)); // rounded to an integer, never fractional
+    }
+
+    // --- exact boundary clamping through every path ---
+    {
+        NC c(unit, 1.0);
+        CHECK(!c.nudge(+1, false, false).changed && c.value() == 1.0);
+        CHECK(!c.nudge(+1, true, false).changed && c.value() == 1.0);
+        NC lo(unit, 0.0);
+        CHECK(!lo.nudge(-1, true, false).changed && lo.value() == 0.0);
+        NC::Result r;
+        NC t(unit, 0.5);
+        CHECK(t.commitText("2", '.', &r) == NC::TextOutcome::Committed && t.value() == 1.0);
+        CHECK(t.commitText("-5", '.', &r) == NC::TextOutcome::Committed && t.value() == 0.0);
+        NC n(neg, 0.5);
+        CHECK(n.commitText("-3", '.', &r) == NC::TextOutcome::Committed && n.value() == -1.0);
+        CHECK(NC(unit, 0.999).nudge(+1, true, false).value == 1.0);
+        // 100 Up nudges from 0 land exactly on 1.
+        NC a(unit, 0.0);
+        for (int i = 0; i < 100; ++i) a.nudge(+1, false, false);
+        CHECK(a.value() == 1.0);
+    }
+
+    // --- text entry: reject junk, keep the old value ---
+    {
+        NC c(unit, 0.4);
+        NC::Result r;
+        for (const char* bad : {"", " ", "nan", "NaN", "inf", "-inf", "abc", "1x",
+                                "1e3", "1,000.5", "0x10", "99999999999999999999999"}) {
+            CHECK(c.commitText(bad, '.', &r) == NC::TextOutcome::Rejected);
+            CHECK(c.value() == 0.4);
+        }
+        CHECK(c.commitText("0,25", ',', &r) == NC::TextOutcome::Committed && c.value() == 0.25);
+        CHECK(c.commitText("0.25", ',', &r) == NC::TextOutcome::Rejected); // wrong separator
+        CHECK(c.commitText("0.3", '.', &r) == NC::TextOutcome::Committed && c.value() == 0.3);
+    }
+
+    // --- reset ---
+    {
+        NC c(unit, 0.9);
+        CHECK(c.reset().changed && c.value() == 0.5);
+        CHECK(!c.reset().changed); // already at the default
+        NC odd(unit, 0.123456);
+        CHECK(odd.reset().value == 0.5);
+        NC bad(unit, std::nan(""));
+        CHECK(bad.value() == 0.5); // non-finite falls back to the default
+    }
+}
+
 void testBwMixer() {
     // Pure red at reds weight w -> gray = w exactly (PS decomposition).
     GrainStack stack = loadStackFromJson(R"({"grainLayers": [
@@ -1487,6 +1664,7 @@ int main() {
     testBlurPrecision();
     testParameterSpecTable();
     testNumericEdit();
+    testNumericController();
     testSaltPepper();
     testBlendIf();
     testChainedRouting();
