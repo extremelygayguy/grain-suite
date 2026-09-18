@@ -5,6 +5,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <regex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -14,6 +17,7 @@
 #include "core/color.h"
 #include "core/curve.h"
 #include "core/numeric_control.h"
+#include "core/param_json.h"
 #include "core/numeric_edit.h"
 #include "core/parameter_spec.h"
 #include "core/pipeline.h"
@@ -21,6 +25,7 @@
 #include "core/stack.h"
 #include "grain/adjust_layers.h"
 #include "grain/blur_layer.h"
+#include "grain/film_grain.h"
 #include "grain/high_pass.h"
 #include "grain/voronoi_stipple.h"
 #include "gpu/voronoi_gpu.h"
@@ -1120,6 +1125,112 @@ void testNumericController() {
     }
 }
 
+// Source text of a repo file (path relative to the source root).
+std::string readSourceFile(const char* rel) {
+    std::ifstream f(std::string(GRAIN_SOURCE_DIR) + "/" + rel, std::ios::binary);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+// Text of the balanced call starting at src[open] == '('.
+std::string balancedCall(const std::string& src, size_t open) {
+    int depth = 0;
+    for (size_t i = open; i < src.size(); ++i) {
+        if (src[i] == '(') ++depth;
+        else if (src[i] == ')' && --depth == 0) return src.substr(open, i - open + 1);
+    }
+    return {};
+}
+
+void testNumericControlMigration() {
+    const std::string src = readSourceFile("src/gui/main_window.cpp");
+    CHECK(!src.empty());
+
+    // Every addNumeric(label, "model", "key"[, "variant"...]) call site.
+    struct Call { std::string model, key, variant, text; };
+    std::vector<Call> calls;
+    const std::regex head(R"re(^\(\s*QStringLiteral\("[^"]*"\)\s*,\s*"(\w+)"\s*,\s*"([\w.]+)"(?:\s*,\s*"(\w*)")?)re");
+    for (size_t pos = 0; (pos = src.find("addNumeric(", pos)) != std::string::npos; pos += 11) {
+        std::string text = balancedCall(src, pos + 10);
+        std::smatch m;
+        if (!std::regex_search(text, m, head)) continue; // the lambda definition itself
+        calls.push_back({m[1], m[2], m[3].matched ? std::string(m[3]) : std::string(), text});
+    }
+    CHECK(!calls.empty());
+
+    // Every call names a real descriptor, and passes NO literal
+    // min/max/decimals/default (all of that comes from the ParameterSpec).
+    for (const Call& c : calls) {
+        CHECK(findParameterSpec(c.model, c.key, c.variant) != nullptr);
+        std::string bare = std::regex_replace(c.text, std::regex("\"[^\"]*\""), "\"\"");
+        CHECK(!std::regex_search(bare, std::regex("[0-9]")));
+    }
+
+    // Task 41: filmGrain, spectral and crystal - each scalar exactly once.
+    struct K { const char* m; const char* k; };
+    static const K kTask41[] = {
+        {"filmGrain","iso"},{"filmGrain","grainSize"},{"filmGrain","colorSaturation"},{"filmGrain","amplitude"},
+        {"spectral","customExponent"},{"spectral","freqLow"},{"spectral","freqHigh"},
+        {"spectral","anisotropy"},{"spectral","angle"},{"spectral","amplitude"},
+        {"crystal","grainSize"},{"crystal","variability"},{"crystal","layers"},
+        {"crystal","filling"},{"crystal","sensitivity"},{"crystal","amplitude"},
+    };
+    for (const K& e : kTask41) {
+        int n = 0;
+        for (const Call& c : calls) n += (c.model == e.m && c.key == e.k) ? 1 : 0;
+        CHECK(n == 1);
+        if (n != 1) std::printf("  %s.%s migrated %d times\n", e.m, e.k, n);
+    }
+    // No sliderRow remains in the filmGrain or spectral/crystal branches.
+    auto segment = [&](const char* from, const char* to) {
+        size_t a = src.find(from), b = src.find(to, a);
+        return (a == std::string::npos || b == std::string::npos) ? std::string() : src.substr(a, b - a);
+    };
+    std::string film = segment("if (l.type == \"filmGrain\") {", "} else if (l.type == \"stochastic\") {");
+    std::string spCr = segment("} else if (l.type == \"spectral\") {", "} else if (l.type == \"pointillist\") {");
+    CHECK(!film.empty() && !spCr.empty());
+    CHECK(film.find("sliderRow(") == std::string::npos);
+    CHECK(spCr.find("sliderRow(") == std::string::npos);
+    // Commit-only: the migrated controls never connect valueLive to a rebuild.
+    CHECK(src.find("valueLive") == std::string::npos);
+    CHECK(src.find("&NumericControl::valueCommitted") != std::string::npos);
+    CHECK(src.find("parameterJsonValue(spec, v)") != std::string::npos);
+
+    // Counts serialise as JSON integers, continuous values as numbers.
+    const ParameterSpec* layers = findParameterSpec("crystal", "layers");
+    const ParameterSpec* size = findParameterSpec("crystal", "grainSize");
+    CHECK(layers && layers->isCount() && size && !size->isCount());
+    nlohmann::json j;
+    j["layers"] = parameterJsonValue(*layers, 6.0);
+    j["grainSize"] = parameterJsonValue(*size, 1.6);
+    CHECK(j["layers"].is_number_integer() && j["layers"].get<int>() == 6);
+    CHECK(j["grainSize"].is_number_float() && j["grainSize"].get<double>() == 1.6);
+    CHECK(j.dump() == R"({"grainSize":1.6,"layers":6})");
+    CHECK(loadStackFromJson(R"({"grainLayers":[{"type":"crystal","parameters":)" +
+                            j.dump() + "}]}").layers.size() == 1);
+
+    // Stock-dependent defaults: every stock's grainSize / colorSaturation /
+    // amplitude, as a decimal, is a valid on-grid default for its descriptor.
+    CHECK(floatAsDecimal(2.2f) == 2.2 && floatAsDecimal(1.55f) == 1.55 && floatAsDecimal(0.0f) == 0.0);
+    for (const char* stock : {"custom", "kodakPortra400", "kodakPortra800", "kodakGold200",
+                              "fujiSuperia400", "ilfordHp5", "kodakTriX"}) {
+        FilmGrainParams d;
+        d.stockProfile = stock;
+        FilmGrain::applyStockProfile(d);
+        const std::pair<const char*, float> vals[] = {{"grainSize", d.grainSizeUm},
+                                                      {"colorSaturation", d.colorSaturation},
+                                                      {"amplitude", d.amplitude}};
+        for (const auto& v : vals) {
+            ParameterSpec s = *findParameterSpec("filmGrain", v.first);
+            s.def = floatAsDecimal(v.second);
+            std::string why;
+            CHECK(validateParameterSpec(s, &why));
+            if (!why.empty()) std::printf("  %s %s: %s\n", stock, v.first, why.c_str());
+        }
+    }
+}
+
 void testBwMixer() {
     // Pure red at reds weight w -> gray = w exactly (PS decomposition).
     GrainStack stack = loadStackFromJson(R"({"grainLayers": [
@@ -1665,6 +1776,7 @@ int main() {
     testParameterSpecTable();
     testNumericEdit();
     testNumericController();
+    testNumericControlMigration();
     testSaltPepper();
     testBlendIf();
     testChainedRouting();

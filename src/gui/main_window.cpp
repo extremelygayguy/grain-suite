@@ -1,11 +1,14 @@
 #include "gui/main_window.h"
 
 #include "gui/blendif_bar.h"
+#include "core/param_json.h"
+#include "gui/numeric_control.h"
 
 #include <QApplication>
 #include <QCheckBox>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 
 #include <QActionGroup>
 #include <QColorDialog>
@@ -1067,6 +1070,31 @@ void MainWindow::rebuildEditor() {
         };
     };
 
+    // Descriptor-driven numeric row. The control is built from the model's
+    // ParameterSpec (range, precision, step, reset value), shows the exact
+    // stored value (the effective default when the key is absent - never
+    // pre-rounded or clamped), and writes only when an edit is COMMITTED.
+    // `effectiveDefault` overrides the descriptor default for controls whose
+    // neutral value depends on other state (a film stock).
+    auto addNumeric = [this, &l, form](const QString& label, const char* model,
+                                       const char* key, const char* variant = "",
+                                       std::optional<double> effectiveDefault = std::nullopt) {
+        const ParameterSpec* found = findParameterSpec(model, key, variant);
+        if (!found) {
+            qWarning("no ParameterSpec for %s.%s[%s]", model, key, variant);
+            return;
+        }
+        ParameterSpec spec = *found;
+        if (effectiveDefault) spec.def = *effectiveDefault;
+        auto* control = new NumericControl(spec, pval(l.params, key, spec.def));
+        connect(control, &NumericControl::valueCommitted, this,
+                [this, &l, key, spec](double v) {
+                    l.params[key] = parameterJsonValue(spec, v);
+                    rebuildStack();
+                });
+        form->addRow(label, control);
+    };
+
     if (l.type == "filmGrain") {
         // Resolve current profile defaults so unset params display correctly.
         FilmGrainParams defs;
@@ -1088,18 +1116,15 @@ void MainWindow::rebuildEditor() {
                                        [this] { rebuildEditor(); });
                 });
         form->addRow(QStringLiteral("Stock"), stock);
-        form->addRow(QStringLiteral("ISO"),
-                     sliderRow(50, 6400, 0, pval(l.params, "iso", 400), 400, set("iso")));
-        form->addRow(QStringLiteral("Grain size (µm)"),
-                     sliderRow(0.5, 50, 1, pval(l.params, "grainSize", defs.grainSizeUm), defs.grainSizeUm,
-                               set("grainSize")));
-        form->addRow(QStringLiteral("Color saturation"),
-                     sliderRow(0, 1, 2,
-                               pval(l.params, "colorSaturation", defs.colorSaturation), defs.colorSaturation,
-                               set("colorSaturation")));
-        form->addRow(QStringLiteral("Amplitude"),
-                     sliderRow(0, 3, 2, pval(l.params, "amplitude", defs.amplitude), defs.amplitude,
-                               set("amplitude")));
+        addNumeric(QStringLiteral("ISO"), "filmGrain", "iso");
+        // Grain size / saturation / amplitude are stock-dependent: the shown
+        // default and the Reset target are the selected stock's values.
+        addNumeric(QStringLiteral("Grain size (µm)"), "filmGrain", "grainSize", "",
+                   floatAsDecimal(defs.grainSizeUm));
+        addNumeric(QStringLiteral("Color saturation"), "filmGrain", "colorSaturation", "",
+                   floatAsDecimal(defs.colorSaturation));
+        addNumeric(QStringLiteral("Amplitude"), "filmGrain", "amplitude", "",
+                   floatAsDecimal(defs.amplitude));
     } else if (l.type == "stochastic") {
         form->addRow(QStringLiteral("Density"),
                      sliderRow(0.01, 0.95, 2, pval(l.params, "density", 0.4), 0.4,
@@ -1133,20 +1158,11 @@ void MainWindow::rebuildEditor() {
                     rebuildStack();
                 });
         form->addRow(QStringLiteral("Spectrum"), spec);
-        form->addRow(QStringLiteral("Custom exponent"),
-                     sliderRow(-3, 3, 1, pval(l.params, "customExponent", 0), 0,
-                               set("customExponent")));
-        form->addRow(QStringLiteral("Freq low (cy/px)"),
-                     sliderRow(0, 0.5, 3, pval(l.params, "freqLow", 0.05), 0.05,
-                               set("freqLow")));
-        form->addRow(QStringLiteral("Freq high (cy/px)"),
-                     sliderRow(0, 0.5, 3, pval(l.params, "freqHigh", 0.5), 0.5,
-                               set("freqHigh")));
-        form->addRow(QStringLiteral("Anisotropy"),
-                     sliderRow(0, 1, 2, pval(l.params, "anisotropy", 0), 0,
-                               set("anisotropy")));
-        form->addRow(QStringLiteral("Angle (°)"),
-                     sliderRow(0, 180, 0, pval(l.params, "angle", 0), 0, set("angle")));
+        addNumeric(QStringLiteral("Custom exponent"), "spectral", "customExponent");
+        addNumeric(QStringLiteral("Freq low (cy/px)"), "spectral", "freqLow");
+        addNumeric(QStringLiteral("Freq high (cy/px)"), "spectral", "freqHigh");
+        addNumeric(QStringLiteral("Anisotropy"), "spectral", "anisotropy");
+        addNumeric(QStringLiteral("Angle (°)"), "spectral", "angle");
         auto* toneMod = new QCheckBox;
         toneMod->setChecked(l.params.value("amplitudeModulation", false));
         connect(toneMod, &QCheckBox::toggled, this, [this, &l](bool on) {
@@ -1154,29 +1170,14 @@ void MainWindow::rebuildEditor() {
             rebuildStack();
         });
         form->addRow(QStringLiteral("Tone-modulated"), toneMod);
-        form->addRow(QStringLiteral("Amplitude"),
-                     sliderRow(0, 3, 2, pval(l.params, "amplitude", 1), 1, set("amplitude")));
+        addNumeric(QStringLiteral("Amplitude"), "spectral", "amplitude");
     } else if (l.type == "crystal") {
-        form->addRow(QStringLiteral("Crystal size (px)"),
-                     sliderRow(0.5, 12, 1, pval(l.params, "grainSize", 1.6), 1.6,
-                               set("grainSize")));
-        form->addRow(QStringLiteral("Size variability"),
-                     sliderRow(0, 0.8, 2, pval(l.params, "variability", 0.25), 0.25,
-                               set("variability")));
-        form->addRow(QStringLiteral("Emulsion layers"),
-                     sliderRow(1, 12, 0, pval(l.params, "layers", 6), 6,
-                               [this, &l](double v) {
-                                   l.params["layers"] = static_cast<int>(v);
-                                   rebuildStack();
-                               }));
-        form->addRow(QStringLiteral("Filling"),
-                     sliderRow(0.05, 0.9, 2, pval(l.params, "filling", 0.5), 0.5,
-                               set("filling")));
-        form->addRow(QStringLiteral("Sensitivity (EV)"),
-                     sliderRow(-3, 3, 1, pval(l.params, "sensitivity", 0), 0,
-                               set("sensitivity")));
-        form->addRow(QStringLiteral("Amplitude"),
-                     sliderRow(0, 3, 2, pval(l.params, "amplitude", 1), 1, set("amplitude")));
+        addNumeric(QStringLiteral("Crystal size (px)"), "crystal", "grainSize");
+        addNumeric(QStringLiteral("Size variability"), "crystal", "variability");
+        addNumeric(QStringLiteral("Emulsion layers"), "crystal", "layers"); // count: written as an integer
+        addNumeric(QStringLiteral("Filling"), "crystal", "filling");
+        addNumeric(QStringLiteral("Sensitivity (EV)"), "crystal", "sensitivity");
+        addNumeric(QStringLiteral("Amplitude"), "crystal", "amplitude");
     } else if (l.type == "pointillist") {
         auto sval = [&l](const char* key, const char* def) {
             return QString::fromStdString(

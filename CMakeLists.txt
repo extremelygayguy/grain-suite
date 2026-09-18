@@ -210,6 +210,10 @@ endif()
 enable_testing()
 add_executable(grain_tests tests/grain_tests.cpp)
 target_link_libraries(grain_tests PRIVATE graincore)
+# The source-assertion tests read a few GUI sources (e.g. to check every
+# migrated control is descriptor-driven).
+target_compile_definitions(grain_tests PRIVATE
+  GRAIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME grain_tests COMMAND grain_tests)
 
 add_executable(tile_tests tests/tile_tests.cpp)
