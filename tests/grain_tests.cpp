@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <stop_token>
@@ -22,6 +23,7 @@
 #include "core/parallel.h"
 #include "core/pipeline.h"
 #include "core/preset_validation.h"
+#include "core/raster_store.h"
 #include "core/render_plan.h"
 #include "core/resource_limits.h"
 #include "core/rng.h"
@@ -1453,6 +1455,169 @@ void testTask10RenderPlan() {
     }
 }
 
+void testRasterStore() {
+    // Basic shape/metadata invariants and rejection of bad construction args.
+    CHECK(throwsException([] {
+        RasterStore(0, 10, 3, SampleFormat::UNorm16,
+                    std::make_unique<FakeMemoryBackend>());
+    }));
+    CHECK(throwsException([] {
+        RasterStore(10, 10, 2, SampleFormat::UNorm16,
+                    std::make_unique<FakeMemoryBackend>());
+    }));
+    CHECK(sampleBytes(SampleFormat::UNorm16) == 2);
+    CHECK(sampleBytes(SampleFormat::Float32) == 4);
+
+    // Checked arithmetic: a shape whose byte size overflows uint64_t must
+    // throw at construction, before any allocation is attempted.
+    CHECK(throwsException([] {
+        RasterStore(3000000000ll, 3000000000ll, 4, SampleFormat::Float32,
+                    std::make_unique<FakeMemoryBackend>());
+    }));
+
+    // Round-trip correctness across page boundaries, negative padding, and
+    // the bottom/right edges, using a small store (pageRows=3 so a 10x8
+    // store spans pages [0-2][3-5][6-7]).
+    {
+        const int64_t W = 10, H = 8;
+        RasterStore store(W, H, 1, SampleFormat::UNorm16,
+                          std::make_unique<FakeMemoryBackend>(), /*pageRows=*/3,
+                          /*cacheBudgetBytes=*/1 << 20);
+        CHECK(store.predictedScratchBytes() ==
+              static_cast<uint64_t>(W) * H * 1 * 2);
+        // Row y, column x carries value (y*100 + x) so a mismatched
+        // row/column read is caught, not just a mismatched magnitude.
+        for (int64_t y = 0; y < H; ++y) {
+            std::vector<uint16_t> row(static_cast<size_t>(W));
+            for (int64_t x = 0; x < W; ++x)
+                row[static_cast<size_t>(x)] = static_cast<uint16_t>(y * 100 + x);
+            store.writeRows(1, row.data());
+        }
+        // readRect before the store is fully written must be rejected, not
+        // silently return partial/garbage data — checked separately below
+        // with a second, freshly-constructed, partially-written store.
+
+        // A rect overhanging every edge by 2: negative x/y, and x+w/y+h
+        // beyond width/height.
+        Rect64 rect{-2, -2, W + 4, H + 4};
+        std::vector<uint16_t> out(static_cast<size_t>(rect.width * rect.height));
+        store.readRect(rect, EdgePolicy::Clamp, out.data());
+        auto at = [&](int64_t dx, int64_t dy) {
+            return out[static_cast<size_t>(dy * rect.width + dx)];
+        };
+        // Interior (offset by 2,2) must match the source exactly.
+        CHECK(at(2, 2) == 0);                  // (x=0,y=0)
+        CHECK(at(2 + 5, 2 + 4) == 4 * 100 + 5); // (x=5,y=4)
+        // Negative padding clamps to the top-left corner's value.
+        CHECK(at(0, 0) == 0);
+        CHECK(at(1, 2) == 0); // x=-1 clamps to x=0, y=0 unclamped
+        // Bottom/right padding clamps to the last row/column's value.
+        uint16_t lastPixel = static_cast<uint16_t>((H - 1) * 100 + (W - 1));
+        CHECK(at(rect.width - 1, rect.height - 1) == lastPixel);
+        CHECK(at(2 + W, 2 + H - 1) == static_cast<uint16_t>((H - 1) * 100 + (W - 1)));
+    }
+
+    // readRect before all rows are written must throw, not return whatever
+    // happens to be in an unwritten page.
+    {
+        RasterStore partial(4, 4, 1, SampleFormat::UNorm16,
+                            std::make_unique<FakeMemoryBackend>());
+        std::vector<uint16_t> row(4, 0);
+        partial.writeRows(2, row.data()); // only half the declared height
+        uint16_t out[16];
+        CHECK(throwsException([&] {
+            partial.readRect(Rect64{0, 0, 4, 4}, EdgePolicy::Clamp, out);
+        }));
+    }
+
+    // writeRows past the declared height must throw rather than silently
+    // growing the store or corrupting the next row.
+    {
+        RasterStore store(4, 2, 1, SampleFormat::UNorm16,
+                          std::make_unique<FakeMemoryBackend>());
+        std::vector<uint16_t> row(4, 0);
+        store.writeRows(2, row.data());
+        CHECK(throwsException([&] { store.writeRows(1, row.data()); }));
+    }
+
+    // Offsets above 4 GiB: exercised directly at the backend level (the
+    // same unsigned 64-bit offset arithmetic RasterStore uses internally
+    // for pageIndex*pageRows*rowBytes and writeCursor*rowBytes), at an
+    // offset a 32-bit or `long` computation would silently truncate.
+    // Deliberately does *not* stream a multi-gigabyte logical dataset
+    // through RasterStore's row-sequential writeRows: with a write-once,
+    // fill-the-declared-height contract, reaching a >4 GiB row offset would
+    // mean actually writing several GB of row data first (through either
+    // backend, and through the test's own source buffer) regardless of how
+    // "bounded" the store's resident cache is — impractical for a unit
+    // test and not what this property is about. Both backends below stay
+    // sparse: FakeMemoryBackend materializes only the chunk(s) touched, and
+    // TempFileBackend's resize() leaves a sparse hole rather than writing
+    // real bytes for the whole logical extent.
+    {
+        const uint64_t bigOffset = 5'000'000'000ull; // > 4 GiB (4,294,967,296)
+        FakeMemoryBackend fake;
+        fake.resize(bigOffset + 1024);
+        const uint8_t pattern[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+        fake.writeAt(bigOffset, pattern, sizeof(pattern));
+        uint8_t out[8] = {};
+        fake.readAt(bigOffset, out, sizeof(out));
+        CHECK(std::memcmp(pattern, out, sizeof(pattern)) == 0);
+        // Touching one 8-byte region must not materialize anywhere close
+        // to bigOffset/kChunkBytes chunks.
+        CHECK(fake.residentChunkCount() <= 2);
+    }
+    {
+        const uint64_t bigOffset = 5'000'000'000ull;
+        TempFileBackend real;
+        real.resize(bigOffset + 1024);
+        const uint8_t pattern[8] = {8, 7, 6, 5, 4, 3, 2, 1};
+        real.writeAt(bigOffset, pattern, sizeof(pattern));
+        uint8_t out[8] = {};
+        real.readAt(bigOffset, out, sizeof(out));
+        CHECK(std::memcmp(pattern, out, sizeof(pattern)) == 0);
+    }
+
+    // Bounded LRU cache: touching more distinct pages than the budget holds
+    // must never leave more than (budget + one page) resident.
+    {
+        const int64_t W = 16, H = 100;
+        const int pageRows = 4;
+        RasterStore store(W, H, 1, SampleFormat::UNorm16,
+                          std::make_unique<FakeMemoryBackend>(), pageRows,
+                          /*cacheBudgetBytes=*/0);
+        std::vector<uint16_t> row(static_cast<size_t>(W), 0);
+        for (int64_t y = 0; y < H; ++y) store.writeRows(1, row.data());
+        uint64_t onePageBytes =
+            static_cast<uint64_t>(pageRows) * W * 1 * sizeof(uint16_t);
+        for (int64_t y = 0; y < H; y += pageRows) {
+            uint16_t out[W];
+            store.readRect(Rect64{0, y, W, 1}, EdgePolicy::Clamp, out);
+            CHECK(store.residentCacheBytes() <= store.cacheBudgetBytes() + onePageBytes);
+        }
+    }
+
+    // Temp-file backend: unique ownership, not a shared fixed filename, and
+    // RAII cleanup on destruction.
+    {
+        std::string pathA, pathB;
+        {
+            TempFileBackend a, b;
+            pathA = a.path();
+            pathB = b.path();
+            CHECK(pathA != pathB);
+            a.resize(4);
+            uint8_t v = 0x42;
+            a.writeAt(0, &v, 1);
+            uint8_t got = 0;
+            a.readAt(0, &got, 1);
+            CHECK(got == v);
+        }
+        CHECK(!std::filesystem::exists(pathA));
+        CHECK(!std::filesystem::exists(pathB));
+    }
+}
+
 void testRngDeterminism() {
     CHECK(hashCoords(1, 5, -7, 3) == hashCoords(1, 5, -7, 3));
     CHECK(hashCoords(1, 5, -7, 3) != hashCoords(2, 5, -7, 3));
@@ -2513,6 +2678,7 @@ int main() {
     testTask8IdentityBypass();
     testTask9WorkingCheckpoint();
     testTask10RenderPlan();
+    testRasterStore();
     testRngDeterminism();
     testColorRoundTrip();
     testCurve();
