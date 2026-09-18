@@ -33,18 +33,6 @@ float pct(const json& v) {
     return f > 1.0f ? f / 100.0f : f;
 }
 
-Curve curveFromJson(const json& j) {
-    std::vector<CurvePoint> pts;
-    for (const auto& p : j) {
-        if (p.is_array() && p.size() == 2)
-            pts.push_back({p[0].get<float>(), p[1].get<float>()});
-        else if (p.is_object())
-            pts.push_back({p.at("x").get<float>(), p.at("y").get<float>()});
-    }
-    if (pts.size() < 2) throw std::runtime_error("toneCurve needs >= 2 points");
-    return Curve(std::move(pts));
-}
-
 uint64_t seedFromJson(const json& params) {
     return params.value("seed", 1ull);
 }
@@ -302,6 +290,18 @@ void parseBase(const json& base, GrainStack& stack) {
 }
 
 } // namespace
+
+Curve curveFromJson(const nlohmann::json& j) {
+    std::vector<CurvePoint> pts;
+    for (const auto& p : j) {
+        if (p.is_array() && p.size() == 2)
+            pts.push_back({p[0].get<float>(), p[1].get<float>()});
+        else if (p.is_object())
+            pts.push_back({p.at("x").get<float>(), p.at("y").get<float>()});
+    }
+    if (pts.size() < 2) throw std::runtime_error("toneCurve needs >= 2 points");
+    return Curve(std::move(pts));
+}
 
 GrainStack loadStackFromJson(const std::string& jsonText) {
     json root = json::parse(jsonText);

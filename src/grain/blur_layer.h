@@ -29,6 +29,14 @@ enum class BlurMode { Gaussian, Bokeh, Motion, Spin, Zoom, Surface, Kuwahara };
 
 BlurMode blurModeFromString(const std::string& s);
 
+// The radius value a mode actually consumes after every clamp its render()
+// path applies, including Kuwahara's ceil() to an integer quadrant window
+// (Kuwahara has no other use for the fractional part; Surface stays
+// continuous, only range-capped). One shared function so the constructor,
+// the render loop, and any future descriptor/UI code agree on what
+// "effective" means per mode — not three independently drifting copies.
+float effectiveBlurRadius(BlurMode mode, float radius);
+
 struct BlurLayerParams {
     BlurMode mode = BlurMode::Gaussian;
     float radius = 6.0f;    // px; spin: degrees of arc; zoom: % reach

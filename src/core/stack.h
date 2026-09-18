@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+
 #include "core/base_adjust.h"
 #include "core/blend.h"
 #include "grain/grain_model.h"
@@ -67,5 +69,11 @@ struct GrainStack {
 // Throws std::runtime_error with a descriptive message on invalid input.
 GrainStack loadStackFromJson(const std::string& jsonText);
 GrainStack loadStackFromFile(const std::string& path);
+
+// The one canonical tone-curve point parser: accepts both the pair [x, y]
+// and object {x, y} forms. Shared by the engine (base curve parsing) and
+// the GUI curve editor so both read exactly the same preset data the same
+// way. Throws std::runtime_error if fewer than two points parse.
+Curve curveFromJson(const nlohmann::json& j);
 
 } // namespace grain

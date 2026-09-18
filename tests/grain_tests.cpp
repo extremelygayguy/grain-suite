@@ -16,6 +16,7 @@
 #include "core/rng.h"
 #include "core/stack.h"
 #include "grain/adjust_layers.h"
+#include "grain/blur_layer.h"
 #include "grain/high_pass.h"
 #include "grain/voronoi_stipple.h"
 #include "gpu/voronoi_gpu.h"
@@ -212,6 +213,25 @@ void testCurve() {
     Curve user({{0.0f, 0.2f}, {1.0f, 0.8f}});
     CHECK(std::abs(user.eval(0.5f) - 0.5f) < 1e-5f);
     CHECK(std::abs(user.eval(-1.0f) - 0.2f) < 1e-6f);
+
+    // curveFromJson is the one canonical point parser shared by the engine
+    // (base curve parsing) and the GUI curve editor (main_window.cpp): the
+    // pair [x, y] and object {x, y} forms must produce identical curves,
+    // and the point-count guard must reject a degenerate single-point curve.
+    Curve fromPairs = curveFromJson(
+        nlohmann::json::parse(R"([[0.0, 0.2], [0.5, 0.6], [1.0, 0.8]])"));
+    Curve fromObjects = curveFromJson(nlohmann::json::parse(
+        R"([{"x":0.0,"y":0.2}, {"x":0.5,"y":0.6}, {"x":1.0,"y":0.8}])"));
+    CHECK(fromPairs.points().size() == fromObjects.points().size());
+    for (float t : {0.0f, 0.25f, 0.5f, 0.75f, 1.0f})
+        CHECK(std::abs(fromPairs.eval(t) - fromObjects.eval(t)) < 1e-6f);
+    bool threw = false;
+    try {
+        curveFromJson(nlohmann::json::parse(R"([[0.0, 0.2]])"));
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    CHECK(threw);
 }
 
 void testBlendIdentity() {
@@ -697,6 +717,68 @@ void testBlurLayer() {
         std::vector<float> a = run(js, 64);
         CHECK(a == run(js, 512));
     }
+}
+
+void testBlurPrecision() {
+    // The canonical "effective" radius each mode actually consumes, per
+    // grain/blur_layer.h's effectiveBlurRadius. These are the task's own
+    // canonicalisation examples: Kuwahara only ever resolves to an integer
+    // quadrant window (1..16); Surface and Motion stay genuinely continuous
+    // (Surface capped at 16, Motion unclamped below 64).
+    CHECK(std::abs(effectiveBlurRadius(BlurMode::Kuwahara, 0.5f) - 1.0f) < 1e-6f);
+    CHECK(std::abs(effectiveBlurRadius(BlurMode::Kuwahara, 6.01f) - 7.0f) < 1e-6f);
+    CHECK(std::abs(effectiveBlurRadius(BlurMode::Kuwahara, 64.0f) - 16.0f) < 1e-6f);
+    CHECK(std::abs(effectiveBlurRadius(BlurMode::Surface, 16.01f) - 16.0f) < 1e-6f);
+    CHECK(std::abs(effectiveBlurRadius(BlurMode::Surface, 6.01f) - 6.01f) < 1e-4f);
+    CHECK(std::abs(effectiveBlurRadius(BlurMode::Motion, 6.01f) - 6.01f) < 1e-4f);
+
+    // Motion: place a single spike two samples beyond the L=1 kernel's
+    // reach, along a 0-degree (purely horizontal) path so tap t samples
+    // exactly offset t. Before this fix, every radius in [1, 2) truncated
+    // to ceil(radius) == 2 and consumed the SAME kernel -- 1.1, 1.5, and
+    // 1.9 were indistinguishable from radius 2.0 itself. This proves
+    // fractional input actually changes the consumed value, at a
+    // fine-grained sweep (1.0, 1.1, 1.5, 1.9, 2.0) around the boundary.
+    auto motionAtOffset = [](float radius, int spikeOffset, float spikeValue) {
+        BlurLayerParams p;
+        p.mode = BlurMode::Motion;
+        p.angle = 0.0f; // horizontal path: dx == t, dy == 0
+        p.radius = radius;
+        BlurLayer layer(p);
+        const int m = layer.lumaMarginFor(64);
+        // sample() indexes a full padded P x Q grid (P = width + 2*m,
+        // Q = height + 2*m), not a single row -- even for a 1x1 output
+        // region the buffer must hold Q rows.
+        const int P = 1 + 2 * m, Q = 1 + 2 * m;
+        std::vector<float> ctx(static_cast<size_t>(P) * Q * 3, 0.0f);
+        int row = m, col = m + spikeOffset; // dy == 0 at angle 0
+        for (int c = 0; c < 3; ++c)
+            ctx[(static_cast<size_t>(row) * P + col) * 3 + c] = spikeValue;
+        RenderRegion r{0, 0, 1, 1, 64, 64};
+        r.lumaMargin = m;
+        r.lumaStride = P;
+        r.colorCtx = ctx.data();
+        float out[3];
+        layer.render(r, nullptr, out);
+        // writeDelta subtracts sample(0,0,c), which is 0 here (the spike
+        // is at offset +2, not 0), so out IS the blended mean directly.
+        return out[0];
+    };
+    const float spike = 5.0f;
+    float r10 = motionAtOffset(1.0f, 2, spike);
+    float r11 = motionAtOffset(1.1f, 2, spike);
+    float r15 = motionAtOffset(1.5f, 2, spike);
+    float r19 = motionAtOffset(1.9f, 2, spike);
+    float r20 = motionAtOffset(2.0f, 2, spike);
+    // Exact integers: unchanged single-kernel accumulation.
+    CHECK(std::abs(r10 - 0.0f) < 1e-6f);          // L=1 excludes offset +2
+    CHECK(std::abs(r20 - spike / 5.0f) < 1e-6f);  // L=2 includes it, n=5
+    // Fractional radii interpolate linearly by frac = radius - floor(radius).
+    CHECK(std::abs(r11 - 0.1f * (spike / 5.0f)) < 1e-4f);
+    CHECK(std::abs(r15 - 0.5f * (spike / 5.0f)) < 1e-4f);
+    CHECK(std::abs(r19 - 0.9f * (spike / 5.0f)) < 1e-4f);
+    CHECK(r10 < r11 && r11 < r15 && r15 < r19 && r19 < r20); // monotonic
+    CHECK(std::abs(r11 - r19) > 1e-3f); // not both truncated to the same L=2
 }
 
 void testBwMixer() {
@@ -1240,6 +1322,7 @@ int main() {
     testInkPrimaries();
     testPointillistPrimaries();
     testBlurLayer();
+    testBlurPrecision();
     testSaltPepper();
     testBlendIf();
     testChainedRouting();

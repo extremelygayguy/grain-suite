@@ -870,9 +870,13 @@ bool MainWindow::loadPresetPath(const QString& path) {
             l.params = jl.value("parameters", json::object());
             double op = jl.value("opacity", 1.0);
             l.opacity = op > 1.0 ? op / 100.0 : op;
-            l.blendMode = jl.value("blendMode",
-                                   l.type == "halation" ? std::string("screen")
-                                                        : std::string("add"));
+            // Mirror core/stack.cpp's defaultBlend exactly: the engine
+            // defaults highPass to overlay when blendMode is omitted, not
+            // the generic "add" every other layer type gets.
+            l.blendMode = jl.value(
+                "blendMode", l.type == "halation"   ? std::string("screen")
+                            : l.type == "highPass" ? std::string("overlay")
+                                                    : std::string("add"));
             l.enabled = jl.value("enabled", true);
             l.input = jl.value("input", isTapType(l.type)
                                             ? std::string("composite")
@@ -1607,9 +1611,19 @@ void MainWindow::rebuildEditor() {
                                : bm == QStringLiteral("zoom")
                                      ? QStringLiteral("Reach (%)")
                                      : QStringLiteral("Radius (px)");
+        // Displayed range/precision must match what BlurLayer actually
+        // consumes (grain/blur_layer.cpp effectiveBlurRadius): Surface and
+        // Kuwahara cap at 16, not 64, and Kuwahara's radius only ever
+        // resolves to an integer quadrant window, so it gets an integer
+        // control rather than a continuous one that silently rounds.
+        bool isKuwahara = bm == QStringLiteral("kuwahara");
+        bool cappedAt16 = isKuwahara || bm == QStringLiteral("surface");
+        double radMin = isKuwahara ? 1.0 : 0.5;
+        double radMax = cappedAt16 ? 16.0 : 64.0;
+        int radDecimals = isKuwahara ? 0 : 1;
         form->addRow(radLabel,
-                     sliderRow(0.5, 64, 1, pval(l.params, "radius", 6), 6,
-                               set("radius")));
+                     sliderRow(radMin, radMax, radDecimals,
+                               pval(l.params, "radius", 6), 6, set("radius")));
         if (bm == QStringLiteral("motion"))
             form->addRow(QStringLiteral("Angle (°)"),
                          sliderRow(0, 180, 0, pval(l.params, "angle", 0), 0,
@@ -1714,9 +1728,13 @@ void MainWindow::rebuildEditor() {
                     });
             form->addRow(label, btn);
         };
-        colorRow("shadowColor", 0.05, 0.02, 0.10, QStringLiteral("Shadows"));
-        colorRow("midColor", 0.55, 0.30, 0.25, QStringLiteral("Midtones"));
-        colorRow("highColor", 0.98, 0.94, 0.85, QStringLiteral("Highlights"));
+        // Fallbacks match GradientMapParams' engine defaults (black/mid-gray/
+        // white, grain/adjust_layers.h) exactly: a layer with these keys
+        // absent renders black/gray/white, so the swatch shown before the
+        // user ever picks a color must match, not a stylistic warm default.
+        colorRow("shadowColor", 0.0, 0.0, 0.0, QStringLiteral("Shadows"));
+        colorRow("midColor", 0.5, 0.5, 0.5, QStringLiteral("Midtones"));
+        colorRow("highColor", 1.0, 1.0, 1.0, QStringLiteral("Highlights"));
         form->addRow(QStringLiteral("Mid position"),
                      sliderRow(0.05, 0.95, 2, pval(l.params, "midPos", 0.5),
                                0.5, set("midPos")));
@@ -2006,9 +2024,13 @@ void MainWindow::rebuildBaseEditor() {
                                            "curveGreen", "curveBlue"};
         for (int ch = 0; ch < 5; ++ch) {
             if (!baseJson_.contains(curveKeys[ch])) continue;
+            // Use the same canonical parser the engine uses (core/stack.h)
+            // so the editor accepts the object {x, y} form exactly like
+            // the pair [x, y] form, instead of indexing the JSON value as
+            // a raw array (which throws on the object form).
             std::vector<QPointF> pts;
-            for (const auto& pt : baseJson_[curveKeys[ch]])
-                pts.emplace_back(pt[0].get<double>(), pt[1].get<double>());
+            for (const CurvePoint& p : curveFromJson(baseJson_[curveKeys[ch]]).points())
+                pts.emplace_back(p.x, p.y);
             curveW_->setPoints(ch, pts);
         }
     }

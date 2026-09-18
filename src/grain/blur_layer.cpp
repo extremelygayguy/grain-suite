@@ -22,12 +22,22 @@ BlurMode blurModeFromString(const std::string& s) {
     throw std::runtime_error("unknown blur mode: " + s);
 }
 
+float effectiveBlurRadius(BlurMode mode, float radius) {
+    float r = std::clamp(radius, 0.5f, 64.0f);
+    if (mode == BlurMode::Surface || mode == BlurMode::Kuwahara)
+        r = std::min(r, 16.0f); // O(r^2) kernels
+    if (mode == BlurMode::Kuwahara)
+        // Kuwahara's quadrant window is the only thing radius controls;
+        // nothing downstream uses a fractional value, so the canonical
+        // effective value is already the integer window it resolves to.
+        r = std::clamp(std::ceil(r), 1.0f, 16.0f);
+    return r;
+}
+
 BlurLayer::BlurLayer(BlurLayerParams p) : p_(p) {
-    p_.radius = std::clamp(p_.radius, 0.5f, 64.0f);
+    p_.radius = effectiveBlurRadius(p_.mode, p_.radius);
     p_.threshold = std::clamp(p_.threshold, 0.01f, 1.0f);
     p_.highlightBoost = std::clamp(p_.highlightBoost, 1.0f, 3.0f);
-    if (p_.mode == BlurMode::Surface || p_.mode == BlurMode::Kuwahara)
-        p_.radius = std::min(p_.radius, 16.0f); // O(r^2) kernels
 }
 
 int BlurLayer::lumaMarginFor(int64_t /*imageWidth*/) const {
@@ -145,20 +155,60 @@ void BlurLayer::render(const RenderRegion& r, const float* /*lumaEnc*/,
     }
 
     if (p_.mode == BlurMode::Motion) {
-        int L = std::min(cap, static_cast<int>(std::ceil(p_.radius)));
         float ca = std::cos(p_.angle * kPi / 180.0f);
         float sa = std::sin(p_.angle * kPi / 180.0f);
+        int Lfloor = std::min(cap, static_cast<int>(std::floor(p_.radius)));
+        int Lceil = std::min(cap, static_cast<int>(std::ceil(p_.radius)));
+        float frac = p_.radius - std::floor(p_.radius);
+        if (Lceil == Lfloor || frac <= 0.0f) {
+            // Exact integer radius (or both ends clamped to the same cap):
+            // the original single-kernel accumulation, unchanged, so an
+            // integer radius keeps its exact prior output.
+            int L = Lceil;
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x) {
+                    float acc[3] = {0, 0, 0};
+                    int n = 0;
+                    for (int t = -L; t <= L; ++t, ++n) {
+                        int dx = static_cast<int>(std::lround(ca * t));
+                        int dy = static_cast<int>(std::lround(sa * t));
+                        for (int c = 0; c < 3; ++c)
+                            acc[c] += sample(x + dx, y + dy, c);
+                    }
+                    float b[3] = {acc[0] / n, acc[1] / n, acc[2] / n};
+                    writeDelta(x, y, b);
+                }
+            return;
+        }
+        // Fractional radius: compute both the floor-length and
+        // ceil-length kernel results — sampling the ceil kernel's taps
+        // once and accumulating each into whichever kernel(s) it belongs
+        // to — then linearly interpolate the two means by the fractional
+        // part, so 6.01 and 6.99 consume visibly different support instead
+        // of both truncating to the same ceil(radius) length.
         for (int y = 0; y < h; ++y)
             for (int x = 0; x < w; ++x) {
-                float acc[3] = {0, 0, 0};
-                int n = 0;
-                for (int t = -L; t <= L; ++t, ++n) {
+                float accFloor[3] = {0, 0, 0};
+                float accCeil[3] = {0, 0, 0};
+                int nFloor = 0, nCeil = 0;
+                for (int t = -Lceil; t <= Lceil; ++t) {
                     int dx = static_cast<int>(std::lround(ca * t));
                     int dy = static_cast<int>(std::lround(sa * t));
-                    for (int c = 0; c < 3; ++c)
-                        acc[c] += sample(x + dx, y + dy, c);
+                    float v[3];
+                    for (int c = 0; c < 3; ++c) v[c] = sample(x + dx, y + dy, c);
+                    for (int c = 0; c < 3; ++c) accCeil[c] += v[c];
+                    ++nCeil;
+                    if (t >= -Lfloor && t <= Lfloor) {
+                        for (int c = 0; c < 3; ++c) accFloor[c] += v[c];
+                        ++nFloor;
+                    }
                 }
-                float b[3] = {acc[0] / n, acc[1] / n, acc[2] / n};
+                float b[3];
+                for (int c = 0; c < 3; ++c) {
+                    float bFloor = accFloor[c] / static_cast<float>(nFloor);
+                    float bCeil = accCeil[c] / static_cast<float>(nCeil);
+                    b[c] = bFloor + (bCeil - bFloor) * frac;
+                }
                 writeDelta(x, y, b);
             }
         return;
