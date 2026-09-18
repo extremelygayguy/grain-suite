@@ -45,6 +45,7 @@ add_library(graincore STATIC
   src/core/stack.cpp
   src/core/pipeline.cpp
   src/core/raster_store.cpp
+  src/core/render_plan.cpp
   src/core/working_pixels.cpp
   src/io/tiff_io.cpp
   src/io/png_io.cpp

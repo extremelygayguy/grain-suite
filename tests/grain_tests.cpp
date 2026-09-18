@@ -8,6 +8,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include <lcms2.h>
@@ -18,6 +19,7 @@
 #include "core/curve.h"
 #include "core/pipeline.h"
 #include "core/raster_store.h"
+#include "core/render_plan.h"
 #include "core/rng.h"
 #include "core/stack.h"
 #include "core/working_pixels.h"
@@ -431,6 +433,108 @@ void testWorkingPixelsIccBoundary() {
         fromWorkingEncoded(cm, px.data(), 1, 3);
         for (int i = 0; i < 3; ++i)
             CHECK(std::abs(px[i] - original[i]) < 0.01f);
+    }
+}
+
+void testRenderPlan() {
+    // Layer JSON helper: filmGrain/stochastic/spectral are zero-margin,
+    // luma-aware models -- the exact case the legacy processBand fed the
+    // running composite regardless of the input flag.
+    auto layer = [](const char* type, const char* input, bool enabled = true,
+                    float opacity = 1.0f) {
+        return std::string("{\"type\": \"") + type +
+               "\", \"parameters\": {\"seed\": 1}, \"input\": \"" + input +
+               "\", \"enabled\": " + (enabled ? "true" : "false") +
+               ", \"opacity\": " + std::to_string(opacity) + "}";
+    };
+    auto stackOf = [](const std::vector<std::string>& ls) {
+        std::string js = "{\"grainLayers\": [";
+        for (size_t i = 0; i < ls.size(); ++i) js += (i ? "," : "") + ls[i];
+        return loadStackFromJson(js + "]}");
+    };
+
+    // A(original), B(composite), C(original): C must tap the post-base
+    // source, not B's output.
+    {
+        GrainStack st = stackOf({layer("filmGrain", "original"),
+                                 layer("stochastic", "composite"),
+                                 layer("spectral", "original")});
+        RenderPlan plan = makeRenderPlan(st);
+        CHECK(plan.stages.size() == 2);
+        CHECK(plan.stages[0].layers.size() == 1);
+        CHECK(plan.stages[1].layers.size() == 2);
+        CHECK(!plan.stages[0].legacyCheckpointBefore);
+        CHECK(plan.stages[1].legacyCheckpointBefore);
+        // Blend destination of every stage is its immediate predecessor.
+        CHECK(plan.stages[0].runningCompositeId == kPostBaseSourceId);
+        CHECK(plan.stages[1].runningCompositeId == plan.stages[0].outputId);
+        for (const RenderStage& s : plan.stages) CHECK(s.sourceId == kPostBaseSourceId);
+        CHECK(plan.stages[0].layers[0].modelContextId == kPostBaseSourceId);
+        CHECK(plan.stages[1].layers[0].layerIndex == 1);
+        CHECK(plan.stages[1].layers[0].modelContextId == plan.stages[0].outputId);
+        CHECK(plan.stages[1].layers[1].layerIndex == 2);
+        CHECK(plan.stages[1].layers[1].modelContextId == kPostBaseSourceId);
+        CHECK(plan.stages[1].layers[1].modelContextId !=
+              plan.stages[0].outputId); // not B's output
+    }
+
+    // A disabled or opacity-0 composite layer must add no checkpoint.
+    // (The legacy splitter still splits on opacity 0 -- deliberate change.)
+    {
+        GrainStack off = stackOf({layer("filmGrain", "original"),
+                                  layer("stochastic", "composite", false),
+                                  layer("spectral", "original")});
+        CHECK(makeRenderPlan(off).stages.size() == 1);
+        GrainStack zero = stackOf({layer("filmGrain", "original"),
+                                   layer("stochastic", "composite", true, 0.0f),
+                                   layer("spectral", "original")});
+        RenderPlan zp = makeRenderPlan(zero);
+        CHECK(zp.stages.size() == 1);
+        CHECK(zp.stages[0].layers.size() == 2);
+        CHECK(splitIntoPasses(zero).size() == 2);
+    }
+
+    // A leading composite layer has nothing below it: no empty first stage.
+    {
+        GrainStack st = stackOf({layer("filmGrain", "composite"),
+                                 layer("stochastic", "composite")});
+        RenderPlan plan = makeRenderPlan(st);
+        CHECK(plan.stages.size() == 2);
+        CHECK(plan.stages[0].layers[0].modelContextId == kPostBaseSourceId);
+        CHECK(plan.stages[1].layers[0].modelContextId == plan.stages[0].outputId);
+    }
+
+    // Adjustments operate on the running composite and never start a
+    // stage, even with fromComposite set (retained but non-operative).
+    {
+        GrainStack st = stackOf({layer("filmGrain", "original"),
+                                 "{\"type\": \"blackWhite\", \"parameters\": {}}",
+                                 layer("spectral", "original")});
+        st.layers[1].fromComposite = true;
+        RenderPlan plan = makeRenderPlan(st);
+        CHECK(plan.stages.size() == 1);
+        CHECK(plan.stages[0].layers.size() == 3);
+        CHECK(plan.stages[0].layers[1].modelContextId ==
+              plan.stages[0].runningCompositeId);
+    }
+
+    // No active layers: empty plan (output is the source unchanged).
+    CHECK(makeRenderPlan(stackOf({layer("filmGrain", "original", false)}))
+              .stages.empty());
+
+    // The plan is ids and indices only: no seed/RNG state, so it is
+    // deterministic and independent of any tile partition.
+    static_assert(std::is_trivially_copyable_v<PlannedLayer>);
+    static_assert(sizeof(PlannedLayer) == 2 * sizeof(int));
+    {
+        GrainStack st = stackOf({layer("filmGrain", "original"),
+                                 layer("stochastic", "composite")});
+        RenderPlan a = makeRenderPlan(st), b = makeRenderPlan(st);
+        CHECK(a.stages.size() == b.stages.size());
+        for (size_t i = 0; i < a.stages.size(); ++i) {
+            CHECK(a.stages[i].outputId == b.stages[i].outputId);
+            CHECK(a.stages[i].layers.size() == b.stages[i].layers.size());
+        }
     }
 }
 
@@ -1487,6 +1591,7 @@ int main() {
     testRasterStore();
     testWorkingPixelsCheckpoint();
     testWorkingPixelsIccBoundary();
+    testRenderPlan();
     testRngDeterminism();
     testColorRoundTrip();
     testCurve();
