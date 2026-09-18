@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace grain {
@@ -10,8 +12,14 @@ HighPassLayer::HighPassLayer(HighPassParams p) : p_(p) {
     p_.radius = std::clamp(p_.radius, 0.1f, 250.0f);
 }
 
+int HighPassLayer::ownKernelRadius() const {
+    // 3 sigma of gaussian support, sigma = radius/2 (floored at 0.4),
+    // capped at 256 taps. Depends only on this layer's own radius.
+    const float sigma = std::max(0.4f, p_.radius * 0.5f);
+    return std::min(256, static_cast<int>(std::ceil(sigma * 3.0f)));
+}
+
 int HighPassLayer::lumaMarginFor(int64_t /*imageWidth*/) const {
-    // 3 sigma of gaussian support, sigma = radius/2.
     return std::min(256, static_cast<int>(std::ceil(p_.radius * 1.5f)) + 1);
 }
 
@@ -27,7 +35,12 @@ void HighPassLayer::render(const RenderRegion& r, const float* /*lumaEnc*/,
     }
 
     const float sigma = std::max(0.4f, p_.radius * 0.5f);
-    const int k = std::min(m, static_cast<int>(std::ceil(sigma * 3.0f)));
+    // Own support only; the supplied margin is validated, not used to widen.
+    const int k = ownKernelRadius();
+    if (m < k)
+        throw std::invalid_argument("HighPass: supplied context margin " +
+                                    std::to_string(m) + " is below its kernel radius " +
+                                    std::to_string(k));
     std::vector<float> kern(static_cast<size_t>(k) + 1);
     float norm = 0.0f;
     for (int i = 0; i <= k; ++i) {

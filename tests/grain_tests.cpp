@@ -29,6 +29,8 @@
 #include "core/stack.h"
 #include "core/working_pixels.h"
 #include "grain/adjust_layers.h"
+#include "grain/clarity.h"
+#include "grain/halation.h"
 #include "grain/high_pass.h"
 #include "grain/voronoi_stipple.h"
 #include "gpu/voronoi_gpu.h"
@@ -763,6 +765,75 @@ void testHaloBudget() {
         CHECK(throwsException([&] {
             preflightRenderPlan(plan, st, 40000, 40000, 3, capped);
         }));
+    }
+}
+
+// Renders an 8x8 core region of `model` with `margin` px of context taken
+// from one fixed global source function, so two different margins see
+// identical pixels wherever they overlap. Returns the region's grain.
+std::vector<float> renderWithMargin(const GrainModel& model, int64_t imageWidth,
+                                    int margin) {
+    const int w = 8, h = 8;
+    const int64_t x0 = 1000, y0 = 1000;
+    auto src = [](int64_t x, int64_t y, int c) {
+        return 0.5f + 0.45f * std::sin(0.37f * static_cast<float>(x) +
+                                       0.11f * static_cast<float>(y) +
+                                       0.9f * static_cast<float>(c));
+    };
+    const int pw = w + 2 * margin, ph = h + 2 * margin;
+    std::vector<float> luma(static_cast<size_t>(pw) * ph), color(luma.size() * 3);
+    for (int y = 0; y < ph; ++y)
+        for (int x = 0; x < pw; ++x) {
+            const int64_t gx = x0 - margin + x, gy = y0 - margin + y;
+            const size_t i = static_cast<size_t>(y) * pw + x;
+            for (int c = 0; c < 3; ++c) color[i * 3 + c] = src(gx, gy, c);
+            luma[i] = 0.2126f * color[i * 3] + 0.7152f * color[i * 3 + 1] +
+                      0.0722f * color[i * 3 + 2];
+        }
+    RenderRegion r{x0, y0, w, h, imageWidth, 4000};
+    r.lumaMargin = margin;
+    r.lumaStride = pw;
+    if (model.wantsColorContext()) r.colorCtx = color.data();
+    std::vector<float> out(static_cast<size_t>(w) * h * 3, -7.0f);
+    model.render(r, luma.data(), out.data());
+    return out;
+}
+
+void testKernelSupportIndependence() {
+    // Each neighbourhood model must produce identical core pixels whether it
+    // is handed exactly its declared halo or 100 extra px of the same
+    // source: surplus context may never widen the kernel. Radii are chosen
+    // so the model's own cap (384 / 256 taps) is the binding limit, which is
+    // where a neighbouring layer's larger shared margin used to leak in.
+    struct Case {
+        const char* name;
+        std::shared_ptr<GrainModel> model;
+        int64_t imageWidth;
+    };
+    HalationParams hp;
+    hp.radiusPx = 300.0f; // 3 sigma = 450 > 384 cap
+    ClarityParams cp;
+    cp.amount = 1.0f;
+    cp.radiusUm = 3000.0f; // 3000 px at width 36000 -> far over the cap
+    HighPassParams hpp;
+    hpp.radius = 250.0f; // 3 sigma = 375 > 256 cap
+    std::vector<Case> cases = {
+        {"halation", std::make_shared<Halation>(hp), 4000},
+        {"clarity", std::make_shared<Clarity>(cp), 36000},
+        {"highPass", std::make_shared<HighPassLayer>(hpp), 4000},
+    };
+    for (const Case& c : cases) {
+        const int exact = c.model->lumaMarginFor(c.imageWidth);
+        CHECK(exact > 0);
+        std::vector<float> a = renderWithMargin(*c.model, c.imageWidth, exact);
+        std::vector<float> b = renderWithMargin(*c.model, c.imageWidth, exact + 100);
+        CHECK(a.size() == b.size());
+        CHECK(std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
+        bool nonZero = false;
+        for (float v : a) nonZero = nonZero || v != 0.0f;
+        CHECK(nonZero); // the fixture actually exercises the kernel
+        // Supplying less than the kernel needs is rejected, not shrunk.
+        CHECK(throwsException([&] { renderWithMargin(*c.model, c.imageWidth, 1); }));
     }
 }
 
@@ -1840,6 +1911,7 @@ int main() {
     testRenderPlan();
     testRenderPlanExecution();
     testHaloBudget();
+    testKernelSupportIndependence();
     testRngDeterminism();
     testColorRoundTrip();
     testCurve();
