@@ -12,6 +12,7 @@
 #include <stop_token>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include "core/base_adjust.h"
@@ -21,6 +22,7 @@
 #include "core/parallel.h"
 #include "core/pipeline.h"
 #include "core/preset_validation.h"
+#include "core/render_plan.h"
 #include "core/resource_limits.h"
 #include "core/rng.h"
 #include "core/stack.h"
@@ -1229,6 +1231,228 @@ void testTask9WorkingCheckpoint() {
     }
 }
 
+// Mock model: counts *every* call made into it so a test can prove planning
+// never touches a model. lumaMargin 0 makes it a zero-margin luma-aware
+// generator, the case the old processBand routed by margin, not by input.
+struct PlanMockModel final : GrainModel {
+    explicit PlanMockModel(int margin = 0) : margin_(margin) {}
+    int lumaMarginFor(int64_t) const override { ++calls; return margin_; }
+    bool wantsColorContext() const override { ++calls; return false; }
+    void render(const RenderRegion&, const float*, float*) const override { ++calls; }
+    mutable int calls = 0;
+private:
+    int margin_;
+};
+struct PlanMockAdjust final : PixelAdjustment {
+    void apply(float*) const override { ++calls; }
+    mutable int calls = 0;
+};
+
+enum class PK { Model, Adjust, Inert };
+GrainLayer planLayer(PK kind, bool fromComposite, bool enabled = true,
+                     float opacity = 1.0f,
+                     std::shared_ptr<PlanMockModel> model = nullptr) {
+    GrainLayer l;
+    l.enabled = enabled;
+    l.opacity = opacity;
+    l.fromComposite = fromComposite;
+    if (kind == PK::Model)
+        l.model = model ? model : std::make_shared<PlanMockModel>();
+    else if (kind == PK::Adjust)
+        l.adjustment = std::make_shared<PlanMockAdjust>();
+    return l;
+}
+GrainStack planStack(std::initializer_list<GrainLayer> layers) {
+    GrainStack s;
+    s.layers = layers;
+    return s;
+}
+PlanImageId pid(uint32_t v) { return PlanImageId{v}; }
+
+void testTask10RenderPlan() {
+    // ---- original input only: no checkpoint, every context is the source
+    {
+        RenderPlan p = makeRenderPlan(planStack(
+            {planLayer(PK::Model, false), planLayer(PK::Model, false),
+             planLayer(PK::Model, false)}));
+        CHECK(p.stages.size() == 3 && p.passes.size() == 1);
+        CHECK(p.checkpointCount() == 0);
+        for (size_t i = 0; i < 3; ++i) {
+            CHECK(p.stages[i].modelContextId == kPostBaseSource);
+            CHECK(p.stages[i].sourceId == kPostBaseSource);
+            CHECK(!p.stages[i].legacyCheckpointBefore);
+            CHECK(p.stages[i].runningCompositeId == pid(static_cast<uint32_t>(i)));
+            CHECK(p.stages[i].outputId == pid(static_cast<uint32_t>(i) + 1));
+        }
+        CHECK(p.finalId == pid(3));
+        CHECK(p.requiresIndependentSource); // B, C read the source after A
+    }
+    // ---- composite input only: every later stage reads what is below it,
+    // and each one checkpoints; the first has nothing to checkpoint
+    {
+        RenderPlan p = makeRenderPlan(planStack(
+            {planLayer(PK::Model, true), planLayer(PK::Model, true),
+             planLayer(PK::Model, true)}));
+        CHECK(p.passes.size() == 3 && p.checkpointCount() == 2);
+        CHECK(!p.stages[0].legacyCheckpointBefore);
+        CHECK(p.stages[1].legacyCheckpointBefore && p.stages[2].legacyCheckpointBefore);
+        for (size_t i = 0; i < 3; ++i)
+            CHECK(p.stages[i].modelContextId == p.stages[i].runningCompositeId);
+        CHECK(!p.requiresIndependentSource);
+        CHECK(p.stages[2].pass == 2);
+    }
+    // ---- mixed A(original) B(composite) C(original): the audit fixture.
+    // C must read the post-base source, NOT B's output.
+    {
+        RenderPlan p = makeRenderPlan(planStack(
+            {planLayer(PK::Model, false), planLayer(PK::Model, true),
+             planLayer(PK::Model, false)}));
+        CHECK(p.stages.size() == 3);
+        const RenderPlanStage &A = p.stages[0], &B = p.stages[1], &C = p.stages[2];
+        CHECK(A.modelContextId == kPostBaseSource);
+        CHECK(B.modelContextId == A.outputId && B.legacyCheckpointBefore);
+        CHECK(C.modelContextId == kPostBaseSource);
+        CHECK(C.modelContextId != B.outputId);
+        CHECK(C.runningCompositeId == B.outputId); // still blends into B's result
+        CHECK(!C.legacyCheckpointBefore);
+        CHECK(p.passes.size() == 2 && p.passes[0].stageCount == 1 &&
+              p.passes[1].stageCount == 2);
+        CHECK(p.requiresIndependentSource);
+        // Blend destinations are always the immediate predecessor.
+        for (size_t i = 1; i < p.stages.size(); ++i)
+            CHECK(p.stages[i].runningCompositeId == p.stages[i - 1].outputId);
+        CHECK(p.stages[0].runningCompositeId == kPostBaseSource);
+    }
+    // ---- 2-pass and 3-pass plans, several checkpoint boundaries
+    {
+        RenderPlan two = makeRenderPlan(planStack(
+            {planLayer(PK::Model, false), planLayer(PK::Model, true)}));
+        CHECK(two.passes.size() == 2 && two.checkpointCount() == 1);
+        RenderPlan five = makeRenderPlan(planStack(
+            {planLayer(PK::Model, false), planLayer(PK::Model, true),
+             planLayer(PK::Model, false), planLayer(PK::Model, true),
+             planLayer(PK::Model, true)}));
+        CHECK(five.passes.size() == 4 && five.checkpointCount() == 3);
+        const uint32_t counts[] = {1, 2, 1, 1};
+        for (size_t i = 0; i < 4; ++i) CHECK(five.passes[i].stageCount == counts[i]);
+        size_t flags = 0;
+        for (const auto& st : five.stages) flags += st.legacyCheckpointBefore;
+        CHECK(flags == five.checkpointCount());
+        // The second composite stage after C reads C's composite, not the source.
+        CHECK(five.stages[3].modelContextId == five.stages[3].runningCompositeId);
+    }
+    // ---- inactive layers are skipped before checkpoints are decided
+    {
+        // Disabled composite B between A and C: no checkpoint, indices kept.
+        RenderPlan p = makeRenderPlan(planStack(
+            {planLayer(PK::Model, false), planLayer(PK::Model, true, /*enabled=*/false),
+             planLayer(PK::Model, false)}));
+        CHECK(p.stages.size() == 2 && p.checkpointCount() == 0);
+        CHECK(p.stages[0].layerIndex == 0 && p.stages[1].layerIndex == 2);
+        // Zero-opacity composite B: same.
+        RenderPlan q = makeRenderPlan(planStack(
+            {planLayer(PK::Model, false),
+             planLayer(PK::Model, true, true, /*opacity=*/0.0f)}));
+        CHECK(q.stages.size() == 1 && q.checkpointCount() == 0);
+        // A disabled layer earlier is not "something below" to checkpoint.
+        RenderPlan r = makeRenderPlan(planStack(
+            {planLayer(PK::Model, false, false), planLayer(PK::Model, true)}));
+        CHECK(r.stages.size() == 1 && r.checkpointCount() == 0);
+        CHECK(r.stages[0].modelContextId == kPostBaseSource);
+        CHECK(!r.stages[0].legacyCheckpointBefore && r.stages[0].pass == 0);
+    }
+    // ---- adjustments read the running composite and ignore `input`
+    {
+        RenderPlan p = makeRenderPlan(planStack(
+            {planLayer(PK::Model, false), planLayer(PK::Adjust, /*composite=*/true),
+             planLayer(PK::Model, false)}));
+        CHECK(p.stages[1].kind == PlanStageKind::Adjustment);
+        CHECK(!p.stages[1].legacyCheckpointBefore);
+        CHECK(p.stages[1].modelContextId == p.stages[1].runningCompositeId);
+        CHECK(p.checkpointCount() == 0);
+        CHECK(p.stages[2].modelContextId == kPostBaseSource);
+        RenderPlan inert = makeRenderPlan(planStack(
+            {planLayer(PK::Model, false), planLayer(PK::Inert, true)}));
+        CHECK(inert.stages[1].kind == PlanStageKind::Inert && inert.checkpointCount() == 0);
+    }
+    // ---- a zero-margin luma-aware mock still names the selected context
+    {
+        auto zero = std::make_shared<PlanMockModel>(0);
+        RenderPlan p = makeRenderPlan(planStack(
+            {planLayer(PK::Model, false), planLayer(PK::Model, false, true, 1.0f, zero),
+             planLayer(PK::Model, true, true, 1.0f, zero)}));
+        CHECK(p.stages[1].modelContextId == kPostBaseSource);      // original
+        CHECK(p.stages[2].modelContextId == p.stages[2].runningCompositeId); // composite
+        CHECK(zero->calls == 0);
+    }
+    // ---- passthrough, hidden base layers, base point ops
+    {
+        RenderPlan empty = makeRenderPlan(GrainStack{});
+        CHECK(empty.isPassthrough() && empty.passes.empty() && empty.checkpointCount() == 0);
+        CHECK(empty.finalId == kPostBaseSource && !empty.hasBasePointOps);
+        CHECK(makeRenderPlan(planStack({planLayer(PK::Model, false, false)})).isPassthrough());
+
+        GrainStack s = loadStackFromJson(R"({"base":{"gamma":1.2,"clarity":0.4},
+            "grainLayers":[{"type":"filmGrain","parameters":{"seed":3}}]})");
+        RenderPlan p = makeRenderPlan(s);
+        CHECK(p.hasBasePointOps);
+        CHECK(p.stages.size() == 2 && p.stages[0].layerIndex == 0);   // hidden clarity, in order
+        CHECK(p.stages[0].sourceId == kPostBaseSource && p.stages[1].sourceId == kPostBaseSource);
+        CHECK(p.stages[1].modelContextId == kPostBaseSource);         // source not redefined
+    }
+
+    // ---- determinism and independence from seeds / parameters
+    {
+        auto build = [](int seed, double amp) {
+            json a = json::parse(R"({"grainLayers":[
+              {"type":"filmGrain","parameters":{"seed":1}},
+              {"type":"stochastic","parameters":{"seed":2},"input":"composite"},
+              {"type":"spectral","parameters":{"seed":3}}]})");
+            a["grainLayers"][0]["parameters"]["seed"] = seed;
+            a["grainLayers"][1]["parameters"]["amplitude"] = amp;
+            return loadStackFromJson(a.dump());
+        };
+        RenderPlan p1 = makeRenderPlan(build(1, 1.0)), p2 = makeRenderPlan(build(1, 1.0));
+        RenderPlan p3 = makeRenderPlan(build(999, 2.5));
+        CHECK(p1 == p2);
+        CHECK(p1 == p3); // no seed / parameter appears anywhere in a plan
+        CHECK(p1.stages.size() == 3 && p1.passes.size() == 2);
+        // Legacy grouping is preserved for all-active stacks: same pass
+        // count and layers per pass as splitIntoPasses.
+        GrainStack ks = loadStackFromJson(kPresetJson);
+        RenderPlan kp = makeRenderPlan(ks);
+        std::vector<GrainStack> legacy = splitIntoPasses(ks);
+        bool same = kp.passes.size() == legacy.size();
+        for (size_t i = 0; same && i < legacy.size(); ++i)
+            same = kp.passes[i].stageCount == legacy[i].layers.size();
+        CHECK(same);
+    }
+
+    // ---- purity: no model call, no ColorManager, no dangling references
+    {
+        auto m = std::make_shared<PlanMockModel>(7);
+        auto adj = std::make_shared<PlanMockAdjust>();
+        GrainStack s = planStack({planLayer(PK::Model, false, true, 1.0f, m),
+                                  planLayer(PK::Model, true, true, 1.0f, m)});
+        s.layers.push_back(planLayer(PK::Adjust, false));
+        s.layers.back().adjustment = adj;
+        RenderPlan kept;
+        {
+            GrainStack tmp = s;
+            kept = makeRenderPlan(tmp);
+        } // stack destroyed; the plan must not refer into it
+        RenderPlan again = makeRenderPlan(s);
+        CHECK(kept == again);
+        CHECK(m->calls == 0 && adj->calls == 0);
+        static_assert(!std::is_invocable_v<decltype(&makeRenderPlan), const GrainStack&,
+                                           const ColorManager&>,
+                      "planning must not take a ColorManager");
+        static_assert(std::is_trivially_copyable_v<RenderPlanStage> &&
+                          std::is_trivially_copyable_v<RenderPlanPass>,
+                      "stages hold ids and flags only");
+    }
+}
+
 void testRngDeterminism() {
     CHECK(hashCoords(1, 5, -7, 3) == hashCoords(1, 5, -7, 3));
     CHECK(hashCoords(1, 5, -7, 3) != hashCoords(2, 5, -7, 3));
@@ -2288,6 +2512,7 @@ int main() {
     testTask7ExplicitIccInterpretation();
     testTask8IdentityBypass();
     testTask9WorkingCheckpoint();
+    testTask10RenderPlan();
     testRngDeterminism();
     testColorRoundTrip();
     testCurve();

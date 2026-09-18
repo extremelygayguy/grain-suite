@@ -40,6 +40,15 @@ bool stackWantsColor(const GrainStack& stack);
 // such layer (and everything after, until the next split) sees the
 // materialized composite of all earlier passes as its input image. Base
 // point ops stay on the first pass only.
+//
+// Legacy grouping, still what execution uses. It conflates a layer's
+// context with the pass input: a fromComposite == false layer after a
+// checkpoint sees the previous pass's output instead of the post-base
+// original, and zero-margin models always read the running composite's
+// luma. core/render_plan.h (makeRenderPlan) states the intended routing
+// explicitly — original vs running composite, per stage — and skips
+// disabled / zero-opacity layers before deciding checkpoints; execution
+// has not been moved onto it yet.
 std::vector<GrainStack> splitIntoPasses(const GrainStack& stack);
 
 // Total context growth for rendering the whole (possibly multi-pass) stack

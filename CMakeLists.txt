@@ -46,6 +46,7 @@ add_library(graincore STATIC
   src/core/preset_validation.cpp
   src/core/pipeline.cpp
   src/core/working_pixels.cpp
+  src/core/render_plan.cpp
   src/io/tiff_io.cpp
   src/io/png_io.cpp
   src/io/jpeg_io.cpp
