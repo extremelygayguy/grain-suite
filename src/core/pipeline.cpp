@@ -3,8 +3,11 @@
 #include <algorithm>
 #include <atomic>
 #include <numeric>
+#include <span>
 #include <thread>
 #include <vector>
+
+#include "core/working_pixels.h"
 
 namespace grain {
 
@@ -192,28 +195,6 @@ void processBand(float* band, int64_t width, int bandH, int channels,
     for (auto& th : pool) th.join();
 }
 
-// Converts a freshly-read chunk of rows to the encoded working domain
-// (only needed for ICC sources; profile-free input is already sRGB-encoded).
-void toWorking(const ColorManager& cm, float* rows, int pixels, int channels) {
-    if (!cm.usingIcc()) return;
-    cm.toLinear(rows, pixels);
-    size_t n = static_cast<size_t>(pixels) * channels;
-    for (size_t i = 0; i < n; ++i) {
-        if (channels == 4 && (i & 3) == 3) continue;
-        rows[i] = linearToSrgb(rows[i]);
-    }
-}
-
-void fromWorking(const ColorManager& cm, float* rows, int pixels, int channels) {
-    if (!cm.usingIcc()) return;
-    size_t n = static_cast<size_t>(pixels) * channels;
-    for (size_t i = 0; i < n; ++i) {
-        if (channels == 4 && (i & 3) == 3) continue;
-        rows[i] = srgbToLinear(rows[i]);
-    }
-    cm.fromLinear(rows, pixels);
-}
-
 } // namespace
 
 int stackLumaMargin(const GrainStack& stack, int64_t imageWidth) {
@@ -340,11 +321,7 @@ void renderStackOnCrop(float* pixels, const RenderRegion& coreRegion,
                            threads, lumaPtr, m, colorPtr);
         // Non-final passes: quantize to 16-bit with the exact same
         // arithmetic as the streaming pipeline's intermediate stores.
-        if (i + 1 < passes.size())
-            for (float& vpx : tmp)
-                vpx = std::floor(std::clamp(vpx, 0.0f, 1.0f) * 65535.0f +
-                                 0.5f) *
-                      (1.0f / 65535.0f);
+        if (i + 1 < passes.size()) legacyWorkingCheckpoint(std::span<float>(tmp));
         for (int y = 0; y < ext.height; ++y)
             std::copy_n(tmp.data() + static_cast<size_t>(y) * ext.width * channels,
                         static_cast<size_t>(ext.width) * channels,
@@ -369,8 +346,7 @@ public:
     void writeRows(int count, const float* src) override {
         size_t n = static_cast<size_t>(count) * s_.width * s_.channels;
         for (size_t i = 0; i < n; ++i)
-            s_.px[pos_ + i] = static_cast<uint16_t>(
-                std::clamp(src[i], 0.0f, 1.0f) * 65535.0f + 0.5f);
+            s_.px[pos_ + i] = quantizeWorkingSample(src[i]);
         pos_ += n;
     }
     void finish() override {}
@@ -392,7 +368,7 @@ public:
     void readRows(int count, float* dst) override {
         size_t n = static_cast<size_t>(count) * s_.width * s_.channels;
         for (size_t i = 0; i < n; ++i)
-            dst[i] = s_.px[pos_ + i] * (1.0f / 65535.0f);
+            dst[i] = dequantizeWorkingSample(s_.px[pos_ + i]);
         pos_ += n;
     }
 
@@ -466,11 +442,11 @@ void applyGrainPass(ImageReader& reader, ImageWriter& writer,
         for (int64_t y0 = 0; y0 < height; y0 += tileSize) {
             int bh = static_cast<int>(std::min<int64_t>(tileSize, height - y0));
             reader.readRows(bh, band.data());
-            toWorking(cmIn, band.data(), static_cast<int>(width * bh), ch);
+            toWorkingEncoded(cmIn, band.data(), static_cast<int>(width * bh), ch);
             stack.pointOps.apply(band.data(), static_cast<int>(width * bh), ch);
             processBand(band.data(), width, bh, ch, 0, y0, width, height,
                         stack, tileSize, opt.threads);
-            fromWorking(cmOut, band.data(), static_cast<int>(width * bh), ch);
+            fromWorkingEncoded(cmOut, band.data(), static_cast<int>(width * bh), ch);
             writer.writeRows(bh, band.data());
             if (opt.progress) opt.progress(std::min(y0 + tileSize, height), height);
         }
@@ -492,8 +468,8 @@ void applyGrainPass(ImageReader& reader, ImageWriter& writer,
         size_t old = window.size();
         window.resize(old + add * rowVals);
         reader.readRows(static_cast<int>(add), window.data() + old);
-        toWorking(cmIn, window.data() + old,
-                  static_cast<int>(add * width), ch);
+        toWorkingEncoded(cmIn, window.data() + old,
+                         static_cast<int>(add * width), ch);
         // Base point ops run before any layer (including neighborhood
         // layers, whose padded luma is built from these adjusted rows).
         stack.pointOps.apply(window.data() + old,
@@ -548,7 +524,7 @@ void applyGrainPass(ImageReader& reader, ImageWriter& writer,
         processBand(band.data(), width, bh, ch, 0, y0, width, height, stack,
                     tileSize, opt.threads, lumaPlane.data(), m,
                     wantColor ? colorPlane.data() : nullptr);
-        fromWorking(cmOut, band.data(), static_cast<int>(width * bh), ch);
+        fromWorkingEncoded(cmOut, band.data(), static_cast<int>(width * bh), ch);
         writer.writeRows(bh, band.data());
 
         // Next band needs rows from y1 - m onward.

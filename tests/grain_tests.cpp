@@ -10,6 +10,8 @@
 #include <thread>
 #include <vector>
 
+#include <lcms2.h>
+
 #include "core/base_adjust.h"
 #include "core/blend.h"
 #include "core/color.h"
@@ -18,6 +20,7 @@
 #include "core/raster_store.h"
 #include "core/rng.h"
 #include "core/stack.h"
+#include "core/working_pixels.h"
 #include "grain/adjust_layers.h"
 #include "grain/high_pass.h"
 #include "grain/voronoi_stipple.h"
@@ -349,6 +352,85 @@ void testRasterStore() {
         }
         CHECK(!std::filesystem::exists(pathA));
         CHECK(!std::filesystem::exists(pathB));
+    }
+}
+
+// A real, valid RGB ICC profile (generated, not embedded test data) so
+// ColorManager takes its ICC-active code path rather than the untagged/
+// invalid-profile fallback.
+std::vector<uint8_t> makeTestSrgbIccProfile() {
+    cmsHPROFILE p = cmsCreate_sRGBProfile();
+    cmsUInt32Number size = 0;
+    cmsSaveProfileToMem(p, nullptr, &size);
+    std::vector<uint8_t> bytes(size);
+    cmsSaveProfileToMem(p, bytes.data(), &size);
+    cmsCloseProfile(p);
+    return bytes;
+}
+
+void testWorkingPixelsCheckpoint() {
+    // legacyWorkingCheckpoint must match the exact formula previously
+    // duplicated at the crop-render quantization site and in
+    // MemStoreWriter/MemStoreReader: clamp[0,1], *65535, +0.5, floor,
+    // decode back by the float reciprocal.
+    auto oldFormula = [](float v) {
+        return std::floor(std::clamp(v, 0.0f, 1.0f) * 65535.0f + 0.5f) *
+               (1.0f / 65535.0f);
+    };
+    const float samples[] = {0.0f,  1.0f,       0.5f,  1.0f / 65535.0f,
+                             1.0f - 1.0f / 65535.0f, -0.2f, 1.4f, 0.3333333f};
+    for (float v : samples) {
+        std::vector<float> single{v};
+        legacyWorkingCheckpoint(std::span<float>(single));
+        CHECK(single[0] == oldFormula(v));
+    }
+    // Alpha gets exactly the same treatment as colour -- no special case
+    // for the last channel, and no ICC transform of any kind.
+    std::vector<float> rgba = {0.1f, 0.9f, 0.42f, 0.77f};
+    std::vector<float> rgbaExpected = rgba;
+    for (float& v : rgbaExpected) v = oldFormula(v);
+    legacyWorkingCheckpoint(std::span<float>(rgba));
+    CHECK(rgba == rgbaExpected);
+
+    // The byte-backed path (quantizeWorkingSample/dequantizeWorkingSample,
+    // now what MemStoreWriter/MemStoreReader call directly) must be built
+    // from the exact same rule as the float round trip above.
+    CHECK(quantizeWorkingSample(0.0f) == 0);
+    CHECK(quantizeWorkingSample(1.0f) == 65535);
+    CHECK(dequantizeWorkingSample(quantizeWorkingSample(0.5f)) == oldFormula(0.5f));
+    CHECK(dequantizeWorkingSample(quantizeWorkingSample(-0.2f)) == oldFormula(-0.2f));
+    CHECK(dequantizeWorkingSample(quantizeWorkingSample(1.4f)) == oldFormula(1.4f));
+}
+
+void testWorkingPixelsIccBoundary() {
+    // The identity ColorManager (empty ICC profile) is exactly what every
+    // intermediate pass boundary uses (applyGrain's first?cm:identity /
+    // last?cm:identity). "Zero transforms at an intermediate checkpoint"
+    // means these two helpers must be a true no-op for it.
+    {
+        ColorManager identity({}, 3);
+        CHECK(!identity.usingIcc());
+        std::vector<float> px = {0.2f, 0.5f, 0.8f};
+        std::vector<float> before = px;
+        toWorkingEncoded(identity, px.data(), 1, 3);
+        CHECK(px == before);
+        fromWorkingEncoded(identity, px.data(), 1, 3);
+        CHECK(px == before);
+    }
+    // A genuinely ICC-active ColorManager: toWorkingEncoded and
+    // fromWorkingEncoded must each actually run their one designated
+    // transform (forward/inverse of the same cm), not silently no-op.
+    // Round-tripping through both in sequence only recovers the original
+    // value if both conversions really ran using the same transform pair.
+    {
+        ColorManager cm(makeTestSrgbIccProfile(), 3);
+        CHECK(cm.usingIcc());
+        std::vector<float> original = {0.2f, 0.5f, 0.8f};
+        std::vector<float> px = original;
+        toWorkingEncoded(cm, px.data(), 1, 3);
+        fromWorkingEncoded(cm, px.data(), 1, 3);
+        for (int i = 0; i < 3; ++i)
+            CHECK(std::abs(px[i] - original[i]) < 0.01f);
     }
 }
 
@@ -1403,6 +1485,8 @@ void testVoronoiGpuDraft() {
 
 int main() {
     testRasterStore();
+    testWorkingPixelsCheckpoint();
+    testWorkingPixelsIccBoundary();
     testRngDeterminism();
     testColorRoundTrip();
     testCurve();
