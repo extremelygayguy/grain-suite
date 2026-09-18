@@ -60,6 +60,26 @@ struct GrainStack {
     std::vector<GrainLayer> layers;
 };
 
+// True when running this stack cannot change a single sample: the base
+// point ops are the exact identity and every layer is either disabled or
+// has non-positive opacity (the same skip condition the pipeline itself
+// applies before touching a layer). Deliberately conservative — any
+// enabled, positive-opacity layer counts as non-identity even if its
+// effect happens to be a mathematical no-op, so a false negative merely
+// costs the normal processing path, never a wrong result.
+//
+// Limitation: an *enabled* edit still runs through the legacy bounded
+// working gamut (source -> linear -> clamped encoded sRGB and back), so
+// wide-gamut ICC pixels can clip there. Only a genuinely identity stack
+// bypasses that round trip; extending the working space is a separate
+// design decision, not part of this predicate.
+inline bool isEffectiveIdentity(const GrainStack& stack) {
+    if (!stack.pointOps.isIdentity()) return false;
+    for (const GrainLayer& layer : stack.layers)
+        if (layer.enabled && layer.opacity > 0.0f) return false;
+    return true;
+}
+
 // Parses the preset JSON schema:
 // { "name": ..., "grainLayers": [ { "type": "filmGrain"|"stochastic"|
 //   "spectral", "parameters": {...}, "opacity": 0..1, "blendMode": ...,

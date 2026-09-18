@@ -200,6 +200,13 @@ void processBand(float* band, int64_t width, int bandH, int channels,
 
 // Converts a freshly-read chunk of rows to the encoded working domain
 // (only needed for ICC sources; profile-free input is already sRGB-encoded).
+//
+// Known limitation: linearToSrgb() clamps to [0,1], so any source colour
+// outside the sRGB gamut (negative or >1 linear components from a
+// wide-gamut profile) is clipped here. applyGrain() sidesteps this round
+// trip entirely for a genuinely identity stack (isEffectiveIdentity), but
+// an enabled edit still uses this legacy bounded working gamut — extending
+// it is a separate design decision.
 void toWorking(const ColorManager& cm, float* rows, int pixels, int channels) {
     if (!cm.usingIcc()) return;
     cm.toLinear(rows, pixels);
@@ -412,6 +419,25 @@ void applyGrainPass(ImageReader& reader, ImageWriter& writer,
                     const GrainStack& stack, const ColorManager& cmIn,
                     const ColorManager& cmOut, const PipelineOptions& opt);
 
+// Streams source rows straight to the writer with no colour-management
+// round trip and no processing: the writer still owns depth quantization,
+// and ICC bytes/alpha are the caller's and the source's, untouched here.
+// Bands are opt.tileSize rows, so memory stays O(width * tileSize).
+void streamIdentity(ImageReader& reader, ImageWriter& writer,
+                    const PipelineOptions& opt) {
+    const ImageInfo& info = reader.info();
+    const int64_t height = info.height;
+    const int tileSize = opt.tileSize; // validated to [64, 1024] by the caller
+    std::vector<float> band(static_cast<size_t>(info.width) * tileSize *
+                            info.channels);
+    for (int64_t y0 = 0; y0 < height; y0 += tileSize) {
+        int bh = static_cast<int>(std::min<int64_t>(tileSize, height - y0));
+        reader.readRows(bh, band.data());
+        writer.writeRows(bh, band.data());
+        if (opt.progress) opt.progress(std::min(y0 + tileSize, height), height);
+    }
+}
+
 } // namespace
 
 void applyGrain(ImageReader& reader, ImageWriter& writer,
@@ -421,6 +447,13 @@ void applyGrain(ImageReader& reader, ImageWriter& writer,
     // std::clamp() bound computation below, whose lower bound is derived
     // from opt.tileSize and can exceed its upper bound for large values.
     validatePipelineOptions(opt);
+    // A stack that cannot change any sample must not take the working-
+    // space round trip: for an ICC source that round trip clamps
+    // out-of-sRGB-gamut colours even when nothing was edited.
+    if (isEffectiveIdentity(stack)) {
+        streamIdentity(reader, writer, opt);
+        return;
+    }
     std::vector<GrainStack> passes = splitIntoPasses(stack);
     if (passes.size() == 1) {
         applyGrainPass(reader, writer, stack, cm, cm, opt);

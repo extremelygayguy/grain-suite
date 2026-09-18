@@ -820,6 +820,239 @@ void testTask7ExplicitIccInterpretation() {
     CHECK(!throwsException([&] { GrayConverter conv(grayIcc, 1, gs); }));
 }
 
+// Rec.2020-primaries RGB profile: its saturated colours land outside the
+// sRGB gamut, i.e. negative linear-sRGB components after conversion.
+std::vector<uint8_t> makeWideGamutRgbIcc() {
+    cmsCIExyY d65 = {0.3127, 0.3290, 1.0};
+    cmsCIExyYTRIPLE p2020 = {
+        {0.708, 0.292, 1.0}, {0.170, 0.797, 1.0}, {0.131, 0.046, 1.0}};
+    cmsToneCurve* g = cmsBuildGamma(nullptr, 2.2);
+    cmsToneCurve* curves[3] = {g, g, g};
+    cmsHPROFILE p = cmsCreateRGBProfile(&d65, &p2020, curves);
+    cmsFreeToneCurve(g);
+    return saveProfileBytes(p);
+}
+
+// Reader over explicit UNORM16 samples (k/65535) with a chosen embedded
+// profile, so exact-sample identity can be asserted.
+class SamplesReader final : public ImageReader {
+public:
+    SamplesReader(int64_t w, int64_t h, int ch, std::vector<uint8_t> icc) {
+        info_.width = w;
+        info_.height = h;
+        info_.channels = ch;
+        info_.bitDepth = 16;
+        info_.icc = std::move(icc);
+        raw_.resize(static_cast<size_t>(w) * h * ch);
+        for (int64_t y = 0; y < h; ++y)
+            for (int64_t x = 0; x < w; ++x)
+                for (int c = 0; c < ch; ++c) {
+                    const uint32_t v = static_cast<uint32_t>(
+                        x * 977 + y * 4099 + c * 20011 + x * y * 31);
+                    raw_[(static_cast<size_t>(y) * w + x) * ch + c] =
+                        static_cast<uint16_t>(v & 0xFFFF);
+                }
+        // Saturated primaries first, so wide-gamut sources hit the
+        // out-of-sRGB region; alpha (4th channel) is left as generated.
+        if (ch >= 3) {
+            const uint16_t sat[5][3] = {{65535, 0, 0},
+                                        {0, 65535, 0},
+                                        {0, 0, 65535},
+                                        {0, 65535, 65535},
+                                        {65535, 65535, 0}};
+            for (int i = 0; i < 5; ++i)
+                for (int c = 0; c < 3; ++c)
+                    raw_[static_cast<size_t>(i) * ch + c] = sat[i][c];
+        } else {
+            raw_[0] = 0;
+            raw_[1] = 65535;
+        }
+        data_.resize(raw_.size());
+        for (size_t i = 0; i < raw_.size(); ++i)
+            data_[i] = static_cast<float>(raw_[i]) / 65535.0f;
+    }
+    const ImageInfo& info() const override { return info_; }
+    void readRows(int count, float* dst) override {
+        const size_t n = static_cast<size_t>(count) * info_.width * info_.channels;
+        std::memcpy(dst, data_.data() + pos_, n * sizeof(float));
+        pos_ += n;
+    }
+    const std::vector<uint16_t>& raw() const { return raw_; }
+    const std::vector<float>& floats() const { return data_; }
+
+private:
+    ImageInfo info_;
+    std::vector<uint16_t> raw_;
+    std::vector<float> data_;
+    size_t pos_ = 0;
+};
+
+// Counts ICC transform invocations while still delegating to the real ones.
+class CountingColorManager final : public ColorManager {
+public:
+    using ColorManager::ColorManager;
+    void toLinear(float* row, int n) const override {
+        ++toCalls;
+        ColorManager::toLinear(row, n);
+    }
+    void fromLinear(float* row, int n) const override {
+        ++fromCalls;
+        ColorManager::fromLinear(row, n);
+    }
+    mutable int toCalls = 0;
+    mutable int fromCalls = 0;
+};
+
+// Quantizes to UNORM8 with the TIFF writer's exact formula, so depth
+// conversion being the *writer's* job can be asserted through the shortcut.
+class Unorm8Writer final : public ImageWriter {
+public:
+    std::vector<uint8_t> data;
+    int writeCalls = 0;
+    void writeRows(int count, const float* src) override {
+        ++writeCalls;
+        const size_t n = static_cast<size_t>(count) * rowVals;
+        for (size_t i = 0; i < n; ++i)
+            data.push_back(static_cast<uint8_t>(
+                std::clamp(src[i], 0.0f, 1.0f) * 255.0f + 0.5f));
+    }
+    void finish() override {}
+    size_t rowVals = 0;
+};
+
+uint16_t toUnorm16(float v) {
+    return static_cast<uint16_t>(std::clamp(v, 0.0f, 1.0f) * 65535.0f + 0.5f);
+}
+
+void testTask8IdentityBypass() {
+    // ---- isEffectiveIdentity predicate ----
+    {
+        GrainStack empty;
+        CHECK(isEffectiveIdentity(empty));
+        // Disabled and zero-opacity layers are no-ops...
+        CHECK(isEffectiveIdentity(loadStackFromJson(R"({"grainLayers":[
+            {"type":"filmGrain","enabled":false,"opacity":0.8},
+            {"type":"invert","opacity":0.0}]})")));
+        // ...but any enabled, positive-opacity layer is not identity, even
+        // at a tiny opacity (conservative by design).
+        CHECK(!isEffectiveIdentity(loadStackFromJson(R"({"grainLayers":[
+            {"type":"filmGrain","opacity":0.01}]})")));
+        CHECK(!isEffectiveIdentity(loadStackFromJson(R"({"grainLayers":[
+            {"type":"invert"}]})")));
+        // A non-identity base point op is never identity.
+        CHECK(!isEffectiveIdentity(
+            loadStackFromJson(R"({"base":{"gamma":1.2},"grainLayers":[]})")));
+        CHECK(!isEffectiveIdentity(loadStackFromJson(
+            R"({"base":{"levels":{"inBlack":0.1}},"grainLayers":[]})")));
+        CHECK(!isEffectiveIdentity(loadStackFromJson(
+            R"({"base":{"curve":[[0,0],[0.5,0.6],[1,1]]},"grainLayers":[]})")));
+        // A base clarity becomes an enabled hidden layer -> not identity.
+        CHECK(!isEffectiveIdentity(loadStackFromJson(
+            R"({"base":{"clarity":0.4},"grainLayers":[]})")));
+    }
+
+    const std::vector<uint8_t> wideIcc = makeWideGamutRgbIcc();
+    const std::vector<uint8_t> grayIcc = makeTestGrayIcc(2.2);
+
+    // Fixture sanity: a saturated wide-gamut green really does convert to a
+    // component outside [0,1] linear sRGB — the region the old round trip
+    // clamped away even for an unedited image.
+    {
+        ColorManager cm(wideIcc, 3);
+        float px[3] = {0.0f, 1.0f, 0.0f};
+        cm.toLinear(px, 1);
+        CHECK(px[0] < -1e-4f || px[0] > 1.0f + 1e-4f ||
+              px[2] < -1e-4f || px[2] > 1.0f + 1e-4f);
+    }
+
+    struct Case {
+        const char* name;
+        int channels;
+        std::vector<uint8_t> icc;
+    };
+    const std::vector<Case> cases = {
+        {"gray+ICC", 1, grayIcc},
+        {"RGB wide-gamut ICC", 3, wideIcc},
+        {"RGBA wide-gamut ICC", 4, wideIcc},
+        {"RGB untagged", 3, {}},
+    };
+    const int64_t W = 64, H = 150; // 3 bands at tileSize 64
+    for (const Case& c : cases) {
+        const int failuresBefore = failures;
+        // Empty stack and a stack of only disabled/zero-opacity layers.
+        for (const char* stackJson :
+             {R"({"grainLayers":[]})",
+              R"({"grainLayers":[{"type":"filmGrain","enabled":false},
+                                 {"type":"invert","opacity":0}]})"}) {
+            GrainStack stack = loadStackFromJson(stackJson);
+            SamplesReader reader(W, H, c.channels, c.icc);
+            CountingColorManager cm(c.icc, c.channels);
+            MemWriter writer;
+            writer.rowVals = static_cast<size_t>(W) * c.channels;
+            PipelineOptions opt;
+            opt.tileSize = 64;
+            int64_t lastDone = -1, lastTotal = -1;
+            opt.progress = [&](int64_t d, int64_t t) {
+                lastDone = d;
+                lastTotal = t;
+            };
+            applyGrain(reader, writer, stack, cm, opt);
+
+            // No processing transform ran at all...
+            CHECK(cm.toCalls == 0 && cm.fromCalls == 0);
+            // ...and every sample is bit-identical, hence UNORM16-identical.
+            CHECK(writer.data.size() == reader.floats().size());
+            CHECK(writer.data == reader.floats());
+            bool unormSame = writer.data.size() == reader.raw().size();
+            for (size_t i = 0; unormSame && i < writer.data.size(); ++i)
+                unormSame = toUnorm16(writer.data[i]) == reader.raw()[i];
+            CHECK(unormSame);
+            CHECK(lastDone == H && lastTotal == H); // progress still reported
+        }
+        if (failures != failuresBefore)
+            std::printf("  ^ in identity-bypass case: %s\n", c.name);
+    }
+
+    // The writer still owns depth conversion through the shortcut: an 8-bit
+    // quantizing writer receives exactly quantize8(source).
+    {
+        GrainStack stack = loadStackFromJson(R"({"grainLayers":[]})");
+        SamplesReader reader(W, H, 3, wideIcc);
+        CountingColorManager cm(wideIcc, 3);
+        Unorm8Writer writer;
+        writer.rowVals = static_cast<size_t>(W) * 3;
+        PipelineOptions opt;
+        opt.tileSize = 64;
+        applyGrain(reader, writer, stack, cm, opt);
+        CHECK(writer.writeCalls == 3); // 64 + 64 + 22 rows
+        bool same = writer.data.size() == reader.floats().size();
+        for (size_t i = 0; same && i < writer.data.size(); ++i)
+            same = writer.data[i] ==
+                   static_cast<uint8_t>(reader.floats()[i] * 255.0f + 0.5f);
+        CHECK(same);
+        CHECK(cm.toCalls == 0);
+    }
+
+    // Non-identity stacks must NOT take the shortcut: the ICC transforms
+    // run, and (for an edit that changes samples) the output differs.
+    {
+        for (const char* stackJson :
+             {R"({"base":{"gamma":1.2},"grainLayers":[]})",
+              R"({"grainLayers":[{"type":"invert"}]})"}) {
+            GrainStack stack = loadStackFromJson(stackJson);
+            SamplesReader reader(W, H, 3, wideIcc);
+            CountingColorManager cm(wideIcc, 3);
+            MemWriter writer;
+            writer.rowVals = static_cast<size_t>(W) * 3;
+            PipelineOptions opt;
+            opt.tileSize = 64;
+            applyGrain(reader, writer, stack, cm, opt);
+            CHECK(cm.toCalls > 0 && cm.fromCalls > 0);
+            CHECK(writer.data != reader.floats());
+        }
+    }
+}
+
 void testRngDeterminism() {
     CHECK(hashCoords(1, 5, -7, 3) == hashCoords(1, 5, -7, 3));
     CHECK(hashCoords(1, 5, -7, 3) != hashCoords(2, 5, -7, 3));
@@ -1877,6 +2110,7 @@ int main() {
     testTask5PairedBoundsAndDomains();
     testTask6InkStippleNoiseAmount();
     testTask7ExplicitIccInterpretation();
+    testTask8IdentityBypass();
     testRngDeterminism();
     testColorRoundTrip();
     testCurve();

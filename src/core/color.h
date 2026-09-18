@@ -56,12 +56,15 @@ public:
     // std::runtime_error otherwise, including if LCMS fails to build the
     // resulting transform.
     ColorManager(const std::vector<uint8_t>& iccProfile, int channels);
-    ~ColorManager();
+    virtual ~ColorManager();
     ColorManager(const ColorManager&) = delete;
     ColorManager& operator=(const ColorManager&) = delete;
 
-    void toLinear(float* row, int pixelCount) const;
-    void fromLinear(float* row, int pixelCount) const;
+    // Virtual only so a test can subclass and count transform invocations
+    // (to prove an identity export performs none); called once per band,
+    // never per pixel, so the dispatch cost is immaterial.
+    virtual void toLinear(float* row, int pixelCount) const;
+    virtual void fromLinear(float* row, int pixelCount) const;
     bool usingIcc() const { return fwd_ != nullptr; }
 
 private:
