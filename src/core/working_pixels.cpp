@@ -1,7 +1,5 @@
 #include "core/working_pixels.h"
 
-#include <cstddef>
-
 namespace grain {
 
 void toWorkingEncoded(const ColorManager& cm, float* rows, int pixels,
@@ -26,14 +24,17 @@ void fromWorkingEncoded(const ColorManager& cm, float* rows, int pixels,
     cm.fromLinear(rows, pixels);
 }
 
-uint16_t legacyWorkingQuantize(float v) {
-    // Same as std::clamp(v, 0, 1) for every non-NaN v; NaN falls to 0.
-    const float c = v > 0.0f ? (v < 1.0f ? v : 1.0f) : 0.0f;
-    return static_cast<uint16_t>(c * 65535.0f + 0.5f);
+void quantizeWorkingRow(const float* src, uint16_t* dst, size_t n) {
+    for (size_t i = 0; i < n; ++i) dst[i] = quantizeWorkingSample(src[i]);
+}
+
+void dequantizeWorkingRow(const uint16_t* src, float* dst, size_t n) {
+    for (size_t i = 0; i < n; ++i) dst[i] = dequantizeWorkingSample(src[i]);
 }
 
 void legacyWorkingCheckpoint(std::span<float> samples) {
-    for (float& s : samples) s = legacyWorkingDequantize(legacyWorkingQuantize(s));
+    for (float& s : samples)
+        s = dequantizeWorkingSample(quantizeWorkingSample(s));
 }
 
 } // namespace grain

@@ -1091,12 +1091,61 @@ void testTask9WorkingCheckpoint() {
     bool bytesMatch = true;
     for (float v : samples)
         bytesMatch = bytesMatch &&
-                     legacyWorkingQuantize(v) ==
+                     quantizeWorkingSample(v) ==
                          static_cast<uint16_t>(std::clamp(v, 0.0f, 1.0f) * 65535.0f + 0.5f);
     CHECK(bytesMatch);
 
-    // A NaN sample quantizes to 0 instead of an undefined conversion.
-    CHECK(legacyWorkingQuantize(std::nanf("")) == 0);
+    // ---- NaN -> 0 (the one deliberate deviation), and non-finite ends ----
+    const float kNaN = std::nanf("");
+    const float kNegNaN = -std::nanf("");
+    const float kInf = std::numeric_limits<float>::infinity();
+    CHECK(quantizeWorkingSample(kNaN) == 0);
+    CHECK(quantizeWorkingSample(kNegNaN) == 0);
+    CHECK(quantizeWorkingSample(kInf) == 65535);
+    CHECK(quantizeWorkingSample(-kInf) == 0);
+    {
+        std::vector<float> nan3 = {kNaN, kNegNaN, 0.5f};
+        legacyWorkingCheckpoint(nan3);
+        CHECK(sameBits(nan3[0], 0.0f) && sameBits(nan3[1], 0.0f));
+        CHECK(sameBits(nan3[2], cropCheckpointReference(0.5f)));
+        uint16_t q[2];
+        const float in[2] = {kNaN, 1.0f};
+        quantizeWorkingRow(in, q, 2);
+        CHECK(q[0] == 0 && q[1] == 65535);
+    }
+
+    // ---- dequantize is exactly q * (1.0f / 65535.0f) for every q ----
+    {
+        bool same = true;
+        for (uint32_t q = 0; q <= 65535; ++q)
+            same = same && sameBits(dequantizeWorkingSample(static_cast<uint16_t>(q)),
+                                    static_cast<float>(q) * (1.0f / 65535.0f));
+        CHECK(same);
+    }
+
+    // ---- row helpers == the per-sample helpers, element by element ----
+    {
+        std::vector<uint16_t> rowQ(samples.size());
+        quantizeWorkingRow(samples.data(), rowQ.data(), samples.size());
+        bool qSame = true;
+        for (size_t i = 0; i < samples.size(); ++i)
+            qSame = qSame && rowQ[i] == quantizeWorkingSample(samples[i]);
+        CHECK(qSame);
+
+        std::vector<uint16_t> allQ(65536);
+        for (uint32_t q = 0; q <= 65535; ++q) allQ[q] = static_cast<uint16_t>(q);
+        std::vector<float> rowF(allQ.size());
+        dequantizeWorkingRow(allQ.data(), rowF.data(), allQ.size());
+        bool dSame = true;
+        for (size_t i = 0; i < allQ.size(); ++i)
+            dSame = dSame && sameBits(rowF[i], dequantizeWorkingSample(allQ[i]));
+        CHECK(dSame);
+
+        // n == 0 touches nothing.
+        uint16_t sentinel = 1234;
+        quantizeWorkingRow(samples.data(), &sentinel, 0);
+        CHECK(sentinel == 1234);
+    }
 
     // ---- alpha follows the same rule (RGBA, alpha at every threshold) ----
     std::vector<float> rgba;
@@ -1112,6 +1161,41 @@ void testTask9WorkingCheckpoint() {
     for (size_t i = 0; i < rgba.size(); ++i)
         alphaSame = alphaSame && sameBits(rgbaOut[i], cropCheckpointReference(rgba[i]));
     CHECK(alphaSame);
+
+    // ---- boundary helpers are exact no-ops under an identity ColorManager
+    // (what every intermediate pass boundary uses), for 1/3/4 channels ----
+    for (int ch : {1, 3, 4}) {
+        CountingColorManager identity({}, ch);
+        CHECK(!identity.usingIcc());
+        std::vector<float> px(static_cast<size_t>(ch) * 8);
+        for (size_t i = 0; i < px.size(); ++i)
+            px[i] = 0.03f + 0.11f * static_cast<float>(i % 9); // includes >1
+        std::vector<float> before = px;
+        toWorkingEncoded(identity, px.data(), 8, ch);
+        CHECK(px == before);
+        fromWorkingEncoded(identity, px.data(), 8, ch);
+        CHECK(px == before);
+        CHECK(identity.toCalls == 0 && identity.fromCalls == 0);
+    }
+    // With an active profile, alpha is never profile-transformed: it is
+    // bit-identical after the input and again after the output boundary.
+    {
+        const std::vector<uint8_t> wide = makeWideGamutRgbIcc();
+        CountingColorManager cm(wide, 4);
+        CHECK(cm.usingIcc());
+        std::vector<float> px = {0.0f, 1.0f, 0.0f, 0.37f,  0.5f, 0.2f, 0.9f, 0.0f,
+                                 0.1f, 0.1f, 0.1f, 1.0f,   0.7f, 0.6f, 0.5f, 0.6180339f};
+        std::vector<float> alphaBefore;
+        for (size_t i = 3; i < px.size(); i += 4) alphaBefore.push_back(px[i]);
+        toWorkingEncoded(cm, px.data(), 4, 4);
+        bool alphaSame = true;
+        for (size_t i = 0; i < 4; ++i) alphaSame = alphaSame && sameBits(px[i * 4 + 3], alphaBefore[i]);
+        CHECK(alphaSame);
+        fromWorkingEncoded(cm, px.data(), 4, 4);
+        for (size_t i = 0; i < 4; ++i) alphaSame = alphaSame && sameBits(px[i * 4 + 3], alphaBefore[i]);
+        CHECK(alphaSame);
+        CHECK(cm.toCalls == 1 && cm.fromCalls == 1); // one call per boundary
+    }
 
     // ---- boundary transform counts through a real multi-pass export ----
     // Two- and three-pass stacks (input:composite layers split passes) with

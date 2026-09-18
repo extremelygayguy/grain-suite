@@ -350,7 +350,7 @@ public:
     void writeRows(int count, const float* src) override {
         size_t n = static_cast<size_t>(count) * s_.width * s_.channels;
         for (size_t i = 0; i < n; ++i)
-            s_.px[pos_ + i] = legacyWorkingQuantize(src[i]);
+            s_.px[pos_ + i] = quantizeWorkingSample(src[i]);
         pos_ += n;
     }
     void finish() override {}
@@ -372,7 +372,7 @@ public:
     void readRows(int count, float* dst) override {
         size_t n = static_cast<size_t>(count) * s_.width * s_.channels;
         for (size_t i = 0; i < n; ++i)
-            dst[i] = legacyWorkingDequantize(s_.px[pos_ + i]);
+            dst[i] = dequantizeWorkingSample(s_.px[pos_ + i]);
         pos_ += n;
     }
 
