@@ -42,9 +42,16 @@ public:
 
     // Neighborhood models (e.g. halation's highlight blur) return the
     // padding they need around the region, in region pixels. The pipeline
-    // then supplies edge-clamped luma of the *input image* with that
-    // margin; margin-0 models receive the running composite's luma instead.
+    // supplies at least that much edge-clamped luma of the model's selected
+    // image context (never a silently clipped window) or refuses to render.
+    // The value must be non-negative. Clamping happens only at true image
+    // edges, never at an internal tile boundary.
     virtual int lumaMarginFor(int64_t /*imageWidth*/) const { return 0; }
+
+    // Extra per-worker working memory (bytes) this model allocates while
+    // rendering a region of up to width x height, beyond the tile output
+    // and luma buffers the pipeline owns. Used only by resource preflight.
+    virtual uint64_t workspaceBytes(int /*width*/, int /*height*/) const { return 0; }
 
     // Models that sample the input image's *color* (e.g. pointillist marks
     // picking up paint from the photo) return true; the pipeline then fills

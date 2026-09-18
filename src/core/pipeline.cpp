@@ -11,6 +11,9 @@
 #include <stdexcept>
 #include <string>
 
+#include <cassert>
+
+#include "core/render_budget.h"
 #include "core/working_pixels.h"
 
 namespace grain {
@@ -113,6 +116,8 @@ void processBand(float* band, int64_t width, int bandH, int channels,
                     // composite is never used as a model's image context.
                     const int slot = stageCtx->slotOfLayer[layerIdx];
                     const float* plane = stageCtx->paddedLuma[slot];
+                    assert(margin >= layer.model->lumaMarginFor(imgW) &&
+                           "supplied context margin below the model's declared support");
                     if (margin > 0 && layer.model->lumaMarginFor(imgW) > 0) {
                         region.lumaMargin = margin;
                         region.lumaStride = paddedStride;
@@ -244,7 +249,7 @@ int stackLumaMargin(const GrainStack& stack, int64_t imageWidth) {
     for (const GrainLayer& layer : stack.layers)
         if (layer.enabled && layer.model && layer.opacity > 0.0f)
             m = std::max(m, layer.model->lumaMarginFor(imageWidth));
-    return std::min(m, 512);
+    return m;
 }
 
 bool stackWantsColor(const GrainStack& stack) {
@@ -374,11 +379,48 @@ void renderStackOnCrop(float* pixels, const RenderRegion& coreRegion,
 
 namespace {
 
-// Largest per-layer luma context the executor supplies. A layer that asks
-// for more is refused with an explicit error rather than being handed a
-// silently clipped window (the legacy stackLumaMargin clip).
-constexpr int kExecutorMaxLumaMargin = 512;
-constexpr uint64_t kScratchCacheBytes = 128ull << 20;
+constexpr uint64_t kScratchCacheBytes = kScratchStoreCacheBytes;
+constexpr int kMinTile = 64, kMaxTile = 1024;
+
+int resolveThreads(int requested) {
+    return requested > 0 ? requested
+                         : static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+}
+
+// What one stage of a plan needs, derived only from the plan, the stack and
+// the image width: the same numbers drive preflight and execution.
+struct StageAnalysis {
+    int margin = 0;
+    bool useSlot[2] = {false, false};
+    bool colorSlot[2] = {false, false};
+    std::vector<const GrainModel*> models;
+    std::string widestType;
+};
+
+StageAnalysis analyseStage(const RenderStage& stage, const GrainStack& stack,
+                           int64_t width, bool inputIsSource) {
+    StageAnalysis a;
+    for (const PlannedLayer& pl : stage.layers) {
+        if (pl.layerIndex < 0 || static_cast<size_t>(pl.layerIndex) >= stack.layers.size())
+            throw std::invalid_argument("render plan references a missing layer");
+        const GrainLayer& layer = stack.layers[static_cast<size_t>(pl.layerIndex)];
+        if (!layer.model) continue;
+        a.models.push_back(layer.model.get());
+        const int m = layer.model->lumaMarginFor(width);
+        if (m < 0)
+            throw std::invalid_argument("layer '" + layer.type +
+                                        "' declares a negative context margin (" +
+                                        std::to_string(m) + ")");
+        if (m > a.margin) {
+            a.margin = m;
+            a.widestType = layer.type;
+        }
+        const int slot = (pl.modelContextId == kPostBaseSourceId || inputIsSource) ? 0 : 1;
+        a.useSlot[slot] = true;
+        if (m > 0 && layer.model->wantsColorContext()) a.colorSlot[slot] = true;
+    }
+    return a;
+}
 
 std::unique_ptr<RasterStore> makeScratchStore(int64_t w, int64_t h, int ch) {
     const uint64_t rowBytes = static_cast<uint64_t>(w) * ch * sizeof(float);
@@ -437,11 +479,90 @@ void materializePostBaseSource(ImageReader& reader, const GrainStack& stack,
     }
 }
 
+namespace {
+
+struct StageConfig {
+    int tile = kMinTile;
+    int threads = 1;
+    uint64_t bytes = 0;
+};
+
+// Picks the largest tile/worker count that fits the memory budget. Tile and
+// worker count never change the output (models are pure functions of global
+// coordinates and context comes from global stores), so shrinking them is
+// the only thing allowed to give way; iterations, radii and image size are
+// never reduced. Throws with the requested bytes when even one minimum tile
+// with its full context cannot fit.
+StageConfig chooseStageConfig(const StageAnalysis& a, int64_t width, int ch,
+                              const PipelineOptions& opt, int scratchStores,
+                              size_t stageIndex) {
+    StageConfig c;
+    c.tile = std::min(std::max(2 * a.margin, std::max(kMinTile, opt.tileSize)), kMaxTile);
+    c.threads = resolveThreads(opt.threads);
+    for (;;) {
+        StageBudgetShape shape;
+        shape.width = width;
+        shape.channels = ch;
+        shape.margin = a.margin;
+        shape.tile = c.tile;
+        const int64_t tilesX = (width + c.tile - 1) / c.tile;
+        shape.workers = static_cast<int>(std::min<int64_t>(c.threads, tilesX));
+        shape.lumaSlots = (a.useSlot[0] ? 1 : 0) + (a.useSlot[1] ? 1 : 0);
+        shape.colorSlots = (a.colorSlot[0] ? 1 : 0) + (a.colorSlot[1] ? 1 : 0);
+        shape.scratchStores = scratchStores;
+        for (const GrainModel* m : a.models)
+            shape.modelWorkspacePerWorker = std::max(
+                shape.modelWorkspacePerWorker, m->workspaceBytes(c.tile, c.tile));
+        c.bytes = estimateStageWorkingBytes(shape);
+        if (c.bytes <= opt.memoryBudgetBytes) return c;
+        if (c.threads > 1) {
+            c.threads = std::max(1, c.threads / 2);
+        } else if (c.tile > kMinTile) {
+            c.tile = std::max(kMinTile, c.tile / 2);
+        } else {
+            throw std::runtime_error(
+                "render stage " + std::to_string(stageIndex) + " needs at least " +
+                std::to_string(c.bytes) + " bytes of working memory (" +
+                std::to_string(a.margin) + " px of image context" +
+                (a.widestType.empty() ? "" : " for layer '" + a.widestType + "'") +
+                ", minimum tile " + std::to_string(kMinTile) + ", 1 worker), over the " +
+                std::to_string(opt.memoryBudgetBytes) + " byte memory budget");
+        }
+    }
+}
+
+} // namespace
+
+RenderPreflight preflightRenderPlan(const RenderPlan& plan, const GrainStack& stack,
+                                    int64_t width, int64_t height, int channels,
+                                    const PipelineOptions& opt) {
+    RenderPreflight pf;
+    const size_t S = plan.stages.size();
+    for (size_t si = 0; si < S; ++si) {
+        const RenderStage& stage = plan.stages[si];
+        const StageAnalysis a =
+            analyseStage(stage, stack, width, stage.runningCompositeId == kPostBaseSourceId);
+        const int scratchStores = 1 + (si > 0 ? 1 : 0) + (si + 1 < S ? 1 : 0);
+        const StageConfig c = chooseStageConfig(a, width, channels, opt, scratchStores, si);
+        pf.stages.push_back({c.tile, c.threads, a.margin, c.bytes});
+        pf.peakWorkingBytes = std::max(pf.peakWorkingBytes, c.bytes);
+    }
+    const uint64_t one = scratchStoreBytes(width, height, channels);
+    pf.scratchBytes = budgetMul(one, 1 + std::min<uint64_t>(2, S > 0 ? S - 1 : 0));
+    if (opt.scratchBudgetBytes != 0 && pf.scratchBytes > opt.scratchBudgetBytes)
+        throw std::runtime_error("render needs " + std::to_string(pf.scratchBytes) +
+                                 " bytes of scratch disk, over the " +
+                                 std::to_string(opt.scratchBudgetBytes) + " byte budget");
+    return pf;
+}
+
 void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
                        const RasterStore& source, ImageWriter& destination,
                        const ColorManager& outputCm, const PipelineOptions& opt) {
     const int64_t W = source.width(), H = source.height();
     const int ch = source.channels();
+    // Refuse before any scratch store is created or any destination row written.
+    const RenderPreflight pf = preflightRenderPlan(plan, stack, W, H, ch, opt);
 
     if (plan.stages.empty()) {
         const int rows = 256;
@@ -463,32 +584,18 @@ void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
         const RasterStore& input = previous ? *previous : source;
         const bool inputIsSource = stage.runningCompositeId == kPostBaseSourceId;
 
+        const StageAnalysis a = analyseStage(stage, stack, W, inputIsSource);
         GrainStack stageStack;
         StageBandContext ctx;
-        int margin = 0;
-        bool useSlot[2] = {false, false}, colorSlot[2] = {false, false};
         for (const PlannedLayer& pl : stage.layers) {
-            if (pl.layerIndex < 0 ||
-                static_cast<size_t>(pl.layerIndex) >= stack.layers.size())
-                throw std::invalid_argument("render plan references a missing layer");
-            const GrainLayer& layer = stack.layers[static_cast<size_t>(pl.layerIndex)];
-            const int slot = (pl.modelContextId == kPostBaseSourceId || inputIsSource) ? 0 : 1;
-            stageStack.layers.push_back(layer);
-            ctx.slotOfLayer.push_back(slot);
-            if (!layer.model) continue;
-            const int m = layer.model->lumaMarginFor(W);
-            if (m > kExecutorMaxLumaMargin)
-                throw std::runtime_error(
-                    "layer '" + layer.type + "' needs " + std::to_string(m) +
-                    " px of image context, more than the " +
-                    std::to_string(kExecutorMaxLumaMargin) +
-                    " px this renderer supplies; refusing to render with a clipped window");
-            margin = std::max(margin, m);
-            useSlot[slot] = true;
-            if (m > 0 && layer.model->wantsColorContext()) colorSlot[slot] = true;
+            stageStack.layers.push_back(stack.layers[static_cast<size_t>(pl.layerIndex)]);
+            ctx.slotOfLayer.push_back(
+                (pl.modelContextId == kPostBaseSourceId || inputIsSource) ? 0 : 1);
         }
+        const int margin = pf.stages[si].margin;
+        const int tile = pf.stages[si].tile;
+        const int threads = pf.stages[si].threads;
 
-        const int tile = std::min(std::max(2 * margin, std::max(64, opt.tileSize)), 1024);
         std::unique_ptr<RasterStore> output;
         if (!last) output = makeScratchStore(W, H, ch);
         const bool checkpoint = !last && plan.stages[si + 1].legacyCheckpointBefore;
@@ -500,14 +607,14 @@ void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
             input.readRect(Rect64{0, y0, W, bh}, EdgePolicy::Clamp, band.data());
             for (int slot = 0; slot < 2; ++slot) {
                 ctx.paddedLuma[slot] = ctx.paddedColor[slot] = nullptr;
-                if (!useSlot[slot]) continue;
+                if (!a.useSlot[slot]) continue;
                 buildContextPlanes(slot == 0 ? source : input, y0, bh, margin,
-                                   colorSlot[slot], luma[slot], color[slot]);
+                                   a.colorSlot[slot], luma[slot], color[slot]);
                 ctx.paddedLuma[slot] = luma[slot].data();
-                if (colorSlot[slot]) ctx.paddedColor[slot] = color[slot].data();
+                if (a.colorSlot[slot]) ctx.paddedColor[slot] = color[slot].data();
             }
             processBand(band.data(), W, bh, ch, 0, y0, W, H, stageStack, tile,
-                        opt.threads, nullptr, margin, nullptr, false, 1.0f, &ctx);
+                        threads, nullptr, margin, nullptr, false, 1.0f, &ctx);
             const size_t vals = static_cast<size_t>(W) * bh * ch;
             if (last) {
                 fromWorkingEncoded(outputCm, band.data(), static_cast<int>(W * bh), ch);
@@ -527,6 +634,8 @@ void applyGrain(ImageReader& reader, ImageWriter& writer,
                 const PipelineOptions& opt) {
     const RenderPlan plan = makeRenderPlan(stack);
     const ImageInfo& info = reader.info();
+    // Fail before creating scratch storage or touching the destination.
+    preflightRenderPlan(plan, stack, info.width, info.height, info.channels, opt);
     std::unique_ptr<RasterStore> source =
         makeScratchStore(info.width, info.height, info.channels);
     materializePostBaseSource(reader, stack, cm, *source);

@@ -8,6 +8,7 @@
 #pragma once
 #include <cstdint>
 #include <functional>
+#include <vector>
 
 #include "core/color.h"
 #include "core/raster_store.h"
@@ -20,6 +21,13 @@ namespace grain {
 struct PipelineOptions {
     int tileSize = 512;
     int threads = 0; // 0 = hardware concurrency
+    // Working-memory budget for one render stage (band buffer, padded
+    // context planes, per-worker tile buffers, scratch caches). Tile size and
+    // worker count shrink to fit; a render that cannot fit even one minimum
+    // tile with its full context is refused, never degraded.
+    uint64_t memoryBudgetBytes = 4ull << 30;
+    // Scratch-disk budget for intermediate stores; 0 = unlimited.
+    uint64_t scratchBudgetBytes = 0;
     // Called after each band: (rowsDone, totalRows).
     std::function<void(int64_t, int64_t)> progress;
 };
@@ -29,6 +37,25 @@ struct PipelineOptions {
 void applyGrain(ImageReader& reader, ImageWriter& writer,
                 const GrainStack& stack, const ColorManager& cm,
                 const PipelineOptions& opt = {});
+
+// What a plan needs, computed from the plan and image shape alone (no
+// image-sized allocation). Throws std::runtime_error naming the requested
+// bytes and the offending layer when it cannot fit the budgets, so callers
+// can refuse before creating a destination file.
+struct RenderPreflight {
+    struct Stage {
+        int tile;
+        int threads;
+        int margin;
+        uint64_t workingBytes;
+    };
+    std::vector<Stage> stages;
+    uint64_t peakWorkingBytes = 0;
+    uint64_t scratchBytes = 0;
+};
+RenderPreflight preflightRenderPlan(const RenderPlan& plan, const GrainStack& stack,
+                                    int64_t width, int64_t height, int channels,
+                                    const PipelineOptions& opt = {});
 
 // Reads `reader` once into `out` (Float32, same shape as the reader) in the
 // encoded working domain after the stack's BasePointOps: the immutable

@@ -5,6 +5,8 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <atomic>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -21,6 +23,7 @@
 #include "core/curve.h"
 #include "core/pipeline.h"
 #include "core/raster_store.h"
+#include "core/render_budget.h"
 #include "core/render_plan.h"
 #include "core/rng.h"
 #include "core/stack.h"
@@ -655,12 +658,111 @@ void testRenderPlanExecution() {
         CHECK(maxNoQuantErr > 1e-6);
     }
 
-    // Layers that ask for more context than the executor supplies are
-    // refused explicitly instead of rendering with a silently clipped window.
+}
+
+// Declares a context margin and records what it is actually handed.
+class MarginProbe final : public GrainModel {
+public:
+    explicit MarginProbe(int margin) : margin_(margin) {}
+    int lumaMarginFor(int64_t) const override { return margin_; }
+    void render(const RenderRegion& r, const float*, float* out) const override {
+        seenMargin_.store(r.lumaMargin);
+        for (int i = 0; i < r.width * r.height * 3; ++i) out[i] = 0.0f;
+    }
+    int seenMargin() const { return seenMargin_.load(); }
+
+private:
+    int margin_;
+    mutable std::atomic<int> seenMargin_{-1};
+};
+
+class CountingWriter final : public ImageWriter {
+public:
+    void writeRows(int, const float*) override { ++calls; }
+    void finish() override {}
+    int calls = 0;
+};
+
+GrainStack marginStack(std::shared_ptr<MarginProbe> m) {
+    GrainStack st;
+    GrainLayer l;
+    l.type = "marginProbe";
+    l.model = std::move(m);
+    st.layers.push_back(std::move(l));
+    return st;
+}
+
+void testHaloBudget() {
+    // No generic clamp: a 612 px request is supplied as 612, not 512.
+    {
+        auto probe = std::make_shared<MarginProbe>(612);
+        GrainStack st = marginStack(probe);
+        CHECK(stackLumaMargin(st, 200) == 612);
+        runStack(st, 64);
+        CHECK(probe->seenMargin() == 612);
+    }
+    // Default Voronoi (adaptive, spacing 16, 8 iterations) asks for more
+    // than 512 px and is no longer silently clipped to it.
     {
         GrainStack vs = loadStackFromJson(
             R"({"grainLayers": [{"type": "voronoiStipple", "parameters": {}}]})");
-        CHECK(throwsException([&] { runStack(vs, 64); }));
+        CHECK(stackLumaMargin(vs, 200) > 512);
+    }
+    // A 4000 px request under a deliberately tiny budget is refused before
+    // any destination row is written, with the requested bytes in the error.
+    {
+        GrainStack st = marginStack(std::make_shared<MarginProbe>(4000));
+        MemReader reader(200, 160, 3);
+        CountingWriter writer;
+        ColorManager cm({}, 3);
+        PipelineOptions opt;
+        opt.memoryBudgetBytes = 64ull << 20;
+        std::string msg;
+        try {
+            applyGrain(reader, writer, st, cm, opt);
+        } catch (const std::exception& e) {
+            msg = e.what();
+        }
+        CHECK(!msg.empty());
+        CHECK(writer.calls == 0);
+        const std::string key = "needs at least ";
+        size_t at = msg.find(key);
+        CHECK(at != std::string::npos);
+        if (at != std::string::npos)
+            CHECK(std::stoull(msg.substr(at + key.size())) > opt.memoryBudgetBytes);
+        CHECK(msg.find("marginProbe") != std::string::npos);
+    }
+    // A negative declared margin is rejected, naming the layer.
+    {
+        GrainStack st = marginStack(std::make_shared<MarginProbe>(-3));
+        std::string msg;
+        try {
+            preflightRenderPlan(makeRenderPlan(st), st, 200, 160, 3);
+        } catch (const std::exception& e) {
+            msg = e.what();
+        }
+        CHECK(msg.find("marginProbe") != std::string::npos);
+    }
+    // Arithmetic only (no allocation): 40000 x 40000 x 4 channels x 2 bytes.
+    CHECK(budgetMul(budgetMul(budgetMul(40000ull, 40000ull), 4ull), 2ull) ==
+          12800000000ull);
+    CHECK(scratchStoreBytes(40000, 40000, 3) == 19200000000ull);
+    CHECK(throwsException([] {
+        budgetMul(std::numeric_limits<uint64_t>::max(), 2ull);
+    }));
+    // The long edge alone never causes a refusal: memory is band-bounded.
+    {
+        GrainStack st = marginStack(std::make_shared<MarginProbe>(0));
+        RenderPlan plan = makeRenderPlan(st);
+        CHECK(!throwsException([&] { preflightRenderPlan(plan, st, 40000, 300, 3); }));
+        CHECK(!throwsException([&] { preflightRenderPlan(plan, st, 300, 40000, 3); }));
+        RenderPreflight big = preflightRenderPlan(plan, st, 40000, 40000, 3);
+        CHECK(big.scratchBytes == 19200000000ull); // source store only
+        PipelineOptions capped;
+        capped.scratchBudgetBytes = 1ull << 30;
+        CHECK(throwsException([&] {
+            preflightRenderPlan(plan, st, 40000, 40000, 3, capped);
+        }));
     }
 }
 
@@ -1737,6 +1839,7 @@ int main() {
     testWorkingPixelsIccBoundary();
     testRenderPlan();
     testRenderPlanExecution();
+    testHaloBudget();
     testRngDeterminism();
     testColorRoundTrip();
     testCurve();
