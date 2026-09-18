@@ -14,10 +14,11 @@
 //
 // Interaction: clicking the slider track jumps there, dragging is continuous,
 // and everything clamps to the descriptor's UI range. Up/Down (slider or
-// field) nudge by the base step; Shift = x10; Option/Alt = /10 where the
-// quantum permits (never for counts). Typed/pasted text is parsed exactly;
-// invalid text is rejected and the display restored. An imported off-grid
-// value is displayed unchanged and only snapped when the user edits it.
+// field) and the visible up/down stepper buttons nudge by the base step;
+// Shift = x10; Option/Alt = /10 where the quantum permits (never for
+// counts). Typed/pasted text is parsed exactly; invalid text is rejected and
+// the display restored. An imported off-grid value is displayed unchanged and
+// only snapped when the user edits it (including by clicking a stepper).
 #pragma once
 #include <QWidget>
 
@@ -53,10 +54,16 @@ signals:
 private:
     void sync();                          // controller -> slider/field text
     void announce(double value);          // live + commit for a discrete edit
+    // The one nudge operation shared by slider keys, field keys and the
+    // stepper buttons: exact integer ticks, live-then-commit, and nothing
+    // at all when the value would not change (e.g. at a bound).
+    void nudgeBy(int direction, bool shift, bool option);
 
     std::unique_ptr<NumericController> ctl_;
     QSlider* slider_ = nullptr;
     QLineEdit* edit_ = nullptr;
+    QToolButton* stepUp_ = nullptr;
+    QToolButton* stepDown_ = nullptr;
     QToolButton* reset_ = nullptr;
 };
 

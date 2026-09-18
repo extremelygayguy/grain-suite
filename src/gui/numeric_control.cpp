@@ -13,6 +13,7 @@
 #include <QStyle>
 #include <QStyleOptionSlider>
 #include <QToolButton>
+#include <QVBoxLayout>
 #include <algorithm>
 #include <climits>
 #include <functional>
@@ -146,6 +147,22 @@ private:
     int grab_ = 0;
 };
 
+// Stepper button that remembers the keyboard modifiers held when it was
+// clicked (Shift = x10, Option/Alt = /10), read from the mouse event itself.
+class StepButton : public QToolButton {
+public:
+    Qt::KeyboardModifiers clickModifiers() const { return mods_; }
+
+protected:
+    void mouseReleaseEvent(QMouseEvent* e) override {
+        mods_ = e->modifiers();
+        QToolButton::mouseReleaseEvent(e); // emits clicked()
+    }
+
+private:
+    Qt::KeyboardModifiers mods_;
+};
+
 // Up/Down on the numeric field nudge (Shift/Option honoured); Escape
 // restores the displayed value.
 class FieldKeys : public QObject {
@@ -202,9 +219,7 @@ NumericControl::NumericControl(const ParameterSpec& spec, double value,
         if (auto v = ctl_->endGesture()) emit valueCommitted(*v);
     };
     hooks.nudge = [this](int dir, bool shift, bool option) {
-        auto r = ctl_->nudge(dir, shift, option);
-        sync();
-        if (r.changed) announce(r.value);
+        nudgeBy(dir, shift, option);
     };
     hooks.jumpToEnd = [this](bool toMax) {
         auto r = ctl_->commitTicks(toMax ? ctl_->spec().maxTicks()
@@ -229,11 +244,7 @@ NumericControl::NumericControl(const ParameterSpec& spec, double value,
         QRegularExpression(QStringLiteral("^%1[0-9]*%2$").arg(sign, frac)), edit_));
     edit_->installEventFilter(new FieldKeys(
         edit_,
-        [this](int dir, bool shift, bool option) {
-            auto r = ctl_->nudge(dir, shift, option);
-            sync();
-            if (r.changed) announce(r.value);
-        },
+        [this](int dir, bool shift, bool option) { nudgeBy(dir, shift, option); },
         [this] { sync(); }));
     connect(edit_, &QLineEdit::editingFinished, this, [this] {
         NumericController::Result r;
@@ -243,7 +254,34 @@ NumericControl::NumericControl(const ParameterSpec& spec, double value,
         if (outcome == NumericController::TextOutcome::Committed) announce(r.value);
     });
 
+    // Visible up/down steppers (the affordance QDoubleSpinBox used to give),
+    // stacked like spin-box arrows. They never take focus, and each click is
+    // one nudge with the click's Shift/Option modifiers.
+    auto makeStep = [this](Qt::ArrowType arrow, const char* name, int dir) {
+        auto* b = new StepButton;
+        b->setObjectName(QLatin1String(name));
+        b->setArrowType(arrow);
+        b->setAutoRaise(true);
+        b->setFocusPolicy(Qt::NoFocus);
+        b->setFixedSize(16, 11);
+        b->setStyleSheet(QStringLiteral("QToolButton { padding: 0px; }"));
+        b->setToolTip(QStringLiteral("Step (Shift = \u00d710, Option = \u00f710)"));
+        connect(b, &QToolButton::clicked, this, [this, b, dir] {
+            const auto m = b->clickModifiers();
+            nudgeBy(dir, bool(m & Qt::ShiftModifier), bool(m & Qt::AltModifier));
+        });
+        return b;
+    };
+    stepUp_ = makeStep(Qt::UpArrow, "numericStepUp", +1);
+    stepDown_ = makeStep(Qt::DownArrow, "numericStepDown", -1);
+    auto* steps = new QVBoxLayout;
+    steps->setContentsMargins(0, 0, 0, 0);
+    steps->setSpacing(0);
+    steps->addWidget(stepUp_);
+    steps->addWidget(stepDown_);
+
     reset_ = new QToolButton;
+    reset_->setObjectName(QStringLiteral("numericReset"));
     reset_->setText(QStringLiteral("↺"));
     reset_->setAutoRaise(true);
     reset_->setToolTip(QStringLiteral("Reset to %1").arg(QString::fromStdString(
@@ -256,6 +294,7 @@ NumericControl::NumericControl(const ParameterSpec& spec, double value,
 
     lay->addWidget(slider_, 1);
     lay->addWidget(edit_);
+    lay->addLayout(steps);
     lay->addWidget(reset_);
     sync();
 }
@@ -286,6 +325,12 @@ void NumericControl::sync() {
     }
     // The exact value is shown; an imported off-grid value is never re-rounded.
     edit_->setText(QString::fromStdString(ctl_->text(decimalSeparator())));
+}
+
+void NumericControl::nudgeBy(int direction, bool shift, bool option) {
+    auto r = ctl_->nudge(direction, shift, option);
+    sync();
+    if (r.changed) announce(r.value);
 }
 
 void NumericControl::announce(double value) {
