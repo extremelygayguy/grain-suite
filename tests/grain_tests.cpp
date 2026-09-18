@@ -24,6 +24,7 @@
 #include "core/resource_limits.h"
 #include "core/rng.h"
 #include "core/stack.h"
+#include "core/working_pixels.h"
 #include "grain/adjust_layers.h"
 #include "grain/high_pass.h"
 #include "grain/voronoi_stipple.h"
@@ -1050,6 +1051,97 @@ void testTask8IdentityBypass() {
             CHECK(cm.toCalls > 0 && cm.fromCalls > 0);
             CHECK(writer.data != reader.floats());
         }
+    }
+}
+
+// The two pre-extraction formulas, transcribed literally, as the reference.
+float cropCheckpointReference(float v) { // renderStackOnCrop's rule
+    return std::floor(std::clamp(v, 0.0f, 1.0f) * 65535.0f + 0.5f) *
+           (1.0f / 65535.0f);
+}
+float memStoreReference(float v) { // MemStoreWriter -> MemStoreReader
+    const uint16_t q = static_cast<uint16_t>(
+        std::clamp(v, 0.0f, 1.0f) * 65535.0f + 0.5f);
+    return q * (1.0f / 65535.0f);
+}
+bool sameBits(float a, float b) { return std::memcmp(&a, &b, sizeof a) == 0; }
+
+void testTask9WorkingCheckpoint() {
+    // ---- helper vs. the two existing formulas: 0, 1, out-of-range, and
+    // both sides of every half-UNORM16 rounding threshold ----
+    std::vector<float> samples = {0.0f, 1.0f, -0.25f, 1.75f, 0.5f};
+    for (int k : {0, 1, 2, 100, 32766, 32767, 32768, 65533, 65534}) {
+        const float t = (static_cast<float>(k) + 0.5f) / 65535.0f;
+        samples.push_back(std::nextafter(t, 0.0f));
+        samples.push_back(t);
+        samples.push_back(std::nextafter(t, 1.0f));
+    }
+    for (int i = 0; i <= 20000; ++i) // dense sweep past both ends
+        samples.push_back(-0.01f + 1.02f * static_cast<float>(i) / 20000.0f);
+
+    std::vector<float> viaHelper = samples;
+    legacyWorkingCheckpoint(viaHelper);
+    bool allMatch = true;
+    for (size_t i = 0; i < samples.size(); ++i)
+        allMatch = allMatch && sameBits(viaHelper[i], cropCheckpointReference(samples[i])) &&
+                   sameBits(viaHelper[i], memStoreReference(samples[i]));
+    CHECK(allMatch);
+
+    // The quantize half agrees with the MemStore byte formula too.
+    bool bytesMatch = true;
+    for (float v : samples)
+        bytesMatch = bytesMatch &&
+                     legacyWorkingQuantize(v) ==
+                         static_cast<uint16_t>(std::clamp(v, 0.0f, 1.0f) * 65535.0f + 0.5f);
+    CHECK(bytesMatch);
+
+    // A NaN sample quantizes to 0 instead of an undefined conversion.
+    CHECK(legacyWorkingQuantize(std::nanf("")) == 0);
+
+    // ---- alpha follows the same rule (RGBA, alpha at every threshold) ----
+    std::vector<float> rgba;
+    for (size_t i = 0; i + 3 < samples.size() && rgba.size() < 4 * 40; i += 4) {
+        rgba.push_back(samples[i]);
+        rgba.push_back(samples[i + 1]);
+        rgba.push_back(samples[i + 2]);
+        rgba.push_back(samples[i + 3]); // alpha
+    }
+    std::vector<float> rgbaOut = rgba;
+    legacyWorkingCheckpoint(rgbaOut);
+    bool alphaSame = true;
+    for (size_t i = 0; i < rgba.size(); ++i)
+        alphaSame = alphaSame && sameBits(rgbaOut[i], cropCheckpointReference(rgba[i]));
+    CHECK(alphaSame);
+
+    // ---- boundary transform counts through a real multi-pass export ----
+    // Two- and three-pass stacks (input:composite layers split passes) with
+    // an active ICC profile: exactly one input-boundary conversion and one
+    // output-boundary conversion, none at any intermediate checkpoint.
+    const std::vector<uint8_t> icc = makeWideGamutRgbIcc();
+    for (const char* stackJson :
+         {R"({"grainLayers":[
+              {"type":"filmGrain","parameters":{"seed":1},"opacity":0.5},
+              {"type":"stochastic","parameters":{"seed":2},"opacity":0.5,
+               "input":"composite"}]})",
+          R"({"grainLayers":[
+              {"type":"filmGrain","parameters":{"seed":1},"opacity":0.5},
+              {"type":"stochastic","parameters":{"seed":2},"opacity":0.5,
+               "input":"composite"},
+              {"type":"spectral","parameters":{"seed":3},"opacity":0.5,
+               "input":"composite"}]})"}) {
+        GrainStack stack = loadStackFromJson(stackJson);
+        const size_t passes = splitIntoPasses(stack).size();
+        CHECK(passes >= 2);
+        SamplesReader reader(64, 64, 3, icc);
+        CountingColorManager cm(icc, 3);
+        MemWriter writer;
+        writer.rowVals = 64 * 3;
+        PipelineOptions opt;
+        opt.tileSize = 64; // one band per pass
+        applyGrain(reader, writer, stack, cm, opt);
+        CHECK(cm.toCalls == 1);
+        CHECK(cm.fromCalls == 1);
+        CHECK(writer.data.size() == 64u * 64u * 3u);
     }
 }
 
@@ -2111,6 +2203,7 @@ int main() {
     testTask6InkStippleNoiseAmount();
     testTask7ExplicitIccInterpretation();
     testTask8IdentityBypass();
+    testTask9WorkingCheckpoint();
     testRngDeterminism();
     testColorRoundTrip();
     testCurve();
