@@ -66,6 +66,7 @@ add_library(graincore STATIC
   src/grain/salt_pepper.cpp
   src/grain/voronoi_stipple.cpp
   src/grain/voronoi_solver.cpp
+  src/grain/voronoi_state_store.cpp
   src/io/resample_reader.cpp
   src/io/pdf_io.cpp
   src/io/print_cups.cpp

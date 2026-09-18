@@ -1,6 +1,7 @@
 // Engine correctness tests. The headline test is tile invariance: rendering
 // with different tile sizes must produce bit-identical output, which proves
 // the out-of-core pipeline is seam-free by construction.
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -33,6 +34,7 @@
 #include "grain/halation.h"
 #include "grain/high_pass.h"
 #include "grain/voronoi_solver.h"
+#include "grain/voronoi_state_store.h"
 #include "grain/voronoi_stipple.h"
 #include "gpu/voronoi_gpu.h"
 
@@ -1107,6 +1109,378 @@ void testVoronoiSolverExtraction() {
         const voronoi::SolverParams sp = mockAdaptiveParams(4);
         const voronoi::CellState c = voronoi::solveCell(1, {0, 0}, f, dens, sp);
         for (int sl = 0; sl < 4; ++sl) CHECK(c.slot[sl].active);
+    }
+}
+
+// ---- Voronoi paged state store ---------------------------------------------
+
+bool sameBits(double a, double b) {
+    return std::memcmp(&a, &b, sizeof(double)) == 0;
+}
+
+// Deterministic pseudo-random cell state covering the awkward doubles:
+// arbitrary bit patterns (NaN payloads, denormals, infinities) and -0.0.
+voronoi::CellState refCellState(voronoi::CellId c, uint64_t gen) {
+    voronoi::CellState cs;
+    for (int sl = 0; sl < voronoi::kMaxSlots; ++sl) {
+        const uint64_t h = hashCoords(0xC0FFEEull + gen, c.x, c.y, 10 + sl);
+        cs.slot[sl].active = (h & 1) != 0;
+        uint64_t bx = hashCoords(0xABCDull + gen, c.x, c.y, 100 + sl);
+        uint64_t by = hashCoords(0xDCBAull + gen, c.x, c.y, 200 + sl);
+        cs.slot[sl].x = std::bit_cast<double>(bx);
+        cs.slot[sl].y = std::bit_cast<double>(by);
+        if ((h >> 8) % 7 == 0) cs.slot[sl].x = -0.0;
+        if ((h >> 8) % 11 == 0) cs.slot[sl].y = 4.9e-324; // denormal
+        if ((h >> 8) % 13 == 0) cs.slot[sl].x = std::numeric_limits<double>::infinity();
+    }
+    return cs;
+}
+
+bool sameCell(const voronoi::CellState& a, const voronoi::CellState& b, int slots) {
+    for (int sl = 0; sl < slots; ++sl)
+        if (a.slot[sl].active != b.slot[sl].active ||
+            !sameBits(a.slot[sl].x, b.slot[sl].x) ||
+            !sameBits(a.slot[sl].y, b.slot[sl].y))
+            return false;
+    return true;
+}
+
+voronoi::StateStoreConfig fakeStoreConfig(int pageEdge, uint64_t cacheBytes) {
+    voronoi::StateStoreConfig cfg;
+    cfg.pageEdge = pageEdge;
+    cfg.cacheBytesPerPlane = cacheBytes;
+    cfg.backendFactory = [] { return std::make_unique<FakeMemoryBackend>(); };
+    return cfg;
+}
+
+size_t countScratchFiles() {
+    size_t n = 0;
+    for (const auto& e : std::filesystem::directory_iterator(std::filesystem::temp_directory_path()))
+        if (e.path().filename().string().rfind("grainstudio_raster_", 0) == 0) ++n;
+    return n;
+}
+
+void testVoronoiStateStore() {
+    using voronoi::CellId;
+    using voronoi::CellState;
+    using voronoi::kMaxSlots;
+
+    // 1. Round trip over a domain with negative indices, several pages, and a
+    //    cache of a single page (constant eviction), all slots, exact bits.
+    {
+        const voronoi::CellDomain dom{-37, -21, 40, 25};
+        voronoi::VoronoiStateStore store(dom, kMaxSlots, fakeStoreConfig(8, 8 * 8 * 68));
+        std::vector<CellId> cells;
+        for (int64_t y = dom.cy0; y <= dom.cy1; ++y)
+            for (int64_t x = dom.cx0; x <= dom.cx1; ++x) cells.push_back({x, y});
+        for (const CellId& c : cells) store.writeNext(c, refCellState(c, 1));
+        store.swapGenerations();
+        bool allSame = true;
+        for (const CellId& c : cells) {
+            const CellState ref = refCellState(c, 1);
+            CellState got;
+            for (int sl = 0; sl < kMaxSlots; ++sl) got.slot[sl] = store.current().site(c, sl);
+            allSame = allSame && sameCell(ref, got, kMaxSlots);
+            // activeBounds equals the legacy fold over the active slots.
+            double mnx = 0, mny = 0, mxx = 0, mxy = 0, gmnx = 0, gmny = 0, gmxx = 0, gmxy = 0;
+            bool any = false;
+            for (int sl = 0; sl < kMaxSlots; ++sl) {
+                if (!ref.slot[sl].active) continue;
+                if (!any) {
+                    mnx = mxx = ref.slot[sl].x;
+                    mny = mxy = ref.slot[sl].y;
+                    any = true;
+                } else {
+                    mnx = std::min(mnx, ref.slot[sl].x);
+                    mxx = std::max(mxx, ref.slot[sl].x);
+                    mny = std::min(mny, ref.slot[sl].y);
+                    mxy = std::max(mxy, ref.slot[sl].y);
+                }
+            }
+            const bool gotAny = store.current().activeBounds(c, &gmnx, &gmny, &gmxx, &gmxy);
+            allSame = allSame && gotAny == any;
+            if (any && gotAny)
+                allSame = allSame && sameBits(mnx, gmnx) && sameBits(mny, gmny) &&
+                          sameBits(mxx, gmxx) && sameBits(mxy, gmxy);
+        }
+        CHECK(allSame);
+        // Cache stayed bounded throughout (budget + one page per plane).
+        const auto est = voronoi::estimateStateStoreBytes(dom, 8, 8 * 8 * 68);
+        CHECK(store.residentBytes() <= est.residentBytes);
+    }
+
+    // 2. Active vs inactive vs nonexistent cells.
+    {
+        const voronoi::CellDomain dom{-3, -3, 4, 4};
+        voronoi::VoronoiStateStore store(dom, 4, fakeStoreConfig(4, 1 << 20));
+        for (int64_t y = dom.cy0; y <= dom.cy1; ++y)
+            for (int64_t x = dom.cx0; x <= dom.cx1; ++x)
+                store.writeNext({x, y}, CellState{}); // all inactive
+        store.swapGenerations();
+        const voronoi::SiteAccessor& v = store.current();
+        CHECK(v.hasCell({-3, -3}) && v.hasCell({4, 4}));
+        CHECK(!v.site({0, 0}, 2).active); // exists, inactive
+        double a, b, c, d;
+        CHECK(!v.activeBounds({0, 0}, &a, &b, &c, &d));
+        CHECK(!v.hasCell({5, 0}) && !v.hasCell({-4, 0}));
+        CHECK(!v.hasCell({0, 5}) && !v.hasCell({0, -4}));
+        CHECK(throwsException([&] { v.site({5, 0}, 0); })); // nonexistent, not blank
+        CHECK(throwsException([&] { v.site({0, 0}, 4); }));  // slot out of range
+        float mn, mx;
+        CHECK(!store.cellExtrema({9, 9}, &mn, &mx));
+    }
+
+    // 3. Generation isolation, explicit swap, stable view.
+    {
+        const voronoi::CellDomain dom{-5, -4, 6, 5};
+        voronoi::VoronoiStateStore store(dom, 4, fakeStoreConfig(4, 2 * 16 * 68));
+        voronoi::SolverParams sp;
+        sp.slots = 4;
+        sp.spacing = 8.0;
+        store.fillInitial(sp);
+        const voronoi::SiteAccessor& view = store.current(); // taken before any swap
+        auto initialOk = [&](CellId c) {
+            const voronoi::SiteState s0 = view.site(c, 0);
+            const voronoi::SiteState e = voronoi::initialSite(c, sp);
+            return s0.active && sameBits(s0.x, e.x) && sameBits(s0.y, e.y) &&
+                   !view.site(c, 1).active && !view.site(c, 3).active;
+        };
+        bool isolated = true;
+        size_t written = 0;
+        for (int64_t y = dom.cy0; y <= dom.cy1; ++y)
+            for (int64_t x = dom.cx0; x <= dom.cx1; ++x) {
+                store.writeNext({x, y}, refCellState({x, y}, 2));
+                ++written;
+                // A next-generation write is invisible through the old view.
+                isolated = isolated && initialOk({x, y});
+                if (written == 5)
+                    CHECK(throwsException([&] { store.swapGenerations(); })); // incomplete
+            }
+        CHECK(isolated);
+        for (int64_t y = dom.cy0; y <= dom.cy1; ++y)
+            for (int64_t x = dom.cx0; x <= dom.cx1; ++x)
+                isolated = isolated && initialOk({x, y}); // still generation 1
+        CHECK(isolated);
+        store.swapGenerations();
+        bool nowNew = true;
+        for (int64_t y = dom.cy0; y <= dom.cy1; ++y)
+            for (int64_t x = dom.cx0; x <= dom.cx1; ++x) {
+                CellState got;
+                for (int sl = 0; sl < 4; ++sl) got.slot[sl] = view.site({x, y}, sl);
+                nowNew = nowNew && sameCell(got, refCellState({x, y}, 2), 4);
+            }
+        CHECK(nowNew); // the earlier reference now reads the new generation
+        // The old generation is the write target now; writing it must not
+        // disturb what current() reads.
+        store.writeNext({0, 0}, refCellState({0, 0}, 99));
+        CellState after;
+        for (int sl = 0; sl < 4; ++sl) after.slot[sl] = view.site({0, 0}, sl);
+        CHECK(sameCell(after, refCellState({0, 0}, 2), 4));
+        // Swapping twice without new writes is refused (O(1), not a copy).
+        CHECK(throwsException([&] { store.swapGenerations(); }));
+    }
+
+    // 4. Cache bound and content under thrash; offsets above 4 GiB at plane
+    //    level on a sparse fake (only touched 64 KiB chunks exist).
+    {
+        const voronoi::CellDomain big{0, 0, 99999, 99999}; // 1e10 cells
+        auto fake = std::make_unique<FakeMemoryBackend>();
+        FakeMemoryBackend* fakePtr = fake.get();
+        const uint64_t pageBytes = 16 * 16 * voronoi::kStateRecordBytes;
+        voronoi::CellPlane plane(big, voronoi::kStateRecordBytes, 16, 2 * pageBytes,
+                                 std::move(fake));
+        CHECK(plane.backingBytes() > (4ull << 30));
+        std::vector<CellId> probe = {{0, 0},         {15, 15},       {16, 0},
+                                     {0, 16},        {99999, 99999}, {99984, 99999},
+                                     {50000, 77777}, {31, 32}};
+        bool ok = true;
+        for (int round = 0; round < 3; ++round)
+            for (const CellId& c : probe) {
+                uint8_t rec[voronoi::kStateRecordBytes], back[voronoi::kStateRecordBytes];
+                for (size_t i = 0; i < sizeof(rec); ++i)
+                    rec[i] = static_cast<uint8_t>(c.x * 31 + c.y * 17 + i + round);
+                plane.write(c, rec);
+                plane.read(c, back);
+                ok = ok && std::memcmp(rec, back, sizeof(rec)) == 0;
+                CHECK(plane.residentBytes() <= plane.cacheBudgetBytes() + plane.pageBytes());
+            }
+        CHECK(ok);
+        // Evicted pages persisted: re-read every probe after thrashing.
+        for (const CellId& c : probe) {
+            uint8_t expect[voronoi::kStateRecordBytes], back[voronoi::kStateRecordBytes];
+            for (size_t i = 0; i < sizeof(expect); ++i)
+                expect[i] = static_cast<uint8_t>(c.x * 31 + c.y * 17 + i + 2);
+            plane.read(c, back);
+            CHECK(std::memcmp(expect, back, sizeof(expect)) == 0);
+        }
+        plane.flush();
+        CHECK(fakePtr->residentChunkCount() < 200); // sparse, not the grid
+        CHECK(throwsException([&] {
+            uint8_t r[voronoi::kStateRecordBytes];
+            plane.read({100000, 0}, r);
+        }));
+    }
+
+    // 5. Checked arithmetic: impossible shapes fail before any allocation.
+    CHECK(throwsException([] {
+        voronoi::CellDomain{std::numeric_limits<int64_t>::min(), 0,
+                            std::numeric_limits<int64_t>::max(), 0}.width();
+    }));
+    CHECK(throwsException([] {
+        voronoi::CellPlane(voronoi::CellDomain{0, 0, int64_t(1) << 40, int64_t(1) << 40},
+                           voronoi::kStateRecordBytes, 16, 1 << 20,
+                           std::make_unique<FakeMemoryBackend>());
+    }));
+
+    // 6. Radii and extrema planes; the DensityAccessor adapter.
+    {
+        const voronoi::CellDomain dom{-2, -2, 9, 9};
+        voronoi::VoronoiStateStore store(dom, 4, fakeStoreConfig(4, 1 << 16));
+        float mn = -1, mx = -1;
+        CHECK(store.cellExtrema({3, 3}, &mn, &mx) && mn == 1.0f && mx == 0.0f);
+        store.setCellExtrema({3, 3}, 0.125f, 0.875f);
+        CHECK(store.cellExtrema({3, 3}, &mn, &mx) && mn == 0.125f && mx == 0.875f);
+        CHECK(!store.cellExtrema({10, 3}, &mn, &mx));
+        voronoi::CellRadii r;
+        r.radius[0] = 1.5f;
+        r.radius[3] = 0.25f;
+        CHECK(store.radii({4, 4}).radius[0] == 0.0f); // unwritten
+        store.writeRadii({4, 4}, r);
+        CHECK(store.radii({4, 4}).radius[0] == 1.5f && store.radii({4, 4}).radius[3] == 0.25f);
+        voronoi::PagedDensity dens(store, [](double x, double y) { return x + 2 * y; });
+        CHECK(dens.density(1.0, 2.0) == 5.0);
+        CHECK(dens.cellExtrema({3, 3}, &mn, &mx) && mn == 0.125f);
+    }
+
+    // 7. Resource estimate: both generations plus caches; resident bytes do
+    //    not grow with the grid.
+    {
+        const voronoi::CellDomain small{0, 0, 15, 15};
+        const voronoi::CellDomain huge{-20, -20, 10020, 10020}; // ~1e8 cells
+        const auto a = voronoi::estimateStateStoreBytes(small, 16, 32ull << 20);
+        const auto b = voronoi::estimateStateStoreBytes(huge, 16, 32ull << 20);
+        CHECK(a.residentBytes == b.residentBytes);
+        CHECK(b.scratchBytes > 2 * voronoi::CellPlane::backingBytesFor(
+                                       huge, voronoi::kStateRecordBytes, 16));
+        CHECK(b.scratchBytes ==
+              2 * voronoi::CellPlane::backingBytesFor(huge, voronoi::kStateRecordBytes, 16) +
+                  voronoi::CellPlane::backingBytesFor(huge, voronoi::kRadiusRecordBytes, 16) +
+                  voronoi::CellPlane::backingBytesFor(huge, voronoi::kExtremaRecordBytes, 16));
+    }
+
+    // 8. Real temp-file backend: works, and every scratch file is removed.
+    {
+        const size_t before = countScratchFiles();
+        {
+            const voronoi::CellDomain dom{-4, -4, 5, 5};
+            voronoi::StateStoreConfig cfg;
+            cfg.pageEdge = 4;
+            voronoi::VoronoiStateStore store(dom, 4, cfg);
+            CHECK(countScratchFiles() == before + 4);
+            for (int64_t y = dom.cy0; y <= dom.cy1; ++y)
+                for (int64_t x = dom.cx0; x <= dom.cx1; ++x)
+                    store.writeNext({x, y}, refCellState({x, y}, 3));
+            store.swapGenerations();
+            CellState got;
+            for (int sl = 0; sl < 4; ++sl) got.slot[sl] = store.current().site({-4, 5}, sl);
+            CHECK(sameCell(got, refCellState({-4, 5}, 3), 4));
+        }
+        CHECK(countScratchFiles() == before);
+    }
+
+    // 9. Paged state drives the extracted solver to the exact same result as
+    //    the in-memory region adapter (test-local iteration schedule).
+    {
+        auto lumaFn = [](int64_t x, int64_t y) -> float {
+            if (x >= 232) return 1.0f;
+            const float dx = static_cast<float>(x - 210), dy = static_cast<float>(y - 165);
+            return 0.15f + 0.85f * (1.0f - std::exp(-(dx * dx + dy * dy) / 1800.0f));
+        };
+        for (VoronoiPlacement placement :
+             {VoronoiPlacement::Relax, VoronoiPlacement::Adaptive}) {
+            VoronoiStippleParams vp;
+            vp.spacing = 8.0f;
+            vp.samples = 16;
+            vp.seed = 91;
+            vp.iterations = 2;
+            vp.placement = placement;
+            VoronoiStipple model(vp);
+            const int m = model.lumaMarginFor(512);
+            const int w = 40, h = 36;
+            const int64_t x0 = 200, y0 = 150;
+            const int pw = w + 2 * m, ph = h + 2 * m;
+            std::vector<float> luma(static_cast<size_t>(pw) * ph);
+            for (int y = 0; y < ph; ++y)
+                for (int x = 0; x < pw; ++x)
+                    luma[static_cast<size_t>(y) * pw + x] = lumaFn(x0 - m + x, y0 - m + y);
+            const voronoi::SolverParams sp = model.solverParams();
+            const voronoi::RegionGeometry g{x0, y0, w, h, m, pw, luma.data()};
+            const voronoi::RegionSolution ref = voronoi::solveRegionLocal(sp, g);
+
+            const voronoi::CellDomain dom{ref.cx0, ref.cy0, ref.cx0 + ref.cw - 1,
+                                          ref.cy0 + ref.ch - 1};
+            voronoi::VoronoiStateStore store(dom, sp.slots, fakeStoreConfig(4, 2 * 16 * 68));
+            store.fillInitial(sp);
+            // Source cell extrema, as the legacy window pass computes them.
+            const double s = sp.spacing;
+            const int64_t px0 = x0 - m, py0 = y0 - m;
+            std::vector<float> cmin(static_cast<size_t>(ref.cw) * ref.ch, 1.0f),
+                cmax(cmin.size(), 0.0f);
+            for (int y = 0; y < ph; ++y) {
+                int64_t cy = std::clamp<int64_t>(
+                    static_cast<int64_t>(std::floor(static_cast<double>(py0 + y) / s)),
+                    dom.cy0, dom.cy1);
+                for (int x = 0; x < pw; ++x) {
+                    int64_t cx = std::clamp<int64_t>(
+                        static_cast<int64_t>(std::floor(static_cast<double>(px0 + x) / s)),
+                        dom.cx0, dom.cx1);
+                    const float v = std::clamp(luma[static_cast<size_t>(y) * pw + x], 0.0f, 1.0f);
+                    const size_t i = static_cast<size_t>(cy - dom.cy0) * ref.cw + (cx - dom.cx0);
+                    cmin[i] = std::min(cmin[i], v);
+                    cmax[i] = std::max(cmax[i], v);
+                }
+            }
+            store.forEachCellPageBlocked([&](CellId c) {
+                const size_t i = static_cast<size_t>(c.y - dom.cy0) * ref.cw + (c.x - dom.cx0);
+                store.setCellExtrema(c, cmin[i], cmax[i]);
+            });
+            auto densityFn = [&](double gx, double gy) -> double {
+                const int64_t ix = std::clamp<int64_t>(
+                    static_cast<int64_t>(std::floor(gx)) - px0, 0, pw - 1);
+                const int64_t iy = std::clamp<int64_t>(
+                    static_cast<int64_t>(std::floor(gy)) - py0, 0, ph - 1);
+                const float v = luma[static_cast<size_t>(iy) * pw + ix];
+                double d = 1.0 - srgbToLinear(std::clamp(v, 0.0f, 1.0f));
+                return sp.gamma == 1.0f ? d : std::pow(d, double(sp.gamma));
+            };
+            voronoi::PagedDensity dens(store, densityFn);
+            for (int it = 1; it <= sp.iterations; ++it) {
+                store.forEachCellPageBlocked([&](CellId c) {
+                    store.writeNext(c, voronoi::solveCell(it, c, store.current(), dens, sp));
+                });
+                store.swapGenerations();
+            }
+            store.forEachCellPageBlocked([&](CellId c) {
+                store.writeRadii(c, voronoi::finalMassForCell(c, store.current(), dens, sp));
+            });
+            bool same = true;
+            for (int cy = 0; cy < ref.ch; ++cy)
+                for (int cx = 0; cx < ref.cw; ++cx)
+                    for (int sl = 0; sl < sp.slots; ++sl) {
+                        const size_t i =
+                            (static_cast<size_t>(cy) * ref.cw + cx) * sp.slots + sl;
+                        const CellId c{dom.cx0 + cx, dom.cy0 + cy};
+                        const voronoi::SiteState st = store.current().site(c, sl);
+                        same = same && (st.active == (ref.act[i] != 0));
+                        if (st.active && ref.act[i]) {
+                            same = same && sameBits(st.x, ref.posX[i]) &&
+                                   sameBits(st.y, ref.posY[i]) &&
+                                   store.radii(c).radius[sl] == ref.radius[i];
+                        }
+                    }
+            if (!same) std::printf("  paged solver mismatch (placement %d)\n", int(placement));
+            CHECK(same);
+        }
     }
 }
 
@@ -2186,6 +2560,7 @@ int main() {
     testHaloBudget();
     testKernelSupportIndependence();
     testVoronoiSolverExtraction();
+    testVoronoiStateStore();
     testRngDeterminism();
     testColorRoundTrip();
     testCurve();
