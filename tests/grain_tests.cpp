@@ -32,6 +32,7 @@
 #include "grain/clarity.h"
 #include "grain/halation.h"
 #include "grain/high_pass.h"
+#include "grain/voronoi_solver.h"
 #include "grain/voronoi_stipple.h"
 #include "gpu/voronoi_gpu.h"
 
@@ -834,6 +835,278 @@ void testKernelSupportIndependence() {
         CHECK(nonZero); // the fixture actually exercises the kernel
         // Supplying less than the kernel needs is rejected, not shrunk.
         CHECK(throwsException([&] { renderWithMargin(*c.model, c.imageWidth, 1); }));
+    }
+}
+
+// ---- Voronoi cell-state solver extraction ---------------------------------
+
+// Rasterizes a RegionSolution with the legacy render()'s coverage math
+// (Fixed ink) so solver output can be compared with the untouched legacy
+// renderer pixel for pixel. Brute force over sites: max coverage over all
+// sites equals max over the legacy's candidate ring (others cover nothing).
+std::vector<float> rasterizeSolution(const voronoi::RegionSolution& sol,
+                                     const voronoi::SolverParams& sp,
+                                     const VoronoiStippleParams& vp,
+                                     const voronoi::RegionGeometry& g,
+                                     const float* ctx) {
+    std::vector<float> out(static_cast<size_t>(g.w) * g.h * 3);
+    const int stride = g.stride;
+    for (int y = 0; y < g.h; ++y)
+        for (int x = 0; x < g.w; ++x) {
+            const double gx = static_cast<double>(g.x0 + x) + 0.5;
+            const double gy = static_cast<double>(g.y0 + y) + 0.5;
+            float cov = 0.0f;
+            for (size_t i = 0; i < sol.act.size(); ++i) {
+                if (!sol.act[i] || sol.radius[i] <= 0.0f) continue;
+                const double dx = sol.posX[i] - gx, dy = sol.posY[i] - gy;
+                const double d2 = dx * dx + dy * dy;
+                const double rr = sol.radius[i] + 0.5;
+                if (d2 >= rr * rr) continue;
+                const float c = static_cast<float>(
+                    std::clamp(rr - std::sqrt(d2), 0.0, 1.0));
+                if (c > cov) cov = c;
+            }
+            const float* img = ctx + ((static_cast<size_t>(y) + g.margin) * stride +
+                                      (static_cast<size_t>(x) + g.margin)) * 3;
+            const size_t o = (static_cast<size_t>(y) * g.w + x) * 3;
+            for (int c = 0; c < 3; ++c) {
+                const float paper = vp.overpaint ? img[c] : vp.paper[c];
+                const float canvas = paper + (vp.ink[c] - paper) * cov;
+                out[o + c] = canvas - img[c];
+            }
+        }
+    (void)sp;
+    return out;
+}
+
+// Tiny hand-built generation for mock-accessor cases.
+class MockField final : public voronoi::SiteAccessor {
+public:
+    std::map<std::pair<int64_t, int64_t>, voronoi::CellState> cells; // (y, x)
+    bool hasCell(voronoi::CellId c) const override {
+        return cells.count({c.y, c.x}) > 0;
+    }
+    voronoi::SiteState site(voronoi::CellId c, int slot) const override {
+        return cells.at({c.y, c.x}).slot[slot];
+    }
+    bool activeBounds(voronoi::CellId c, double* mnx, double* mny, double* mxx,
+                      double* mxy) const override {
+        const auto& cs = cells.at({c.y, c.x});
+        bool any = false;
+        for (const auto& st : cs.slot) {
+            if (!st.active) continue;
+            if (!any) {
+                *mnx = *mxx = st.x;
+                *mny = *mxy = st.y;
+                any = true;
+            } else {
+                *mnx = std::min(*mnx, st.x);
+                *mxx = std::max(*mxx, st.x);
+                *mny = std::min(*mny, st.y);
+                *mxy = std::max(*mxy, st.y);
+            }
+        }
+        return any;
+    }
+};
+
+class ConstDensity final : public voronoi::DensityAccessor {
+public:
+    double density(double, double) const override { return 0.7; }
+    bool cellExtrema(voronoi::CellId, float* mn, float* mx) const override {
+        *mn = 0.0f;
+        *mx = 1.0f;
+        return true;
+    }
+};
+
+voronoi::SolverParams mockAdaptiveParams(int slots) {
+    voronoi::SolverParams sp;
+    sp.seed = 5;
+    sp.spacing = 16.0;
+    sp.slots = slots;
+    sp.adaptive = true;
+    sp.iterations = 1;
+    sp.samples = 32;
+    sp.minRadius = 0.5f;
+    sp.maxRadius = 4.0f;
+    return sp;
+}
+
+void testVoronoiSolverExtraction() {
+    // Parity: the extracted solver (in-memory region adapter) must reproduce
+    // the untouched legacy render() bit for bit, across placement modes and
+    // iteration counts including the smallest case (0: jittered grid, the
+    // final mass pass still uses stream 1) and multi-iteration cases.
+    struct Case {
+        const char* name;
+        VoronoiPlacement placement;
+        int iterations;
+        bool invert;
+        float gamma;
+    };
+    const Case cases[] = {
+        {"relax it0", VoronoiPlacement::Relax, 0, false, 1.0f},
+        {"relax it1", VoronoiPlacement::Relax, 1, false, 1.0f},
+        {"relax it3", VoronoiPlacement::Relax, 3, false, 1.0f},
+        {"relax it2 invert gamma", VoronoiPlacement::Relax, 2, true, 1.7f},
+        {"adaptive it0", VoronoiPlacement::Adaptive, 0, false, 1.0f},
+        {"adaptive it1", VoronoiPlacement::Adaptive, 1, false, 1.0f},
+        {"adaptive it3", VoronoiPlacement::Adaptive, 3, false, 1.0f},
+    };
+    // Dark blob on the left, pure paper (luma exactly 1) on the right so the
+    // blank-cell skip is exercised.
+    auto lumaFn = [](int64_t x, int64_t y) -> float {
+        if (x >= 232) return 1.0f;
+        const float dx = static_cast<float>(x - 210), dy = static_cast<float>(y - 165);
+        return 0.15f + 0.85f * (1.0f - std::exp(-(dx * dx + dy * dy) / 1800.0f));
+    };
+    for (const Case& cs : cases) {
+        VoronoiStippleParams vp;
+        vp.spacing = 8.0f;
+        vp.samples = 16;
+        vp.seed = 91;
+        vp.placement = cs.placement;
+        vp.iterations = cs.iterations;
+        vp.invertTone = cs.invert;
+        vp.gamma = cs.gamma;
+        VoronoiStipple model(vp);
+        const int64_t imageWidth = 512;
+        const int m = model.lumaMarginFor(imageWidth);
+        const int w = 40, h = 36;
+        const int64_t x0 = 200, y0 = 150;
+        const int pw = w + 2 * m, ph = h + 2 * m;
+        std::vector<float> luma(static_cast<size_t>(pw) * ph), ctx(luma.size() * 3);
+        for (int y = 0; y < ph; ++y)
+            for (int x = 0; x < pw; ++x) {
+                const float v = lumaFn(x0 - m + x, y0 - m + y);
+                const size_t i = static_cast<size_t>(y) * pw + x;
+                luma[i] = v;
+                for (int c = 0; c < 3; ++c) ctx[i * 3 + c] = v;
+            }
+        RenderRegion r{x0, y0, w, h, imageWidth, 4000};
+        r.lumaMargin = m;
+        r.lumaStride = pw;
+        r.colorCtx = ctx.data();
+        std::vector<float> legacy(static_cast<size_t>(w) * h * 3);
+        model.render(r, luma.data(), legacy.data());
+
+        const voronoi::SolverParams sp = model.solverParams();
+        CHECK(sp.iterations == cs.iterations);
+        voronoi::RegionGeometry g{x0, y0, w, h, m, pw, luma.data()};
+        const voronoi::RegionSolution sol = voronoi::solveRegionLocal(sp, g);
+        const std::vector<float> viaSolver =
+            rasterizeSolution(sol, sp, vp, g, ctx.data());
+        const bool same = std::memcmp(legacy.data(), viaSolver.data(),
+                                      legacy.size() * sizeof(float)) == 0;
+        if (!same) std::printf("  voronoi parity mismatch: %s\n", cs.name);
+        CHECK(same);
+        bool inked = false;
+        for (float v : legacy) inked = inked || v != 0.0f;
+        CHECK(inked); // the fixture actually places dots
+
+        // Deterministic repeatability: identical state and radii.
+        const voronoi::RegionSolution again = voronoi::solveRegionLocal(sp, g);
+        CHECK(again.act == sol.act);
+        for (size_t i = 0; i < sol.act.size(); ++i) {
+            if (!sol.act[i]) continue;
+            CHECK(again.posX[i] == sol.posX[i]);
+            CHECK(again.posY[i] == sol.posY[i]);
+            CHECK(again.radius[i] == sol.radius[i]);
+        }
+        // Adaptive multi-iteration runs really exercise split and removal.
+        if (cs.placement == VoronoiPlacement::Adaptive && cs.iterations == 3) {
+            size_t active = 0;
+            for (uint8_t a : sol.act) active += a;
+            const size_t nCells = static_cast<size_t>(sol.cw) * sol.ch;
+            CHECK(active != nCells); // splits and/or removals happened
+            size_t emptyCells = 0, multiCells = 0;
+            for (size_t c = 0; c < nCells; ++c) {
+                int n = 0;
+                for (int sl = 0; sl < sol.slots; ++sl) n += sol.act[c * sol.slots + sl];
+                emptyCells += n == 0;
+                multiCells += n > 1;
+            }
+            CHECK(emptyCells > 0);
+            CHECK(multiCells > 0);
+        }
+    }
+
+    // Pinned constants: hashed sample IDs and the final-mass stream.
+    CHECK(voronoi::sampleStreamId(1, 0, 0) == 4096);
+    CHECK(voronoi::sampleStreamId(2, 3, 5) == 11269);
+    CHECK(voronoi::finalMassStream(0) == 1); // even with zero iterations
+    CHECK(voronoi::finalMassStream(7) == 8);
+    {
+        voronoi::SolverParams sp;
+        sp.jitter = 0.0f;
+        sp.spacing = 16.0;
+        voronoi::SiteState st = voronoi::initialSite({3, -2}, sp);
+        CHECK(st.active && st.x == 3.5 * 16.0 && st.y == -1.5 * 16.0);
+    }
+
+    // Global site order is lexicographic (homeY, homeX, slot).
+    CHECK(voronoi::cellLess({1, 0}, {0, 1}));
+    CHECK(!voronoi::cellLess({0, 1}, {1, 0}));
+    CHECK(voronoi::cellLess({0, 0}, {1, 0}));
+
+    ConstDensity dens;
+    // Tie order across cells: two sites at the same position are equidistant
+    // from every sample, so the lower (homeY, homeX) key takes every hit and
+    // the other is starved (removed in adaptive mode).
+    {
+        MockField f;
+        f.cells[{1, 0}].slot[0] = {16.0, 16.0, true}; // cell x=0, y=1
+        f.cells[{0, 1}].slot[0] = {16.0, 16.0, true}; // cell x=1, y=0
+        const voronoi::SolverParams sp = mockAdaptiveParams(1);
+        const voronoi::CellState a = voronoi::solveCell(1, {0, 1}, f, dens, sp);
+        const voronoi::CellState b = voronoi::solveCell(1, {1, 0}, f, dens, sp);
+        CHECK(!a.slot[0].active); // (y=1, x=0) loses to (y=0, x=1)
+        CHECK(b.slot[0].active);
+    }
+    {
+        MockField f;
+        f.cells[{0, 0}].slot[0] = {16.0, 16.0, true}; // cell x=0, y=0
+        f.cells[{0, 1}].slot[0] = {16.0, 16.0, true}; // cell x=1, y=0
+        const voronoi::SolverParams sp = mockAdaptiveParams(1);
+        CHECK(voronoi::solveCell(1, {0, 0}, f, dens, sp).slot[0].active);
+        CHECK(!voronoi::solveCell(1, {1, 0}, f, dens, sp).slot[0].active);
+    }
+    // Tie order across slots of one cell: slot 0 wins, slot 1 is starved.
+    {
+        MockField f;
+        f.cells[{0, 0}].slot[0] = {8.0, 8.0, true};
+        f.cells[{0, 0}].slot[1] = {8.0, 8.0, true};
+        const voronoi::SolverParams sp = mockAdaptiveParams(2);
+        const voronoi::CellState c = voronoi::solveCell(1, {0, 0}, f, dens, sp);
+        CHECK(c.slot[0].active);
+        CHECK(!c.slot[1].active);
+    }
+    // Split free-slot order: the lowest slot free in BOTH generations.
+    {
+        // Parent in slot 0; slot 1 is active in the previous generation but
+        // starved this pass (tie loser), so it is free in the next state
+        // only. The child must skip it and take slot 2.
+        MockField f;
+        f.cells[{0, 0}].slot[0] = {8.0, 8.0, true};
+        f.cells[{0, 0}].slot[1] = {8.0, 8.0, true};
+        const voronoi::SolverParams sp = mockAdaptiveParams(4);
+        const voronoi::CellState c = voronoi::solveCell(1, {0, 0}, f, dens, sp);
+        CHECK(c.slot[0].active);
+        CHECK(!c.slot[1].active);
+        CHECK(c.slot[2].active);
+        CHECK(!c.slot[3].active);
+    }
+    {
+        // Two live parents (slots 0 and 2) both split: slot 0's child takes
+        // the lowest free slot (1); slot 2's child then skips 1 (claimed in
+        // the next state) and takes 3.
+        MockField f;
+        f.cells[{0, 0}].slot[0] = {6.0, 8.0, true};
+        f.cells[{0, 0}].slot[2] = {10.0, 8.0, true};
+        const voronoi::SolverParams sp = mockAdaptiveParams(4);
+        const voronoi::CellState c = voronoi::solveCell(1, {0, 0}, f, dens, sp);
+        for (int sl = 0; sl < 4; ++sl) CHECK(c.slot[sl].active);
     }
 }
 
@@ -1912,6 +2185,7 @@ int main() {
     testRenderPlanExecution();
     testHaloBudget();
     testKernelSupportIndependence();
+    testVoronoiSolverExtraction();
     testRngDeterminism();
     testColorRoundTrip();
     testCurve();

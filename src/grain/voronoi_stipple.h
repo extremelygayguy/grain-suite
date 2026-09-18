@@ -19,6 +19,7 @@
 #include <string>
 
 #include "grain/grain_model.h"
+#include "grain/voronoi_solver.h"
 
 namespace grain {
 
@@ -59,6 +60,12 @@ public:
     explicit VoronoiStipple(VoronoiStippleParams p);
     int lumaMarginFor(int64_t imageWidth) const override;
     bool wantsColorContext() const override { return true; }
+    // Solver parameters this model resolves to (same clamping, effective
+    // iterations, dot-radius cap and draft scaling render() uses). The
+    // extracted cell-state solver runs from these; render() itself still
+    // runs its own inline copy until the global solve replaces it.
+    voronoi::SolverParams solverParams(bool draft = false,
+                                       float renderScale = 1.0f) const;
     void render(const RenderRegion& r, const float* lumaEnc,
                 float* out) const override;
 

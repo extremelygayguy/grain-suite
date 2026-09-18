@@ -75,6 +75,29 @@ int VoronoiStipple::lumaMarginFor(int64_t /*imageWidth*/) const {
     return static_cast<int>(std::ceil(std::min(m, double(kMarginCap))));
 }
 
+voronoi::SolverParams VoronoiStipple::solverParams(bool draft,
+                                                   float renderScale) const {
+    // Same resolution as render(): drafts scale FULL-RES pixel units.
+    const double rs =
+        (draft && renderScale > 0.0f && renderScale < 1.0f) ? renderScale : 1.0;
+    voronoi::SolverParams sp;
+    sp.seed = p_.seed;
+    sp.spacing = std::max(3.0, p_.spacing * rs);
+    sp.adaptive = p_.placement == VoronoiPlacement::Adaptive;
+    sp.slots = sp.adaptive ? kMaxSlots : 1;
+    sp.iterations = effIterations_;
+    sp.samples = p_.samples;
+    sp.jitter = p_.jitter;
+    sp.dotScale = p_.dotScale;
+    sp.minRadius = static_cast<float>(p_.minRadius * rs);
+    sp.maxRadius = static_cast<float>(maxR_ * rs);
+    sp.hysteresis = p_.hysteresis;
+    sp.hysteresisDelta = p_.hysteresisDelta;
+    sp.gamma = p_.gamma;
+    sp.invertTone = p_.invertTone;
+    return sp;
+}
+
 void VoronoiStipple::render(const RenderRegion& r, const float* lumaEnc,
                             float* out) const {
     const int w = r.width, h = r.height;
