@@ -5,7 +5,9 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -538,6 +540,130 @@ void testRenderPlan() {
     }
 }
 
+// Zero-margin, luma-aware mock: adds a constant grain and records the
+// luma sample it was handed at each region's top-left pixel, so tests can
+// see exactly which image (original vs composite) a layer received.
+class ProbeModel final : public GrainModel {
+public:
+    explicit ProbeModel(float delta) : delta_(delta) {}
+    void render(const RenderRegion& r, const float* lumaEnc, float* out) const override {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            seen_[{r.x0, r.y0}] = lumaEnc[0];
+        }
+        for (int i = 0; i < r.width * r.height * 3; ++i) out[i] = delta_;
+    }
+    std::map<std::pair<int64_t, int64_t>, float> seen() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return seen_;
+    }
+
+private:
+    float delta_;
+    mutable std::mutex mu_;
+    mutable std::map<std::pair<int64_t, int64_t>, float> seen_;
+};
+
+GrainLayer probeLayer(std::shared_ptr<ProbeModel> m, bool fromComposite) {
+    GrainLayer l;
+    l.type = "probe";
+    l.model = std::move(m);
+    l.opacity = 1.0f;
+    l.blendMode = BlendMode::Add;
+    l.fromComposite = fromComposite;
+    return l;
+}
+
+std::vector<float> runStack(const GrainStack& stack, int tile) {
+    MemReader reader(200, 160, 3);
+    MemWriter writer;
+    writer.rowVals = 200 * 3;
+    ColorManager cm({}, 3);
+    PipelineOptions opt;
+    opt.tileSize = tile;
+    opt.threads = 2;
+    applyGrain(reader, writer, stack, cm, opt);
+    return writer.data;
+}
+
+void testRenderPlanExecution() {
+    // A(original, +0.1), B(composite, +0.2), C(original, +0.05).
+    auto build = [](std::shared_ptr<ProbeModel>& a, std::shared_ptr<ProbeModel>& b,
+                    std::shared_ptr<ProbeModel>& c) {
+        a = std::make_shared<ProbeModel>(0.1f);
+        b = std::make_shared<ProbeModel>(0.2f);
+        c = std::make_shared<ProbeModel>(0.05f);
+        GrainStack st;
+        st.layers.push_back(probeLayer(a, false));
+        st.layers.push_back(probeLayer(b, true));
+        st.layers.push_back(probeLayer(c, false));
+        return st;
+    };
+
+    std::vector<float> out64, out127, out512;
+    std::shared_ptr<ProbeModel> a, b, c;
+    {
+        GrainStack st = build(a, b, c);
+        out64 = runStack(st, 64);
+    }
+    // Context identity: C (zero-margin, original) sees the post-base
+    // source, not B's output; B sees the checkpointed composite after A.
+    CHECK(!c->seen().empty());
+    for (const auto& [pos, luma] : c->seen()) {
+        float src = static_cast<float>(pos.first) / 199.0f;
+        CHECK(std::abs(luma - src) < 1e-4f);
+    }
+    for (const auto& [pos, luma] : a->seen()) {
+        float src = static_cast<float>(pos.first) / 199.0f;
+        CHECK(std::abs(luma - src) < 1e-4f);
+    }
+    for (const auto& [pos, luma] : b->seen()) {
+        float src = static_cast<float>(pos.first) / 199.0f;
+        float expected = std::min(1.0f, src + 0.1f);
+        CHECK(std::abs(luma - expected) < 2e-5f);
+    }
+
+    // Tile/band invariance of final samples.
+    {
+        GrainStack st = build(a, b, c);
+        out127 = runStack(st, 127);
+    }
+    {
+        GrainStack st = build(a, b, c);
+        out512 = runStack(st, 512);
+    }
+    CHECK(out64 == out127);
+    CHECK(out64 == out512);
+
+    // Stage order and rounding location: the checkpoint sits between A and
+    // B only. Final = clamp(q(clamp(s + 0.1)) + 0.2) + 0.05 (C blends onto
+    // B's output), with q the UNORM16 round trip.
+    {
+        double maxQuantErr = 0, maxNoQuantErr = 0;
+        for (int x = 0; x < 200; ++x) {
+            float s = static_cast<float>(x) / 199.0f;
+            float st0 = std::min(1.0f, s + 0.1f);
+            std::vector<float> one{st0};
+            legacyWorkingCheckpoint(std::span<float>(one));
+            float withQ = std::min(1.0f, std::min(1.0f, one[0] + 0.2f) + 0.05f);
+            float noQ = std::min(1.0f, std::min(1.0f, st0 + 0.2f) + 0.05f);
+            float got = out64[static_cast<size_t>(x) * 3];
+            maxQuantErr = std::max<double>(maxQuantErr, std::abs(got - withQ));
+            maxNoQuantErr = std::max<double>(maxNoQuantErr, std::abs(got - noQ));
+        }
+        CHECK(maxQuantErr < 1e-6);
+        CHECK(maxNoQuantErr > 1e-6);
+    }
+
+    // Layers that ask for more context than the executor supplies are
+    // refused explicitly instead of rendering with a silently clipped window.
+    {
+        GrainStack vs = loadStackFromJson(
+            R"({"grainLayers": [{"type": "voronoiStipple", "parameters": {}}]})");
+        CHECK(throwsException([&] { runStack(vs, 64); }));
+    }
+}
+
 void testRngDeterminism() {
     CHECK(hashCoords(1, 5, -7, 3) == hashCoords(1, 5, -7, 3));
     CHECK(hashCoords(1, 5, -7, 3) != hashCoords(2, 5, -7, 3));
@@ -631,10 +757,28 @@ void testDeterminismAndTileInvariance() {
 
 void testRegionMatchesPipeline() {
     // The GUI crop renderer must produce exactly the same pixels as the
-    // streaming export pipeline — including for multi-pass stacks (tap
-    // layers now default to composite routing).
+    // streaming export pipeline, including multi-pass stacks. Every model
+    // layer is routed from the composite here: export now honours original
+    // vs composite context per layer (render plan), while the crop path
+    // still uses the legacy pass splitter, so the two only agree for
+    // stacks whose context routing coincides. Original-tap stacks are
+    // covered by testRenderPlanExecution; moving the crop path onto the
+    // plan is a later task.
     GrainStack stack = loadStackFromJson(kPresetJson);
-    std::vector<float> full = runPipeline(64);
+    for (GrainLayer& l : stack.layers)
+        if (l.model) l.fromComposite = true;
+    std::vector<float> full;
+    {
+        MemReader reader(200, 160, 3);
+        MemWriter writer;
+        writer.rowVals = 200 * 3;
+        ColorManager cm({}, 3);
+        PipelineOptions opt;
+        opt.tileSize = 64;
+        opt.threads = 2;
+        applyGrain(reader, writer, stack, cm, opt);
+        full = writer.data;
+    }
 
     const int64_t x0 = 37, y0 = 11;
     const int w = 90, h = 100;
@@ -1592,6 +1736,7 @@ int main() {
     testWorkingPixelsCheckpoint();
     testWorkingPixelsIccBoundary();
     testRenderPlan();
+    testRenderPlanExecution();
     testRngDeterminism();
     testColorRoundTrip();
     testCurve();

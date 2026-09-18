@@ -10,6 +10,8 @@
 #include <functional>
 
 #include "core/color.h"
+#include "core/raster_store.h"
+#include "core/render_plan.h"
 #include "core/stack.h"
 #include "io/image_io.h"
 
@@ -27,6 +29,26 @@ struct PipelineOptions {
 void applyGrain(ImageReader& reader, ImageWriter& writer,
                 const GrainStack& stack, const ColorManager& cm,
                 const PipelineOptions& opt = {});
+
+// Reads `reader` once into `out` (Float32, same shape as the reader) in the
+// encoded working domain after the stack's BasePointOps: the immutable
+// "original" every non-composite layer taps. `out` is filled sequentially.
+void materializePostBaseSource(ImageReader& reader, const GrainStack& stack,
+                               const ColorManager& cm, RasterStore& out,
+                               int rowsPerBand = 256);
+
+// Executes `plan` (from makeRenderPlan(stack)) over a materialized source in
+// bounded bands: every layer's image context is the one the plan names
+// (original or the stage's input composite), blending always targets the
+// running composite, and intermediate composites live in scratch stores
+// (never a full-frame in-memory buffer). The legacy UNORM16 checkpoint is
+// applied only where the plan flags it. Final rows are converted to the
+// output profile via outputCm and written to `destination`. Throws if a
+// layer needs more image context than is supplied (no silent clipping).
+void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
+                       const RasterStore& source, ImageWriter& destination,
+                       const ColorManager& outputCm,
+                       const PipelineOptions& opt = {});
 
 // Largest luma margin any layer in the stack requires (0 for stacks of
 // purely per-pixel/procedural models). Neighborhood models such as halation
