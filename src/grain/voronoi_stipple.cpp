@@ -58,6 +58,16 @@ VoronoiStipple::VoronoiStipple(VoronoiStippleParams p) : p_(std::move(p)) {
                               ? p_.spacing * 0.25f
                               : p_.spacing;
     maxR_ = p_.maxRadius > 0 ? p_.maxRadius : autoMax;
+    // Defensive guard: canonicalizePreset() rejects minRadius > the
+    // resolved max before a preset ever reaches this constructor, but a
+    // direct C++ caller (tests, future code) could still pass an
+    // inconsistent pair. Without this, render()'s
+    // std::clamp(rad, minR, maxR) would be called with minR > maxR —
+    // undefined behavior. Clamping here, after maxR_ is resolved, keeps
+    // every downstream std::clamp bound ordered without silently
+    // reinterpreting a validated preset's values (those are already
+    // guaranteed minRadius <= maxR_ by the time they get here).
+    p_.minRadius = std::clamp(p_.minRadius, 0.0f, maxR_);
     // Effective iterations must fit the margin cap so the cone is always
     // fully inside the padded window (a global constant — every tile
     // resolves the same value, keeping the field pure).

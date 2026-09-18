@@ -6,6 +6,9 @@
 #include <thread>
 #include <vector>
 
+#include "core/parallel.h"
+#include "core/resource_limits.h"
+
 namespace grain {
 
 namespace {
@@ -46,10 +49,16 @@ void processBand(float* band, int64_t width, int bandH, int channels,
     int colorCh = std::min(channels, 3);
     int paddedStride = static_cast<int>(width) + 2 * margin;
 
-    auto worker = [&] {
+    auto worker = [&](std::stop_token st) {
         std::vector<float> grainBuf(static_cast<size_t>(tileSize) * tileSize * 3);
         std::vector<float> lumaBuf(static_cast<size_t>(tileSize) * tileSize);
         for (int t = nextTile.fetch_add(1); t < tilesX; t = nextTile.fetch_add(1)) {
+            // A sibling worker already threw: stop taking new tiles rather
+            // than doing more work whose result will be discarded anyway.
+            // This only skips whole not-yet-started tiles, so it cannot
+            // change the summation/order of work within any tile already in
+            // progress or already completed.
+            if (st.stop_requested()) return;
             int64_t x0 = static_cast<int64_t>(t) * tileSize;
             int tw = static_cast<int>(std::min<int64_t>(tileSize, width - x0));
 
@@ -182,14 +191,11 @@ void processBand(float* band, int64_t width, int bandH, int channels,
     int n = threads > 0 ? threads
                         : std::max(1u, std::thread::hardware_concurrency());
     n = std::min<int>(n, tilesX);
-    if (n <= 1) {
-        worker();
-        return;
-    }
-    std::vector<std::thread> pool;
-    pool.reserve(static_cast<size_t>(n));
-    for (int i = 0; i < n; ++i) pool.emplace_back(worker);
-    for (auto& th : pool) th.join();
+    // runWorkers joins every started thread (even ones launched after a
+    // sibling has already thrown, or after thread construction itself
+    // fails) and rethrows the first captured exception here; it never
+    // returns a partially-rendered band as if it had succeeded.
+    runWorkers(n, worker);
 }
 
 // Converts a freshly-read chunk of rows to the encoded working domain
@@ -411,6 +417,10 @@ void applyGrainPass(ImageReader& reader, ImageWriter& writer,
 void applyGrain(ImageReader& reader, ImageWriter& writer,
                 const GrainStack& stack, const ColorManager& cm,
                 const PipelineOptions& opt) {
+    // Reject an out-of-domain tileSize/threads before it reaches the
+    // std::clamp() bound computation below, whose lower bound is derived
+    // from opt.tileSize and can exceed its upper bound for large values.
+    validatePipelineOptions(opt);
     std::vector<GrainStack> passes = splitIntoPasses(stack);
     if (passes.size() == 1) {
         applyGrainPass(reader, writer, stack, cm, cm, opt);
@@ -590,6 +600,8 @@ void applyGrainToRegion(float* pixels, const RenderRegion& region,
 
 void renderGrainPlate(int64_t width, int64_t height, ImageWriter& writer,
                       const GrainStack& stack, const PipelineOptions& opt) {
+    validateImageShape(width, height, 3);
+    validatePipelineOptions(opt);
     const int ch = 3;
     // Same adaptive tiling as applyGrain: fewer, larger tiles when the
     // stack's context margins are deep. Output is tile-size invariant.

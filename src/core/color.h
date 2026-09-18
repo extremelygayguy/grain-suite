@@ -3,7 +3,12 @@
 // All grain math runs on 32-bit float pixels in linear light. Encoded source
 // values are linearized on load and re-encoded on export. When the source
 // carries an ICC profile, Little CMS performs the transform to/from a
-// linear-sRGB working profile; otherwise the built-in sRGB curves are used.
+// linear working profile — RGB primaries for a 3/4-channel source, a plain
+// linear gray profile for a 1-channel source; otherwise (no embedded
+// profile) the built-in sRGB curves are used for either. An embedded
+// profile whose bytes are unreadable, or whose color space doesn't match
+// the image's channel count, is a hard error — it is never silently
+// treated as if the image were untagged.
 #pragma once
 #include <cstdint>
 #include <cmath>
@@ -45,7 +50,11 @@ inline float lutCurve(const float* lut, float v) {
 // passed through untouched).
 class ColorManager {
 public:
-    // iccProfile may be empty: built-in sRGB curves are used.
+    // iccProfile may be empty: built-in sRGB curves are used. A nonempty
+    // profile is required to be well-formed LCMS bytes whose color space
+    // matches `channels` (RGB for 3/4, Gray for 1); throws
+    // std::runtime_error otherwise, including if LCMS fails to build the
+    // resulting transform.
     ColorManager(const std::vector<uint8_t>& iccProfile, int channels);
     ~ColorManager();
     ColorManager(const ColorManager&) = delete;

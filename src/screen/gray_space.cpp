@@ -3,7 +3,9 @@
 #include <lcms2.h>
 
 #include <algorithm>
+#include <memory>
 #include <stdexcept>
+#include <string>
 
 #include "core/parallel.h"
 
@@ -18,39 +20,54 @@ cmsHPROFILE makeGrayProfile(double gamma) {
     return p;
 }
 
+// Same RAII rationale as core/color.cpp's identical pair: a thrown
+// validation error must not leak a partially-built profile/transform.
+struct CmsProfileDeleter {
+    void operator()(void* p) const {
+        if (p) cmsCloseProfile(static_cast<cmsHPROFILE>(p));
+    }
+};
+using CmsProfilePtr = std::unique_ptr<void, CmsProfileDeleter>;
+
 } // namespace
 
 GrayConverter::GrayConverter(const std::vector<uint8_t>& srcIcc, int channels,
                              const GraySpace& gs)
     : ch_(channels) {
-    cmsHPROFILE src = nullptr;
+    CmsProfilePtr src;
     if (!srcIcc.empty()) {
-        src = cmsOpenProfileFromMem(
-            srcIcc.data(), static_cast<cmsUInt32Number>(srcIcc.size()));
-        if (src) {
-            const cmsColorSpaceSignature sig = cmsGetColorSpace(src);
-            const bool ok = (channels >= 3 && sig == cmsSigRgbData) ||
-                            (channels == 1 && sig == cmsSigGrayData);
-            if (!ok) {
-                cmsCloseProfile(src);
-                src = nullptr;
-            }
-        }
-    }
-    if (!src) {
+        // A nonempty embedded profile is a claim about the source's color
+        // space; unreadable bytes or a channel-count mismatch are errors,
+        // never silently reinterpreted as if the source were untagged
+        // (that would apply the wrong working-gray conversion policy).
+        src.reset(cmsOpenProfileFromMem(
+            srcIcc.data(), static_cast<cmsUInt32Number>(srcIcc.size())));
+        if (!src)
+            throw std::runtime_error(
+                "embedded ICC profile is malformed (" +
+                std::to_string(srcIcc.size()) + " byte(s), unreadable by LCMS)");
+        const cmsColorSpaceSignature sig = cmsGetColorSpace(src.get());
+        const bool ok = (channels >= 3 && sig == cmsSigRgbData) ||
+                        (channels == 1 && sig == cmsSigGrayData);
+        if (!ok)
+            throw std::runtime_error(
+                "embedded ICC profile's color space does not match the "
+                "image (" +
+                std::to_string(channels) +
+                " channel(s)) — the source bytes are unchanged; pick a "
+                "different profile before re-importing");
+    } else {
         if (channels == 1) return; // untagged gray IS working gray
-        src = cmsCreate_sRGBProfile(); // untagged color: assume sRGB
+        src.reset(cmsCreate_sRGBProfile()); // untagged color: assume sRGB
     }
 
-    cmsHPROFILE work = makeGrayProfile(gs.gamma);
+    CmsProfilePtr work(makeGrayProfile(gs.gamma));
     cmsUInt32Number flags = cmsFLAGS_NOCACHE | cmsFLAGS_HIGHRESPRECALC;
     if (gs.blackPointComp) flags |= cmsFLAGS_BLACKPOINTCOMPENSATION;
     const cmsUInt32Number inFmt =
         channels == 1 ? TYPE_GRAY_FLT : TYPE_RGB_FLT;
-    xform_ = cmsCreateTransform(src, inFmt, work, TYPE_GRAY_FLT,
+    xform_ = cmsCreateTransform(src.get(), inFmt, work.get(), TYPE_GRAY_FLT,
                                 std::clamp(gs.intent, 0, 3), flags);
-    cmsCloseProfile(src);
-    cmsCloseProfile(work);
     if (!xform_)
         throw std::runtime_error("gray working-space transform failed");
 }

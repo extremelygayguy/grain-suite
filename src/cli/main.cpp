@@ -9,6 +9,7 @@
 
 #include "core/color.h"
 #include "core/pipeline.h"
+#include "core/resource_limits.h"
 #include "core/stack.h"
 #include "io/image_io.h"
 #include "io/test_chart.h"
@@ -69,18 +70,25 @@ Args parseArgs(int argc, char** argv) {
         if (k == "-i" || k == "--input") a.input = need(k.c_str());
         else if (k == "-o" || k == "--output") a.output = need(k.c_str());
         else if (k == "-p" || k == "--preset") a.preset = need(k.c_str());
-        else if (k == "--bit-depth") a.bitDepth = std::stoi(need(k.c_str()));
-        else if (k == "--dpi") a.dpi = std::stof(need(k.c_str()));
+        else if (k == "--bit-depth") a.bitDepth = parseStrictInt(need(k.c_str()), "--bit-depth");
+        else if (k == "--dpi") a.dpi = parseStrictFloat(need(k.c_str()), "--dpi");
         else if (k == "--compression") a.compression = need(k.c_str());
-        else if (k == "--opacity-scale") a.opacityScale = std::stof(need(k.c_str()));
+        else if (k == "--opacity-scale")
+            a.opacityScale = parseStrictFloat(need(k.c_str()), "--opacity-scale");
         else if (k == "--grain-plate") a.grainPlate = need(k.c_str());
-        else if (k == "--tile") a.tile = std::stoi(need(k.c_str()));
-        else if (k == "--threads") a.threads = std::stoi(need(k.c_str()));
+        else if (k == "--tile") a.tile = parseStrictInt(need(k.c_str()), "--tile");
+        else if (k == "--threads") a.threads = parseStrictInt(need(k.c_str()), "--threads");
         else if (k == "--raw-highlight") a.rawHighlight = need(k.c_str());
-        else if (k == "--width") a.width = std::stoll(need(k.c_str()));
-        else if (k == "--height") a.height = std::stoll(need(k.c_str()));
+        else if (k == "--width") a.width = parseStrictInt64(need(k.c_str()), "--width");
+        else if (k == "--height") a.height = parseStrictInt64(need(k.c_str()), "--height");
         else throw std::runtime_error("unknown option: " + k);
     }
+    // 0 is each option's documented "use the default/match input" sentinel;
+    // a negative value is never meaningful and must be rejected here rather
+    // than silently falling through to a `> 0 ? explicit : default` check
+    // downstream, which would otherwise absorb it into the default.
+    if (a.width < 0) throw std::invalid_argument("--width must not be negative");
+    if (a.height < 0) throw std::invalid_argument("--height must not be negative");
     return a;
 }
 

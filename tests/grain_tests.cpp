@@ -1,9 +1,15 @@
 // Engine correctness tests. The headline test is tile invariance: rendering
 // with different tile sizes must produce bit-identical output, which proves
 // the out-of-core pipeline is seam-free by construction.
+#include <lcms2.h>
+
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <memory>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <vector>
@@ -12,15 +18,20 @@
 #include "core/blend.h"
 #include "core/color.h"
 #include "core/curve.h"
+#include "core/parallel.h"
 #include "core/pipeline.h"
+#include "core/preset_validation.h"
+#include "core/resource_limits.h"
 #include "core/rng.h"
 #include "core/stack.h"
 #include "grain/adjust_layers.h"
 #include "grain/high_pass.h"
 #include "grain/voronoi_stipple.h"
 #include "gpu/voronoi_gpu.h"
+#include "screen/gray_space.h"
 
 using namespace grain;
+using nlohmann::json;
 
 namespace {
 
@@ -33,6 +44,17 @@ int failures = 0;
             ++failures;                                                      \
         }                                                                    \
     } while (0)
+
+// True iff calling fn() throws a std::exception (or subclass).
+template <typename Fn>
+bool throwsException(Fn&& fn) {
+    try {
+        fn();
+    } catch (const std::exception&) {
+        return true;
+    }
+    return false;
+}
 
 const char* kPresetJson = R"({
   "name": "test",
@@ -173,6 +195,629 @@ std::vector<float> runPipeline(int tileSize, uint64_t seedOffset = 0) {
     opt.threads = 2;
     applyGrain(reader, writer, stack, cm, opt);
     return writer.data;
+}
+
+void testResourceLimits() {
+    // Checked arithmetic: 40000 x 40000 x 4 channels x 2 bytes/sample.
+    CHECK(checkedMul(checkedMul(checkedMul(40000ull, 40000ull), 4ull), 2ull) ==
+          12800000000ull);
+    CHECK(checkedAdd(2ull, 3ull) == 5ull);
+    CHECK(throwsException(
+        [] { checkedMul(std::numeric_limits<uint64_t>::max(), 2ull); }));
+    CHECK(throwsException(
+        [] { checkedAdd(std::numeric_limits<uint64_t>::max(), 1ull); }));
+
+    // Strict numeric parsing: must consume the whole token and reject
+    // non-finite results, unlike std::stoi/std::stof.
+    CHECK(parseStrictInt("16", "--x") == 16);
+    CHECK(throwsException([] { parseStrictInt("16junk", "--x"); }));
+    CHECK(throwsException([] { parseStrictInt("", "--x"); }));
+    CHECK(throwsException([] { parseStrictInt64("", "--x"); }));
+    CHECK(throwsException([] { parseStrictInt64("-5junk", "--x"); }));
+    CHECK(parseStrictInt64("-5", "--x") == -5);
+    CHECK(std::abs(parseStrictFloat("1.5", "--x") - 1.5f) < 1e-6f);
+    CHECK(throwsException([] { parseStrictFloat("nan", "--x"); }));
+    CHECK(throwsException([] { parseStrictFloat("inf", "--x"); }));
+    CHECK(throwsException([] { parseStrictFloat("-inf", "--x"); }));
+    CHECK(throwsException([] { parseStrictFloat("1.5junk", "--x"); }));
+    CHECK(throwsException([] { parseStrictFloat("", "--x"); }));
+
+    // Image shape: reject non-positive dimensions and unsupported channel
+    // counts before anything is sized from them.
+    CHECK(throwsException([] { validateImageShape(0, 100, 3); }));
+    CHECK(throwsException([] { validateImageShape(100, -1, 3); }));
+    CHECK(throwsException([] { validateImageShape(100, 100, 2); }));
+    CHECK(!throwsException([] { validateImageShape(100, 100, 3); }));
+
+    // Writer options: bit depth domain (reject 0/1/12/32, accept 8/16).
+    for (int bad : {0, 1, 12, 32}) {
+        WriterOptions wb;
+        wb.bitDepth = bad;
+        CHECK(throwsException([&] { validateWriterOptions(wb); }));
+    }
+    {
+        WriterOptions w8;
+        w8.bitDepth = 8;
+        CHECK(!throwsException([&] { validateWriterOptions(w8); }));
+        WriterOptions w16;
+        w16.bitDepth = 16;
+        CHECK(!throwsException([&] { validateWriterOptions(w16); }));
+    }
+    // Writer options: dpi and compression domain.
+    {
+        WriterOptions w;
+        w.dpi = -1.0f;
+        CHECK(throwsException([&] { validateWriterOptions(w); }));
+    }
+    {
+        WriterOptions w;
+        w.compression = "gzip";
+        CHECK(throwsException([&] { validateWriterOptions(w); }));
+        w.compression = "zip";
+        CHECK(!throwsException([&] { validateWriterOptions(w); }));
+    }
+
+    // Pipeline options: tileSize=2048 must be rejected outright rather than
+    // reaching applyGrainPass's std::clamp(2*growAll, std::max(64,
+    // tileSize), 1024), whose lower bound would then exceed its upper
+    // bound (undefined behavior for std::clamp).
+    {
+        PipelineOptions p2048;
+        p2048.tileSize = 2048;
+        CHECK(throwsException([&] { validatePipelineOptions(p2048); }));
+        PipelineOptions pOk;
+        pOk.tileSize = 512;
+        CHECK(!throwsException([&] { validatePipelineOptions(pOk); }));
+        PipelineOptions pNegThreads;
+        pNegThreads.threads = -1;
+        CHECK(throwsException([&] { validatePipelineOptions(pNegThreads); }));
+    }
+}
+
+void testRunWorkersExceptionSafety() {
+    // Callback failure: one of several workers throws. The caller must
+    // receive the original exception, and every started worker's RAII
+    // scope guard must have run to completion — proving none was
+    // abandoned/detached, only joined-then-rethrown.
+    {
+        const int N = 6;
+        std::atomic<int> started{0};
+        std::atomic<int> guardsRun{0};
+        std::atomic<int> nextIdx{0};
+        bool threw = false;
+        std::string message;
+        try {
+            runWorkers(N, [&](std::stop_token) {
+                started.fetch_add(1);
+                struct Guard {
+                    std::atomic<int>& c;
+                    ~Guard() { c.fetch_add(1); }
+                } guard{guardsRun};
+                int i = nextIdx.fetch_add(1);
+                if (i == 3) throw std::runtime_error("worker-3 failed");
+            });
+        } catch (const std::exception& e) {
+            threw = true;
+            message = e.what();
+        }
+        CHECK(threw);
+        CHECK(message == "worker-3 failed");
+        CHECK(started.load() == N);
+        CHECK(guardsRun.load() == N);
+    }
+
+    // No exception: every worker still runs exactly once.
+    {
+        const int N = 5;
+        std::atomic<int> count{0};
+        runWorkers(N, [&](std::stop_token) { count.fetch_add(1); });
+        CHECK(count.load() == N);
+    }
+
+    // Serial path (requested <= 1): still runs the worker, and still
+    // propagates an exception rather than swallowing it.
+    {
+        bool ran = false;
+        runWorkers(1, [&](std::stop_token) { ran = true; });
+        CHECK(ran);
+
+        bool threw = false;
+        try {
+            runWorkers(1, [&](std::stop_token) {
+                throw std::runtime_error("solo");
+            });
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+
+    // Launch-failure injection seam: simulate the launch step itself
+    // failing (e.g. std::thread construction throwing under real resource
+    // exhaustion) deterministically, without requiring actual OS resource
+    // exhaustion. Workers launched before the injected failure must still
+    // be joined (and thus complete) before the rethrow.
+    {
+        std::atomic<int> completed{0};
+        int callIndex = 0;
+        bool threw = false;
+        try {
+            runWorkersWithLauncher(
+                4, [&](std::stop_token) { completed.fetch_add(1); },
+                [&](std::vector<std::jthread>& pool, std::function<void()> fn) {
+                    int i = callIndex++;
+                    if (i == 2)
+                        throw std::runtime_error("injected launch failure");
+                    pool.emplace_back(std::move(fn));
+                });
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        CHECK(threw);
+        CHECK(completed.load() == 2);
+    }
+}
+
+void testParallelForCoverageAndErrors() {
+    // Every index in [0, n) must be visited exactly once when no exception
+    // occurs, regardless of thread count — the public parallelFor coverage
+    // guarantee must survive the switch from fixed per-thread ranges to a
+    // shared work-stealing counter inside runWorkers.
+    {
+        const int64_t n = 997; // prime: not a clean multiple of any thread count
+        auto hits = std::make_unique<std::atomic<int>[]>(static_cast<size_t>(n));
+        parallelFor(n, 8, [&](int64_t b, int64_t e) {
+            for (int64_t i = b; i < e; ++i)
+                hits[static_cast<size_t>(i)].fetch_add(1);
+        });
+        bool allOnce = true;
+        for (int64_t i = 0; i < n; ++i)
+            if (hits[static_cast<size_t>(i)].load() != 1) allOnce = false;
+        CHECK(allOnce);
+    }
+    // A throwing chunk callback must propagate to the caller instead of
+    // being silently swallowed.
+    {
+        bool threw = false;
+        try {
+            parallelFor(100, 4, [&](int64_t b, int64_t) {
+                if (b == 0) throw std::runtime_error("chunk failed");
+            });
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+}
+
+void testCanonicalPresetValidation() {
+    // gradientMap.shadowColor=[] must be rejected, with the offending
+    // field's path in the error.
+    {
+        bool threw = false;
+        std::string path;
+        try {
+            canonicalizePreset(json::parse(
+                R"({"grainLayers":[{"type":"gradientMap",
+                    "parameters":{"shadowColor":[]}}]})"));
+        } catch (const PresetValidationError& e) {
+            threw = true;
+            path = e.path;
+        }
+        CHECK(threw);
+        CHECK(path.find("shadowColor") != std::string::npos);
+    }
+
+    // {x, y} curve points canonicalize to [x, y] pairs.
+    {
+        json root = json::parse(R"({
+          "base": {"curve": [{"x":0.0,"y":0.0}, {"x":0.25,"y":0.6}]},
+          "grainLayers": []
+        })");
+        CanonicalPreset c = canonicalizePreset(root);
+        const json& pts = c.json["base"]["curve"];
+        CHECK(pts.is_array());
+        CHECK(pts.size() == 2);
+        CHECK(pts[1].is_array() && pts[1].size() == 2);
+        CHECK(std::abs(pts[1][0].get<float>() - 0.25f) < 1e-6f);
+        CHECK(std::abs(pts[1][1].get<float>() - 0.6f) < 1e-6f);
+    }
+
+    // seed = -1 and seed = 1.5 are both rejected.
+    {
+        bool threw = false;
+        try {
+            canonicalizePreset(json::parse(
+                R"({"grainLayers":[{"type":"filmGrain",
+                    "parameters":{"seed":-1}}]})"));
+        } catch (const PresetValidationError&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+    {
+        bool threw = false;
+        try {
+            canonicalizePreset(json::parse(
+                R"({"grainLayers":[{"type":"filmGrain",
+                    "parameters":{"seed":1.5}}]})"));
+        } catch (const PresetValidationError&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+    // UINT64_MAX is retained exactly, not rounded through a double.
+    {
+        json root = json::parse(
+            R"({"grainLayers":[{"type":"filmGrain",
+                "parameters":{"seed":18446744073709551615}}]})");
+        CanonicalPreset c = canonicalizePreset(root);
+        uint64_t seed =
+            c.json["grainLayers"][0]["parameters"]["seed"].get<uint64_t>();
+        CHECK(seed == std::numeric_limits<uint64_t>::max());
+    }
+
+    // Unknown blendMode / input strings are rejected outright, not
+    // silently substituted with a default (the pre-existing
+    // blendModeFromString defaults unrecognized strings to Add).
+    {
+        bool threw = false;
+        try {
+            canonicalizePreset(json::parse(
+                R"({"grainLayers":[{"type":"filmGrain",
+                    "blendMode":"normal"}]})"));
+        } catch (const PresetValidationError&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+    {
+        bool threw = false;
+        try {
+            canonicalizePreset(json::parse(
+                R"({"grainLayers":[{"type":"filmGrain",
+                    "input":"sideways"}]})"));
+        } catch (const PresetValidationError&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+
+    // A highPass layer with no explicit blendMode gets the engine's
+    // overlay default, not the generic "add" every other model defaults
+    // to.
+    {
+        json root = json::parse(
+            R"({"grainLayers":[{"type":"highPass","parameters":{}}]})");
+        CanonicalPreset c = canonicalizePreset(root);
+        CHECK(c.json["grainLayers"][0]["blendMode"].get<std::string>() ==
+              "overlay");
+    }
+
+    // Unknown layer types are rejected.
+    {
+        bool threw = false;
+        try {
+            canonicalizePreset(
+                json::parse(R"({"grainLayers":[{"type":"nope"}]})"));
+        } catch (const PresetValidationError&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+
+    // Existing explicit valid values survive canonicalization unchanged.
+    {
+        json root = json::parse(kPresetJson);
+        CanonicalPreset c = canonicalizePreset(root);
+        CHECK(std::abs(c.json["grainLayers"][0]["opacity"].get<float>() -
+                      0.8f) < 1e-6f);
+        CHECK(c.json["grainLayers"][0]["parameters"]["seed"].get<uint64_t>() ==
+              42ull);
+        CHECK(c.json["grainLayers"][1]["blendMode"].get<std::string>() ==
+              "softLight");
+    }
+}
+
+// Builds a one-layer preset JSON for `type` with the given raw parameters
+// object already embedded (as a JSON *string* of the parameters body, so
+// callers can inline literals concisely).
+json onePresetLayer(const std::string& type, const json& parameters) {
+    json root;
+    root["grainLayers"] = json::array();
+    json layer;
+    layer["type"] = type;
+    layer["parameters"] = parameters;
+    root["grainLayers"].push_back(layer);
+    return root;
+}
+
+void testTask5PairedBoundsAndDomains() {
+    // ---- stochastic: discSizeMin floor, discSizeMax >= discSizeMin ----
+    CHECK(!throwsException([] {
+        canonicalizePreset(onePresetLayer("stochastic", {{"discSizeMin", 0.5}}));
+    })); // valid edge: exactly the floor
+    CHECK(throwsException([] {
+        canonicalizePreset(onePresetLayer("stochastic", {{"discSizeMin", 0.49}}));
+    })); // out-of-range: just under the floor
+    CHECK(!throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "stochastic", {{"discSizeMin", 2.0}, {"discSizeMax", 2.0}}));
+    })); // boundary equality: min == max is valid
+    CHECK(throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "stochastic", {{"discSizeMin", 2.0}, {"discSizeMax", 1.0}}));
+    })); // reversed bounds
+
+    // ---- pointillist: size/spacing/length/warp pairs ----
+    CHECK(!throwsException([] {
+        canonicalizePreset(
+            onePresetLayer("pointillist", {{"sizeMin", 2.0}, {"sizeMax", 2.0}}));
+    }));
+    CHECK(throwsException([] {
+        canonicalizePreset(
+            onePresetLayer("pointillist", {{"sizeMin", 2.0}, {"sizeMax", 1.0}}));
+    }));
+    CHECK(!throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "pointillist", {{"spacingMin", 5.0}, {"spacingMax", 5.0}}));
+    }));
+    CHECK(throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "pointillist", {{"spacingMin", 5.0}, {"spacingMax", 4.0}}));
+    }));
+    CHECK(!throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "pointillist", {{"lengthMin", 10.0}, {"lengthMax", 10.0}}));
+    }));
+    CHECK(throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "pointillist", {{"lengthMin", 10.0}, {"lengthMax", 9.0}}));
+    }));
+    CHECK(!throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "pointillist", {{"warpMin", 0.3}, {"warpMax", 0.3}}));
+    }));
+    CHECK(throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "pointillist", {{"warpMin", 0.3}, {"warpMax", 0.2}}));
+    }));
+
+    // ---- spectral: freqLow/freqHigh domain [0, 0.5] + 0.005 min band ----
+    CHECK(!throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "spectral", {{"freqLow", 0.1}, {"freqHigh", 0.105}}));
+    })); // boundary equality: band exactly 0.005
+    CHECK(throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "spectral", {{"freqLow", 0.1}, {"freqHigh", 0.104}}));
+    })); // band just under the minimum
+    CHECK(!throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "spectral", {{"freqLow", 0.0}, {"freqHigh", 0.5}}));
+    })); // valid edge: freqHigh at the displayed max
+    CHECK(throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "spectral", {{"freqLow", 0.0}, {"freqHigh", 0.51}}));
+    })); // out-of-range: beyond the displayed 0.5 max, previously silently
+         // permitted up to 0.71 by the constructor's own clamp
+    CHECK(throwsException([] {
+        canonicalizePreset(
+            onePresetLayer("spectral", {{"freqLow", -0.01}}));
+    })); // out-of-range: negative freqLow
+
+    // ---- voronoiStipple: minRadius vs. resolved Auto/explicit maxRadius,
+    // for both placements (Acceptance fixtures, verbatim). ----
+    CHECK(throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "voronoiStipple", {{"placement", "adaptive"},
+                               {"spacing", 16.0},
+                               {"minRadius", 4.0},
+                               {"maxRadius", 0.01}}));
+    })); // reject: adaptive, minRadius(4) > resolved max(0.01, explicit)
+    CHECK(!throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "voronoiStipple", {{"spacing", 16.0},
+                               {"minRadius", 0.5},
+                               {"maxRadius", 0.0}}));
+    })); // accept: relax (default), Auto resolves to spacing=16, 0.5<=16
+    // Boundary equality at the resolved Auto max, for both placements.
+    CHECK(!throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "voronoiStipple", {{"placement", "relax"},
+                               {"spacing", 16.0},
+                               {"minRadius", 16.0},
+                               {"maxRadius", 0.0}}));
+    })); // relax: autoMax == spacing == 16; minRadius == resolvedMax
+    CHECK(!throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "voronoiStipple", {{"placement", "adaptive"},
+                               {"spacing", 16.0},
+                               {"minRadius", 4.0},
+                               {"maxRadius", 0.0}}));
+    })); // adaptive: autoMax == spacing*0.25 == 4; minRadius == resolvedMax
+    CHECK(throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "voronoiStipple", {{"placement", "adaptive"},
+                               {"spacing", 16.0},
+                               {"minRadius", 4.01},
+                               {"maxRadius", 0.0}}));
+    })); // adaptive: just over the resolved Auto max
+    CHECK(throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "voronoiStipple", {{"maxRadius", -1.0}}));
+    })); // negative maxRadius is not a documented sentinel
+
+    // Defensive constructor guard: a direct C++ caller (bypassing
+    // canonicalizePreset entirely) with an inconsistent explicit pair must
+    // not hit undefined behavior in the constructor's derived std::clamp
+    // calls. minRadius is silently clamped down to the resolved max as a
+    // last-resort safety net, not as a substitute for the rejection above.
+    {
+        VoronoiStippleParams raw;
+        raw.placement = VoronoiPlacement::Adaptive;
+        raw.spacing = 16.0f;
+        raw.minRadius = 4.0f;
+        raw.maxRadius = 0.01f; // explicit, resolved max stays 0.01
+        VoronoiStipple direct(raw); // must not crash / must not be UB
+        (void)direct;
+    }
+}
+
+void testTask6InkStippleNoiseAmount() {
+    // noiseAmount is a plain 0..2 gain, not a pct() field: a value above 1
+    // must survive canonicalization exactly, never divided by 100.
+    auto resolvedNoiseAmount = [](double v) -> float {
+        json root = onePresetLayer("inkStipple", {{"noiseAmount", v}});
+        CanonicalPreset c = canonicalizePreset(root);
+        return c.json["grainLayers"][0]["parameters"]["noiseAmount"]
+            .get<float>();
+    };
+    CHECK(std::abs(resolvedNoiseAmount(0.0) - 0.0f) < 1e-6f);
+    CHECK(std::abs(resolvedNoiseAmount(0.99) - 0.99f) < 1e-6f);
+    CHECK(std::abs(resolvedNoiseAmount(1.0) - 1.0f) < 1e-6f);
+    CHECK(std::abs(resolvedNoiseAmount(1.01) - 1.01f) < 1e-6f);
+    CHECK(std::abs(resolvedNoiseAmount(1.5) - 1.5f) < 1e-6f);
+    CHECK(std::abs(resolvedNoiseAmount(2.0) - 2.0f) < 1e-6f);
+
+    // > 2 is rejected, with "noiseAmount" in the error path — not silently
+    // divided by 100 the way pct() would have.
+    {
+        bool threw = false;
+        std::string path;
+        try {
+            canonicalizePreset(
+                onePresetLayer("inkStipple", {{"noiseAmount", 2.01}}));
+        } catch (const PresetValidationError& e) {
+            threw = true;
+            path = e.path;
+        }
+        CHECK(threw);
+        CHECK(path.find("noiseAmount") != std::string::npos);
+    }
+    // Negative values are rejected too (domain floor).
+    CHECK(throwsException([] {
+        canonicalizePreset(
+            onePresetLayer("inkStipple", {{"noiseAmount", -0.01}}));
+    }));
+
+    // Full adapter path (loadStackFromJson -> canonicalizePreset ->
+    // makeInkStipple): a valid edge value must not throw; an out-of-range
+    // one must.
+    CHECK(!throwsException([] {
+        loadStackFromJson(
+            onePresetLayer("inkStipple", {{"noiseAmount", 1.99}}).dump());
+    }));
+    CHECK(throwsException([] {
+        loadStackFromJson(
+            onePresetLayer("inkStipple", {{"noiseAmount", 2.5}}).dump());
+    }));
+
+    // lift is unaffected: it is still a documented 0-100%-or-0-1 pct()
+    // field, and a value above 1 must still be migrated, not rejected.
+    {
+        json root = onePresetLayer("inkStipple", {{"lift", 60.0}});
+        CanonicalPreset c = canonicalizePreset(root);
+        CHECK(std::abs(c.json["grainLayers"][0]["parameters"]["lift"]
+                          .get<float>() -
+                      0.6f) < 1e-6f);
+    }
+}
+
+// Serializes an owned LCMS profile handle to bytes and closes it, for
+// building synthetic "embedded ICC profile" fixtures.
+std::vector<uint8_t> saveProfileBytes(cmsHPROFILE p) {
+    cmsUInt32Number size = 0;
+    cmsSaveProfileToMem(p, nullptr, &size);
+    std::vector<uint8_t> buf(size);
+    cmsSaveProfileToMem(p, buf.data(), &size);
+    cmsCloseProfile(p);
+    return buf;
+}
+
+std::vector<uint8_t> makeTestRgbIcc() {
+    return saveProfileBytes(cmsCreate_sRGBProfile());
+}
+
+std::vector<uint8_t> makeTestGrayIcc(double gamma) {
+    cmsToneCurve* curve = cmsBuildGamma(nullptr, gamma);
+    cmsHPROFILE p = cmsCreateGrayProfile(cmsD50_xyY(), curve);
+    cmsFreeToneCurve(curve);
+    return saveProfileBytes(p);
+}
+
+void testTask7ExplicitIccInterpretation() {
+    const std::vector<uint8_t> garbage = {0x00, 0x01, 0x02, 0x03, 0x04};
+    const std::vector<uint8_t> rgbIcc = makeTestRgbIcc();
+    const std::vector<uint8_t> grayIcc = makeTestGrayIcc(2.2);
+
+    // ---- ColorManager ----
+
+    // Empty profile: no ICC transform, never throws, for either channel
+    // count — distinguished from nonempty-but-invalid below.
+    {
+        ColorManager cmRgb({}, 3);
+        CHECK(!cmRgb.usingIcc());
+        ColorManager cmGray({}, 1);
+        CHECK(!cmGray.usingIcc());
+    }
+    // Nonempty invalid bytes must throw, for both RGB and gray images —
+    // never silently fall back to the untagged sRGB-curve behavior.
+    CHECK(throwsException([&] { ColorManager cm(garbage, 3); }));
+    CHECK(throwsException([&] { ColorManager cm(garbage, 1); }));
+    // A valid but channel-mismatched profile must throw, not silently
+    // fall back either.
+    CHECK(throwsException([&] { ColorManager cm(rgbIcc, 1); }));  // RGB profile, gray image
+    CHECK(throwsException([&] { ColorManager cm(grayIcc, 3); })); // Gray profile, RGB image
+    // A matched profile must not throw and must engage the ICC path — for
+    // both RGB (already worked before this task) and Gray (the actual
+    // defect: previously bypassed unconditionally for channels < 3).
+    {
+        ColorManager cm(rgbIcc, 3);
+        CHECK(cm.usingIcc());
+    }
+    {
+        ColorManager cm(grayIcc, 1);
+        CHECK(cm.usingIcc());
+        // Round-trip monotone gray values through the generated gray-gamma
+        // profile's transform and its inverse.
+        float levels[] = {0.0f, 0.1f, 0.3f, 0.5f, 0.7f, 0.9f, 1.0f};
+        constexpr int n = 7;
+        float lin[n];
+        for (int i = 0; i < n; ++i) lin[i] = levels[i];
+        cm.toLinear(lin, n);
+        for (int i = 1; i < n; ++i) CHECK(lin[i] >= lin[i - 1]); // monotone
+        float back[n];
+        for (int i = 0; i < n; ++i) back[i] = lin[i];
+        cm.fromLinear(back, n);
+        for (int i = 0; i < n; ++i)
+            CHECK(std::abs(back[i] - levels[i]) < 0.01f); // round-trip
+    }
+    // Alpha bytes are copied unchanged through a matched RGB ICC
+    // transform, never transformed as colour.
+    {
+        ColorManager cm(rgbIcc, 4);
+        CHECK(cm.usingIcc());
+        float px[4] = {0.2f, 0.4f, 0.6f, 0.42f};
+        const float alphaBefore = px[3];
+        cm.toLinear(px, 1);
+        CHECK(px[3] == alphaBefore);
+        cm.fromLinear(px, 1);
+        CHECK(px[3] == alphaBefore);
+    }
+
+    // ---- GrayConverter (src/screen/gray_space.cpp) ----
+    using namespace grain::screen;
+    GraySpace gs;
+    // Nonempty invalid bytes and channel-mismatched profiles must throw,
+    // exactly like ColorManager — not be silently treated as untagged.
+    CHECK(throwsException([&] { GrayConverter conv(garbage, 3, gs); }));
+    CHECK(throwsException([&] { GrayConverter conv(garbage, 1, gs); }));
+    CHECK(throwsException([&] { GrayConverter conv(grayIcc, 3, gs); })); // Gray profile, RGB image
+    CHECK(throwsException([&] { GrayConverter conv(rgbIcc, 1, gs); }));  // RGB profile, gray image
+    // A matched profile must not throw.
+    CHECK(!throwsException([&] { GrayConverter conv(rgbIcc, 3, gs); }));
+    CHECK(!throwsException([&] { GrayConverter conv(grayIcc, 1, gs); }));
 }
 
 void testRngDeterminism() {
@@ -1225,6 +1870,13 @@ void testVoronoiGpuDraft() {
 } // namespace
 
 int main() {
+    testResourceLimits();
+    testRunWorkersExceptionSafety();
+    testParallelForCoverageAndErrors();
+    testCanonicalPresetValidation();
+    testTask5PairedBoundsAndDomains();
+    testTask6InkStippleNoiseAmount();
+    testTask7ExplicitIccInterpretation();
     testRngDeterminism();
     testColorRoundTrip();
     testCurve();

@@ -3,6 +3,8 @@
 #include <cctype>
 #include <stdexcept>
 
+#include "core/resource_limits.h"
+
 namespace grain {
 
 namespace {
@@ -26,6 +28,11 @@ std::unique_ptr<ImageReader> openReader(const std::string& path) {
 std::unique_ptr<ImageWriter> openWriter(const std::string& path, int64_t width,
                                         int64_t height, int channels,
                                         const WriterOptions& opt) {
+    // Reject invalid shapes/options before any destination file is created
+    // or a size derived from them is used to size a buffer.
+    validateImageShape(width, height, channels);
+    validateWriterOptions(opt);
+
     std::string ext = extensionLower(path);
     if (ext == "tif" || ext == "tiff")
         return openTiffWriter(path, width, height, channels, opt);
