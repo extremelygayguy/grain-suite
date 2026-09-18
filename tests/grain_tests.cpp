@@ -898,14 +898,18 @@ public:
     using ColorManager::ColorManager;
     void toLinear(float* row, int n) const override {
         ++toCalls;
+        toPixels += n;
         ColorManager::toLinear(row, n);
     }
     void fromLinear(float* row, int n) const override {
         ++fromCalls;
+        fromPixels += n;
         ColorManager::fromLinear(row, n);
     }
     mutable int toCalls = 0;
     mutable int fromCalls = 0;
+    mutable int64_t toPixels = 0;   // pixels converted at the input boundary
+    mutable int64_t fromPixels = 0; // ...and at the output boundary
 };
 
 // Quantizes to UNORM8 with the TIFF writer's exact formula, so depth
@@ -1618,6 +1622,359 @@ void testRasterStore() {
     }
 }
 
+void testRasterStoreSampleSizes() {
+    // Bytes per sample are part of the store's contract: an intermediate
+    // that silently doubled would double every scratch file.
+    CHECK(sampleBytes(SampleFormat::UNorm16) == 2);
+    CHECK(sampleBytes(SampleFormat::Float32) == 4);
+
+    // predictedScratchBytes() and the backend's declared extent follow it
+    // for a known geometry: 100 x 50 x 3 samples.
+    {
+        auto backend = std::make_unique<FakeMemoryBackend>();
+        FakeMemoryBackend* raw = backend.get();
+        RasterStore u16(100, 50, 3, SampleFormat::UNorm16, std::move(backend));
+        CHECK(u16.predictedScratchBytes() == 100u * 50u * 3u * 2u);
+        CHECK(raw->size() == 100u * 50u * 3u * 2u);
+    }
+    {
+        auto backend = std::make_unique<FakeMemoryBackend>();
+        FakeMemoryBackend* raw = backend.get();
+        RasterStore f32(100, 50, 3, SampleFormat::Float32, std::move(backend));
+        CHECK(f32.predictedScratchBytes() == 100u * 50u * 3u * 4u);
+        CHECK(raw->size() == 100u * 50u * 3u * 4u);
+    }
+    // One written UNorm16 row occupies exactly width*channels*2 bytes of the
+    // backing extent: the next row's first byte is untouched.
+    {
+        auto backend = std::make_unique<FakeMemoryBackend>();
+        FakeMemoryBackend* raw = backend.get();
+        RasterStore s(4, 2, 3, SampleFormat::UNorm16, std::move(backend));
+        std::vector<uint16_t> row(4 * 3, 0xFFFF);
+        s.writeRows(1, row.data());
+        uint8_t last = 0, next = 0xAA;
+        raw->readAt(4 * 3 * 2 - 1, &last, 1);
+        raw->readAt(4 * 3 * 2, &next, 1);
+        CHECK(last == 0xFF && next == 0x00);
+    }
+}
+
+// ---- Task 12: plan executor --------------------------------------------
+
+// A model that adds a constant grain value and never reads context.
+struct ConstGrainModel final : GrainModel {
+    explicit ConstGrainModel(float d) : delta(d) {}
+    void render(const RenderRegion& r, const float*, float* out) const override {
+        for (int i = 0; i < r.width * r.height * 3; ++i) out[i] = delta;
+    }
+    float delta;
+};
+
+float encLuma3(float r, float g, float b) { // == pipeline.cpp's encodedLuma
+    return 0.2126f * r + 0.7152f * g + 0.0722f * b;
+}
+
+// Adds a constant and CHECKS the luma context it is handed against an
+// independently computed expectation, at the centre and (for margin > 0)
+// at the corners and axes of the +-margin halo.
+struct ProbeModel final : GrainModel {
+    ProbeModel(int margin_, float delta_, const std::vector<float>* expect_,
+               int64_t w_, int64_t h_)
+        : margin(margin_), delta(delta_), expect(expect_), W(w_), H(h_) {}
+    int lumaMarginFor(int64_t) const override { return margin; }
+    void render(const RenderRegion& r, const float* luma, float* out) const override {
+        for (int i = 0; i < r.width * r.height * 3; ++i) out[i] = delta;
+        ++renders;
+        for (int y = 0; y < r.height; ++y)
+            for (int x = 0; x < r.width; ++x) {
+                const int64_t gx = r.x0 + x, gy = r.y0 + y;
+                for (int dy : {-margin, 0, margin})
+                    for (int dx : {-margin, 0, margin}) {
+                        const int64_t ex = std::clamp<int64_t>(gx + dx, 0, W - 1);
+                        const int64_t ey = std::clamp<int64_t>(gy + dy, 0, H - 1);
+                        const float want = (*expect)[static_cast<size_t>(ey * W + ex)];
+                        const float got = luma[static_cast<size_t>(y + margin + dy) *
+                                                   r.lumaStride +
+                                               static_cast<size_t>(x + margin + dx)];
+                        ++checked;
+                        if (got != want) ++mismatches;
+                    }
+            }
+    }
+    int margin;
+    float delta;
+    const std::vector<float>* expect;
+    int64_t W, H;
+    mutable std::atomic<int> mismatches{0};
+    mutable std::atomic<long> checked{0};
+    mutable std::atomic<int> renders{0};
+};
+
+GrainLayer execLayer(std::shared_ptr<const GrainModel> m, bool fromComposite) {
+    GrainLayer l;
+    l.model = std::move(m);
+    l.fromComposite = fromComposite;
+    return l;
+}
+
+RenderExecutionOptions fakeStoreOptions(int tile, int pageRows = 64,
+                                        uint64_t budget = 64ull << 20) {
+    RenderExecutionOptions ro;
+    ro.pipeline.tileSize = tile;
+    ro.pipeline.threads = 2;
+    ro.scratchPageRows = pageRows;
+    ro.scratchCacheBudgetBytes = budget;
+    ro.scratchBackend = [] { return std::make_unique<FakeMemoryBackend>(); };
+    return ro;
+}
+
+std::vector<float> runExec(const GrainStack& stack, int64_t W, int64_t H, int ch,
+                           const RenderExecutionOptions& ro,
+                           RenderExecutionStats* stats = nullptr,
+                           const ColorManager* cmIn = nullptr,
+                           std::vector<uint8_t> icc = {}) {
+    SamplesReader reader(W, H, ch, std::move(icc));
+    MemWriter writer;
+    writer.rowVals = static_cast<size_t>(W) * ch;
+    ColorManager plain({}, ch);
+    executeRenderPlan(makeRenderPlan(stack), stack, reader, writer,
+                      cmIn ? *cmIn : plain, ro, stats);
+    return writer.data;
+}
+
+std::vector<float> lumaOf(const std::vector<float>& px, size_t n, int ch) {
+    std::vector<float> l(n);
+    for (size_t i = 0; i < n; ++i)
+        l[i] = ch >= 3 ? encLuma3(px[i * ch], px[i * ch + 1], px[i * ch + 2])
+                       : px[i];
+    return l;
+}
+
+void testTask12PlanExecutor() {
+    const int64_t W = 100, H = 70;
+
+    // ---- context probes: A(original) B(composite) C(original) -----------
+    // Zero-margin and neighborhood models, at three tile sizes. C must be
+    // handed the post-base ORIGINAL — not B's output — and B the
+    // checkpointed running composite, including for margin 0.
+    {
+        SamplesReader src(W, H, 3, {});
+        const std::vector<float> srcLuma = lumaOf(src.floats(), W * H, 3);
+        // Expected context of B: A alone, taken through the UNorm16 checkpoint.
+        GrainStack aOnly;
+        aOnly.layers.push_back(execLayer(std::make_shared<ConstGrainModel>(0.15f), false));
+        std::vector<float> aOut = runExec(aOnly, W, H, 3, fakeStoreOptions(64));
+        legacyWorkingCheckpoint(aOut);
+        const std::vector<float> bCtxLuma = lumaOf(aOut, W * H, 3);
+        CHECK(bCtxLuma != srcLuma); // the composite really diverged from the source
+
+        for (int margin : {0, 8}) {
+            for (int tile : {64, 127, 512}) {
+                auto a = std::make_shared<ProbeModel>(margin, 0.15f, &srcLuma, W, H);
+                auto b = std::make_shared<ProbeModel>(margin, 0.10f, &bCtxLuma, W, H);
+                auto c = std::make_shared<ProbeModel>(margin, 0.05f, &srcLuma, W, H);
+                GrainStack stack;
+                stack.layers = {execLayer(a, false), execLayer(b, true), execLayer(c, false)};
+                RenderExecutionStats st;
+                runExec(stack, W, H, 3, fakeStoreOptions(tile), &st);
+                const int failsBefore = failures;
+                CHECK(a->checked > 0 && b->checked > 0 && c->checked > 0);
+                CHECK(a->mismatches == 0); // original context
+                CHECK(b->mismatches == 0); // checkpointed running composite
+                CHECK(c->mismatches == 0); // original again, NOT B's output
+                CHECK(st.passesExecuted == 2 && st.checkpointsApplied == 1);
+                CHECK(st.sourceMaterialised); // C reads the original after the checkpoint
+                if (failures != failsBefore)
+                    std::printf("  ^ probe case margin=%d tile=%d\n", margin, tile);
+            }
+        }
+    }
+
+    // ---- a zero-margin model obeys its input flag in a single pass -------
+    {
+        SamplesReader src(W, H, 3, {});
+        const std::vector<float> srcLuma = lumaOf(src.floats(), W * H, 3);
+        auto probe = std::make_shared<ProbeModel>(0, 0.05f, &srcLuma, W, H);
+        GrainStack stack;
+        stack.layers = {execLayer(std::make_shared<ConstGrainModel>(0.2f), false),
+                        execLayer(probe, false)};
+        RenderExecutionStats st;
+        runExec(stack, W, H, 3, fakeStoreOptions(64), &st);
+        CHECK(st.passesExecuted == 1 && st.checkpointsApplied == 0);
+        CHECK(probe->checked > 0 && probe->mismatches == 0); // source luma, not the composite
+        CHECK(!st.sourceMaterialised); // pass 0 keeps the original in its own window
+    }
+
+    // ---- final samples are tile- and storage-invariant -------------------
+    {
+        const char* mixed = R"({"base":{"gamma":1.1},"grainLayers":[
+          {"type":"filmGrain","parameters":{"seed":1},"opacity":0.7},
+          {"type":"stochastic","parameters":{"seed":2},"opacity":0.5,"input":"composite"},
+          {"type":"spectral","parameters":{"seed":3},"opacity":0.4},
+          {"type":"halation","parameters":{"radiusPx":9},"opacity":0.6,"input":"original"},
+          {"type":"pointillist","parameters":{"seed":4,"markType":"dot"},"opacity":0.5,"input":"composite"},
+          {"type":"blackWhite","opacity":0.3}]})";
+        GrainStack stack = loadStackFromJson(mixed);
+        RenderPlan plan = makeRenderPlan(stack);
+        CHECK(plan.passes.size() >= 3);
+        std::vector<float> ref;
+        for (int tile : {64, 127, 512}) {
+            std::vector<float> out = runExec(stack, W, H, 3, fakeStoreOptions(tile));
+            if (ref.empty()) ref = out;
+            CHECK(out == ref); // identical final samples, bit for bit
+        }
+        // Checkpoints do not depend on the storage layout either: page
+        // sizes and cache budgets from tiny to generous, and the real
+        // temp-file backend.
+        for (int pageRows : {1, 7, 64})
+            for (uint64_t budget : {uint64_t{1}, uint64_t{40000}, uint64_t{64} << 20})
+                CHECK(runExec(stack, W, H, 3, fakeStoreOptions(64, pageRows, budget)) == ref);
+        RenderExecutionOptions disk;
+        disk.pipeline.tileSize = 64;
+        disk.pipeline.threads = 2;
+        CHECK(runExec(stack, W, H, 3, disk) == ref);
+        // ...and applyGrain (the adapter) produces the same samples.
+        {
+            SamplesReader reader(W, H, 3, {});
+            MemWriter writer;
+            writer.rowVals = W * 3;
+            ColorManager cm({}, 3);
+            PipelineOptions o;
+            o.tileSize = 127;
+            applyGrain(reader, writer, stack, cm, o);
+            CHECK(writer.data == ref);
+        }
+    }
+
+    // ---- bounded storage: no full-frame ping-pong, intermediates released
+    {
+        // 3 passes, with an original-context stage in the last one.
+        GrainStack stack;
+        auto g = [](float d) { return std::make_shared<ConstGrainModel>(d); };
+        stack.layers = {execLayer(g(0.1f), false), execLayer(g(0.1f), true),
+                        execLayer(g(0.1f), true), execLayer(g(0.1f), false)};
+        RenderExecutionStats st;
+        const uint64_t budget = 30000;
+        runExec(stack, 256, 256, 3, fakeStoreOptions(64, 8, budget), &st);
+        CHECK(st.passesExecuted == 3 && st.checkpointsApplied == 2);
+        CHECK(st.sourceMaterialised);
+        CHECK(st.storesCreated == 3);  // source (Float32) + two checkpoints
+        CHECK(st.peakLiveStores == 3); // never more than input + output + source
+        const uint64_t pageBytes = 8ull * 256 * 3 * 4;
+        CHECK(st.peakResidentCacheBytes <= budget + pageBytes);
+
+        // Without a later original-context stage the source is never kept.
+        GrainStack chain;
+        chain.layers = {execLayer(g(0.1f), false), execLayer(g(0.1f), true),
+                        execLayer(g(0.1f), true), execLayer(g(0.1f), true)};
+        RenderExecutionStats st2;
+        runExec(chain, 128, 128, 3, fakeStoreOptions(64), &st2);
+        CHECK(st2.passesExecuted == 4);
+        CHECK(!st2.sourceMaterialised);
+        // Each checkpoint store is dropped once the next pass has consumed
+        // it: three were created over the run, never more than two alive.
+        CHECK(st2.storesCreated == 3 && st2.peakLiveStores == 2);
+
+        // A single pass needs no store at all.
+        GrainStack one;
+        one.layers = {execLayer(g(0.1f), false), execLayer(g(0.1f), false)};
+        RenderExecutionStats st3;
+        runExec(one, 128, 128, 3, fakeStoreOptions(64), &st3);
+        CHECK(st3.storesCreated == 0 && st3.passesExecuted == 1);
+    }
+
+    // ---- colour boundaries: each pixel crosses each exactly once ---------
+    {
+        const std::vector<uint8_t> icc = makeWideGamutRgbIcc();
+        for (int passes : {2, 3}) {
+            GrainStack stack;
+            auto g = [] { return std::make_shared<ConstGrainModel>(0.05f); };
+            stack.layers.push_back(execLayer(g(), false));
+            for (int i = 1; i < passes; ++i) stack.layers.push_back(execLayer(g(), true));
+            CountingColorManager cm(icc, 3);
+            RenderExecutionStats st;
+            runExec(stack, W, H, 3, fakeStoreOptions(64), &st, &cm, icc);
+            CHECK(st.passesExecuted == passes);
+            CHECK(cm.toPixels == W * H);   // input boundary: once per pixel
+            CHECK(cm.fromPixels == W * H); // output boundary: once per pixel
+        }
+    }
+
+    // ---- alpha is checkpointed with colour, never profile-transformed ----
+    {
+        const std::vector<uint8_t> icc = makeWideGamutRgbIcc();
+        auto g = [] { return std::make_shared<ConstGrainModel>(0.05f); };
+        SamplesReader src(W, H, 4, icc);
+        std::vector<float> alphaChk;
+        for (size_t i = 3; i < src.floats().size(); i += 4) alphaChk.push_back(src.floats()[i]);
+        legacyWorkingCheckpoint(alphaChk);
+
+        GrainStack twoPass; // one checkpoint
+        twoPass.layers = {execLayer(g(), false), execLayer(g(), true)};
+        CountingColorManager cm2(icc, 4);
+        std::vector<float> out2 = runExec(twoPass, W, H, 4, fakeStoreOptions(64), nullptr, &cm2, icc);
+        bool alphaCheckpointed = true;
+        for (size_t i = 0; i < alphaChk.size(); ++i)
+            alphaCheckpointed = alphaCheckpointed && sameBits(out2[i * 4 + 3], alphaChk[i]);
+        CHECK(alphaCheckpointed);
+
+        GrainStack onePass; // no checkpoint: alpha is bit-identical to the source
+        onePass.layers = {execLayer(g(), false), execLayer(g(), false)};
+        CountingColorManager cm1(icc, 4);
+        std::vector<float> out1 = runExec(onePass, W, H, 4, fakeStoreOptions(64), nullptr, &cm1, icc);
+        bool alphaUntouched = true;
+        for (size_t i = 0; i < alphaChk.size(); ++i)
+            alphaUntouched = alphaUntouched &&
+                             sameBits(out1[i * 4 + 3], src.floats()[i * 4 + 3]);
+        CHECK(alphaUntouched);
+    }
+
+    // ---- base ops only (no stages) and plan/stack validation -------------
+    {
+        GrainStack baseOnly = loadStackFromJson(R"({"base":{"gamma":1.4},"grainLayers":[]})");
+        RenderPlan p = makeRenderPlan(baseOnly);
+        CHECK(p.isPassthrough() && p.hasBasePointOps);
+        SamplesReader src(W, H, 3, {});
+        std::vector<float> expect = src.floats();
+        baseOnly.pointOps.apply(expect.data(), static_cast<int>(W * H), 3);
+        CHECK(runExec(baseOnly, W, H, 3, fakeStoreOptions(64)) == expect);
+
+        RenderPlan bad = makeRenderPlan(GrainStack{});
+        bad.stages.push_back(RenderPlanStage{});
+        bad.stages.back().layerIndex = 5;
+        bad.stages.back().kind = PlanStageKind::Model;
+        bad.passes.push_back({0, 1});
+        SamplesReader r2(W, H, 3, {});
+        MemWriter w2;
+        w2.rowVals = W * 3;
+        ColorManager cm({}, 3);
+        CHECK(throwsException([&] {
+            executeRenderPlan(bad, GrainStack{}, r2, w2, cm, fakeStoreOptions(64));
+        }));
+    }
+
+    // ---- an oversized context is an explicit error, not a clipped halo ---
+    {
+        GrainStack stack;
+        auto big = std::make_shared<ProbeModel>(600, 0.1f, nullptr, W, H);
+        stack.layers = {execLayer(std::make_shared<ConstGrainModel>(0.1f), false),
+                        execLayer(big, false)};
+        RenderExecutionOptions ro = fakeStoreOptions(64);
+        ro.maxContextBytes = 1 << 20; // 1 MiB: far below margin 600's planes
+        bool threw = false;
+        std::string msg;
+        try {
+            runExec(stack, W, H, 3, ro);
+        } catch (const std::exception& e) {
+            threw = true;
+            msg = e.what();
+        }
+        CHECK(threw);
+        CHECK(msg.find("context") != std::string::npos && msg.find("600") != std::string::npos);
+        CHECK(big->renders == 0); // failed before rendering anything
+    }
+}
+
 void testRngDeterminism() {
     CHECK(hashCoords(1, 5, -7, 3) == hashCoords(1, 5, -7, 3));
     CHECK(hashCoords(1, 5, -7, 3) != hashCoords(2, 5, -7, 3));
@@ -1711,10 +2068,34 @@ void testDeterminismAndTileInvariance() {
 
 void testRegionMatchesPipeline() {
     // The GUI crop renderer must produce exactly the same pixels as the
-    // streaming export pipeline — including for multi-pass stacks (tap
-    // layers now default to composite routing).
-    GrainStack stack = loadStackFromJson(kPresetJson);
-    std::vector<float> full = runPipeline(64);
+    // streaming export — including multi-pass stacks with neighborhood
+    // layers (halo contexts, checkpoints, blend order).
+    //
+    // Export now runs the render plan, which gives a fromComposite == false
+    // layer the post-base ORIGINAL as context, including zero-margin models;
+    // the crop path (kept until its own adapter task) still hands those
+    // models the running composite. The two therefore agree exactly only
+    // where the routing is unambiguous, so every layer here is routed
+    // "input":"composite" (each opens its own pass and reads the
+    // checkpointed composite under both semantics).
+    //
+    // Adjustment layers keep their default: the plan ignores an adjustment's
+    // `input` field (it always operates on the running composite), whereas
+    // the crop path's splitIntoPasses would still checkpoint before it.
+    json root = json::parse(kPresetJson);
+    for (auto& layer : root["grainLayers"])
+        if (layer["type"] != "blackWhite") layer["input"] = "composite";
+    GrainStack stack = loadStackFromJson(root.dump());
+
+    MemReader reader(200, 160, 3);
+    MemWriter writer;
+    writer.rowVals = 200 * 3;
+    ColorManager cm({}, 3);
+    PipelineOptions opt;
+    opt.tileSize = 64;
+    opt.threads = 2;
+    applyGrain(reader, writer, stack, cm, opt);
+    const std::vector<float>& full = writer.data;
 
     const int64_t x0 = 37, y0 = 11;
     const int w = 90, h = 100;
@@ -2679,6 +3060,8 @@ int main() {
     testTask9WorkingCheckpoint();
     testTask10RenderPlan();
     testRasterStore();
+    testRasterStoreSampleSizes();
+    testTask12PlanExecutor();
     testRngDeterminism();
     testColorRoundTrip();
     testCurve();

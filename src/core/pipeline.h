@@ -8,8 +8,11 @@
 #pragma once
 #include <cstdint>
 #include <functional>
+#include <memory>
 
 #include "core/color.h"
+#include "core/raster_store.h"
+#include "core/render_plan.h"
 #include "core/stack.h"
 #include "io/image_io.h"
 
@@ -22,7 +25,58 @@ struct PipelineOptions {
     std::function<void(int64_t, int64_t)> progress;
 };
 
+// How executeRenderPlan stores what it must keep between passes.
+struct RenderExecutionOptions {
+    PipelineOptions pipeline; // tileSize, threads, progress
+    // Rows per RasterStore cache page, and the soft resident-byte cap of
+    // each store's cache (see raster_store.h).
+    int scratchPageRows = 64;
+    uint64_t scratchCacheBudgetBytes = 64ull << 20;
+    // Upper bound on the padded context planes + band buffer one pass may
+    // need. A pass whose models ask for more context than this fails with
+    // an explicit error instead of silently receiving a clipped halo.
+    uint64_t maxContextBytes = 4ull << 30;
+    // Creates the backend of each scratch store; empty = a TempFileBackend
+    // in the system temp directory. Tests inject FakeMemoryBackend.
+    std::function<std::unique_ptr<RasterStoreBackend>()> scratchBackend;
+};
+
+// What one execution actually did, for tests and diagnostics.
+struct RenderExecutionStats {
+    int storesCreated = 0;
+    int peakLiveStores = 0; // stores alive at once
+    uint64_t peakResidentCacheBytes = 0;
+    int passesExecuted = 0;
+    int checkpointsApplied = 0;   // pass boundaries (UNorm16 round trips)
+    bool sourceMaterialised = false; // post-base source kept for later passes
+};
+
+// Executes `plan` (from makeRenderPlan(stack)) over `source`, writing the
+// final composite to `dest`. `stack` supplies the layers the plan indexes.
+//
+//  * The source is read once, sequentially: input colour boundary
+//    (toWorkingEncoded with `cm`) then BasePointOps define the post-base
+//    "original". It stays available to every later stage that reads it.
+//  * Stages run in plan order. A stage's model context comes strictly from
+//    modelContextId (the original, or the running composite); it blends
+//    into runningCompositeId. Context is never inferred from a margin.
+//  * A pass boundary is the plan's checkpoint: the composite is quantized to
+//    UNorm16 (quantizeWorkingRow) into a RasterStore and read back
+//    dequantized — no profile transform, alpha included.
+//  * The output colour boundary (fromWorkingEncoded) runs once, on the
+//    final composite. Memory is bounded by tile size and store caches; no
+//    full-frame buffer is allocated. Intermediates are released as soon as
+//    the plan shows they are no longer read.
+// Does not call dest.finish().
+void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
+                       ImageReader& source, ImageWriter& dest,
+                       const ColorManager& cm,
+                       const RenderExecutionOptions& options = {},
+                       RenderExecutionStats* stats = nullptr);
+
 // Streams reader -> linearize -> grain stack -> encode -> writer.
+// An adapter over executeRenderPlan(makeRenderPlan(stack), ...); an
+// effectively-identity stack bypasses the colour round trip entirely.
 // Does not call writer.finish(); the caller owns writer lifetime.
 void applyGrain(ImageReader& reader, ImageWriter& writer,
                 const GrainStack& stack, const ColorManager& cm,

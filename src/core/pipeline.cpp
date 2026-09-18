@@ -2,7 +2,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
+#include <memory>
 #include <numeric>
+#include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -31,6 +35,105 @@ inline float blendIfRamp(const float* r4, float v) {
     return 0.0f;
 }
 
+// One adjustment layer applied to tile [x0, x0+tw) of a band: a per-pixel
+// transform of the running composite (colour images only), opacity-mixed.
+// Shared by the legacy per-band path (processBand) and the plan executor so
+// the arithmetic exists once.
+void applyAdjustmentToTile(const GrainLayer& layer, float* band, int64_t width,
+                           int bandH, int64_t x0, int tw, int channels) {
+    const bool gated = layer.blendIfActive();
+    for (int yy = 0; yy < bandH; ++yy) {
+        float* row = band +
+                     (static_cast<int64_t>(yy) * width + x0) * channels;
+        for (int xx = 0; xx < tw; ++xx) {
+            float* px = row + static_cast<int64_t>(xx) * channels;
+            float adj[3] = {px[0], px[1], px[2]};
+            layer.adjustment->apply(adj);
+            float wAll = layer.opacity;
+            if (gated) {
+                wAll *= blendIfRamp(layer.blendIfUnder,
+                                    encodedLuma(px, channels)) *
+                        blendIfRamp(layer.blendIfThis,
+                                    encodedLuma(adj, 3));
+            }
+            for (int c = 0; c < 3; ++c)
+                px[c] = std::clamp(
+                    px[c] + (adj[c] - px[c]) * wAll,
+                    0.0f, 1.0f);
+        }
+    }
+}
+
+// Blends one model layer's tile of grain (tw*bandH*3 signed RGB values)
+// into the band: per-layer tone weight, channel gains, Blend If, blend mode
+// and opacity. Shared with the plan executor for the same reason.
+void blendGrainIntoTile(const GrainLayer& layer, float* band, int64_t width,
+                        int bandH, int64_t x0, int tw, int channels,
+                        const float* grainBuf) {
+    const int colorCh = std::min(channels, 3);
+    // Per-layer grain response: tone weight ramps between the
+    // shadows and highlights settings; channel gains rebalance
+    // R/G/B grain.
+    const bool toneWeighted = layer.shadowGrain != 1.0f ||
+                              layer.highlightGrain != 1.0f;
+    const bool channelWeighted = layer.channelGain[0] != 1.0f ||
+                                 layer.channelGain[1] != 1.0f ||
+                                 layer.channelGain[2] != 1.0f;
+    const bool gated = layer.blendIfActive();
+    for (int yy = 0; yy < bandH; ++yy) {
+        float* row = band + (static_cast<int64_t>(yy) * width + x0) * channels;
+        const float* g = grainBuf + static_cast<size_t>(yy) * tw * 3;
+        for (int xx = 0; xx < tw; ++xx) {
+            float* px = row + static_cast<int64_t>(xx) * channels;
+            const float* gp = g + static_cast<size_t>(xx) * 3;
+            float w = 1.0f;
+            if (toneWeighted) {
+                float l = encodedLuma(px, channels);
+                w = layer.shadowGrain +
+                    (layer.highlightGrain - layer.shadowGrain) * l;
+            }
+            if (!gated) {
+                for (int c = 0; c < colorCh; ++c) {
+                    float gc = channels >= 3
+                                   ? gp[c]
+                                   : (gp[0] + gp[1] + gp[2]) * (1.0f / 3.0f);
+                    if (toneWeighted) gc *= w;
+                    if (channelWeighted && channels >= 3)
+                        gc *= layer.channelGain[c];
+                    float blended = blend(layer.blendMode, px[c], gc);
+                    px[c] = std::clamp(
+                        px[c] + (blended - px[c]) * layer.opacity, 0.0f, 1.0f);
+                }
+            } else {
+                float target[3];
+                for (int c = 0; c < colorCh; ++c) {
+                    float gc = channels >= 3
+                                   ? gp[c]
+                                   : (gp[0] + gp[1] + gp[2]) * (1.0f / 3.0f);
+                    if (toneWeighted) gc *= w;
+                    if (channelWeighted && channels >= 3)
+                        gc *= layer.channelGain[c];
+                    target[c] = std::clamp(
+                        blend(layer.blendMode, px[c], gc), 0.0f,
+                        1.0f);
+                }
+                for (int c = colorCh; c < 3; ++c)
+                    target[c] = target[0];
+                float wAll =
+                    layer.opacity *
+                    blendIfRamp(layer.blendIfUnder,
+                                encodedLuma(px, channels)) *
+                    blendIfRamp(layer.blendIfThis,
+                                encodedLuma(target, 3));
+                for (int c = 0; c < colorCh; ++c)
+                    px[c] = std::clamp(
+                        px[c] + (target[c] - px[c]) * wAll, 0.0f,
+                        1.0f);
+            }
+        }
+    }
+}
+
 // Applies the grain stack to one band of encoded working-space pixels.
 // Tiles across x are rendered in parallel; grain models are pure functions
 // of global coordinates so tile boundaries are seamless.
@@ -47,7 +150,6 @@ void processBand(float* band, int64_t width, int bandH, int channels,
                  float renderScale = 1.0f) {
     int tilesX = static_cast<int>((width + tileSize - 1) / tileSize);
     std::atomic<int> nextTile{0};
-    int colorCh = std::min(channels, 3);
     int paddedStride = static_cast<int>(width) + 2 * margin;
 
     auto worker = [&](std::stop_token st) {
@@ -69,27 +171,8 @@ void processBand(float* band, int64_t width, int bandH, int channels,
                     // Adjustment layer: per-pixel transform of the running
                     // composite (color images only), opacity-mixed.
                     if (channels < 3) continue;
-                    const bool gated = layer.blendIfActive();
-                    for (int yy = 0; yy < bandH; ++yy) {
-                        float* row = band +
-                                     (static_cast<int64_t>(yy) * width + x0) * channels;
-                        for (int xx = 0; xx < tw; ++xx) {
-                            float* px = row + static_cast<int64_t>(xx) * channels;
-                            float adj[3] = {px[0], px[1], px[2]};
-                            layer.adjustment->apply(adj);
-                            float wAll = layer.opacity;
-                            if (gated) {
-                                wAll *= blendIfRamp(layer.blendIfUnder,
-                                                    encodedLuma(px, channels)) *
-                                        blendIfRamp(layer.blendIfThis,
-                                                    encodedLuma(adj, 3));
-                            }
-                            for (int c = 0; c < 3; ++c)
-                                px[c] = std::clamp(
-                                    px[c] + (adj[c] - px[c]) * wAll,
-                                    0.0f, 1.0f);
-                        }
-                    }
+                    applyAdjustmentToTile(layer, band, width, bandH, x0, tw,
+                                          channels);
                     continue;
                 }
                 if (!layer.model) continue;
@@ -124,67 +207,8 @@ void processBand(float* band, int64_t width, int bandH, int channels,
                 }
                 layer.model->render(region, lumaPtr, grainBuf.data());
 
-                // Per-layer grain response: tone weight ramps between the
-                // shadows and highlights settings; channel gains rebalance
-                // R/G/B grain.
-                const bool toneWeighted = layer.shadowGrain != 1.0f ||
-                                          layer.highlightGrain != 1.0f;
-                const bool channelWeighted = layer.channelGain[0] != 1.0f ||
-                                             layer.channelGain[1] != 1.0f ||
-                                             layer.channelGain[2] != 1.0f;
-                const bool gated = layer.blendIfActive();
-                for (int yy = 0; yy < bandH; ++yy) {
-                    float* row = band + (static_cast<int64_t>(yy) * width + x0) * channels;
-                    const float* g = grainBuf.data() + static_cast<size_t>(yy) * tw * 3;
-                    for (int xx = 0; xx < tw; ++xx) {
-                        float* px = row + static_cast<int64_t>(xx) * channels;
-                        const float* gp = g + static_cast<size_t>(xx) * 3;
-                        float w = 1.0f;
-                        if (toneWeighted) {
-                            float l = encodedLuma(px, channels);
-                            w = layer.shadowGrain +
-                                (layer.highlightGrain - layer.shadowGrain) * l;
-                        }
-                        if (!gated) {
-                            for (int c = 0; c < colorCh; ++c) {
-                                float gc = channels >= 3
-                                               ? gp[c]
-                                               : (gp[0] + gp[1] + gp[2]) * (1.0f / 3.0f);
-                                if (toneWeighted) gc *= w;
-                                if (channelWeighted && channels >= 3)
-                                    gc *= layer.channelGain[c];
-                                float blended = blend(layer.blendMode, px[c], gc);
-                                px[c] = std::clamp(
-                                    px[c] + (blended - px[c]) * layer.opacity, 0.0f, 1.0f);
-                            }
-                        } else {
-                            float target[3];
-                            for (int c = 0; c < colorCh; ++c) {
-                                float gc = channels >= 3
-                                               ? gp[c]
-                                               : (gp[0] + gp[1] + gp[2]) * (1.0f / 3.0f);
-                                if (toneWeighted) gc *= w;
-                                if (channelWeighted && channels >= 3)
-                                    gc *= layer.channelGain[c];
-                                target[c] = std::clamp(
-                                    blend(layer.blendMode, px[c], gc), 0.0f,
-                                    1.0f);
-                            }
-                            for (int c = colorCh; c < 3; ++c)
-                                target[c] = target[0];
-                            float wAll =
-                                layer.opacity *
-                                blendIfRamp(layer.blendIfUnder,
-                                            encodedLuma(px, channels)) *
-                                blendIfRamp(layer.blendIfThis,
-                                            encodedLuma(target, 3));
-                            for (int c = 0; c < colorCh; ++c)
-                                px[c] = std::clamp(
-                                    px[c] + (target[c] - px[c]) * wAll, 0.0f,
-                                    1.0f);
-                        }
-                    }
-                }
+                blendGrainIntoTile(layer, band, width, bandH, x0, tw, channels,
+                                   grainBuf.data());
             }
         }
     };
@@ -336,56 +360,6 @@ void renderStackOnCrop(float* pixels, const RenderRegion& coreRegion,
 
 namespace {
 
-// In-memory intermediate store for multi-pass rendering (encoded working
-// domain, uint16). Bounded by one frame; RAW/scan sources are sensor-sized.
-struct MemStore {
-    int64_t width = 0, height = 0;
-    int channels = 0;
-    std::vector<uint16_t> px;
-};
-
-class MemStoreWriter final : public ImageWriter {
-public:
-    explicit MemStoreWriter(MemStore& s) : s_(s) {}
-    void writeRows(int count, const float* src) override {
-        size_t n = static_cast<size_t>(count) * s_.width * s_.channels;
-        for (size_t i = 0; i < n; ++i)
-            s_.px[pos_ + i] = quantizeWorkingSample(src[i]);
-        pos_ += n;
-    }
-    void finish() override {}
-
-private:
-    MemStore& s_;
-    size_t pos_ = 0;
-};
-
-class MemStoreReader final : public ImageReader {
-public:
-    explicit MemStoreReader(const MemStore& s) : s_(s) {
-        info_.width = s.width;
-        info_.height = s.height;
-        info_.channels = s.channels;
-        info_.bitDepth = 16;
-    }
-    const ImageInfo& info() const override { return info_; }
-    void readRows(int count, float* dst) override {
-        size_t n = static_cast<size_t>(count) * s_.width * s_.channels;
-        for (size_t i = 0; i < n; ++i)
-            dst[i] = dequantizeWorkingSample(s_.px[pos_ + i]);
-        pos_ += n;
-    }
-
-private:
-    const MemStore& s_;
-    ImageInfo info_;
-    size_t pos_ = 0;
-};
-
-void applyGrainPass(ImageReader& reader, ImageWriter& writer,
-                    const GrainStack& stack, const ColorManager& cmIn,
-                    const ColorManager& cmOut, const PipelineOptions& opt);
-
 // Streams source rows straight to the writer with no colour-management
 // round trip and no processing: the writer still owns depth quantization,
 // and ICC bytes/alpha are the caller's and the source's, untouched here.
@@ -405,14 +379,403 @@ void streamIdentity(ImageReader& reader, ImageWriter& writer,
     }
 }
 
+// ---- plan executor ---------------------------------------------------------
+
+// A float view of an image that pass inputs and model contexts are read
+// from. `rect` may extend past the image on any side; out-of-range pixels
+// are edge-clamped, exactly as the legacy padded planes were.
+class PlaneSource {
+public:
+    virtual ~PlaneSource() = default;
+    virtual void readRect(const Rect64& rect, float* dst) = 0;
+};
+
+// A completely written RasterStore as a float plane. UNorm16 stores are
+// dequantized through Task 9's row helper; Float32 stores are read as-is.
+class StorePlane final : public PlaneSource {
+public:
+    explicit StorePlane(const RasterStore& s) : s_(s) {}
+    void readRect(const Rect64& rect, float* dst) override {
+        if (rect.width <= 0 || rect.height <= 0) return;
+        if (s_.format() == SampleFormat::Float32) {
+            s_.readRect(rect, EdgePolicy::Clamp, dst);
+            return;
+        }
+        const size_t n = static_cast<size_t>(rect.width) * rect.height *
+                         s_.channels();
+        tmp_.resize(n);
+        s_.readRect(rect, EdgePolicy::Clamp, tmp_.data());
+        dequantizeWorkingRow(tmp_.data(), dst, n);
+    }
+
+private:
+    const RasterStore& s_;
+    std::vector<uint16_t> tmp_;
+};
+
+// The post-base source, produced ONCE from the caller's sequential reader:
+// each row is read, taken through the input colour boundary
+// (toWorkingEncoded with the real profile) and BasePointOps, and retained
+// in a rolling window. When later passes need the original again, every
+// new row is also appended to `mirror` (a Float32 store, so "original"
+// never depends on which pass reads it).
+class StreamPlane final : public PlaneSource {
+public:
+    StreamPlane(ImageReader& rd, const ColorManager& cm, const BasePointOps& ops,
+                RasterStore* mirror)
+        : rd_(rd), cm_(cm), ops_(ops), mirror_(mirror),
+          w_(rd.info().width), h_(rd.info().height), ch_(rd.info().channels),
+          rowVals_(static_cast<size_t>(w_) * static_cast<size_t>(ch_)) {}
+
+    // Reads and converts rows up to `target` (exclusive), capped at the image.
+    void extendTo(int64_t target) {
+        target = std::min(target, h_);
+        if (target <= winEnd_) return;
+        const size_t add = static_cast<size_t>(target - winEnd_);
+        const size_t old = window_.size();
+        window_.resize(old + add * rowVals_);
+        float* dst = window_.data() + old;
+        rd_.readRows(static_cast<int>(add), dst);
+        toWorkingEncoded(cm_, dst, static_cast<int>(add * static_cast<size_t>(w_)), ch_);
+        ops_.apply(dst, static_cast<int>(add * static_cast<size_t>(w_)), ch_);
+        if (mirror_) mirror_->writeRows(static_cast<int>(add), dst);
+        winEnd_ = target;
+    }
+    void discardBefore(int64_t row) {
+        if (row <= winStart_) return;
+        row = std::min(row, winEnd_);
+        window_.erase(window_.begin(),
+                      window_.begin() + static_cast<int64_t>(
+                                            static_cast<size_t>(row - winStart_) * rowVals_));
+        winStart_ = row;
+    }
+    void readRect(const Rect64& r, float* dst) override {
+        for (int64_t dy = 0; dy < r.height; ++dy) {
+            const int64_t sy = std::clamp<int64_t>(r.y + dy, 0, h_ - 1);
+            if (sy < winStart_ || sy >= winEnd_)
+                throw std::logic_error(
+                    "executeRenderPlan: source row is outside the retained window");
+            const float* srow =
+                window_.data() + static_cast<size_t>(sy - winStart_) * rowVals_;
+            float* drow = dst + static_cast<size_t>(dy) * r.width * ch_;
+            for (int64_t dx = 0; dx < r.width; ++dx) {
+                const int64_t sx = std::clamp<int64_t>(r.x + dx, 0, w_ - 1);
+                std::memcpy(drow + static_cast<size_t>(dx) * ch_,
+                            srow + static_cast<size_t>(sx) * ch_,
+                            static_cast<size_t>(ch_) * sizeof(float));
+            }
+        }
+    }
+
+private:
+    ImageReader& rd_;
+    const ColorManager& cm_;
+    const BasePointOps& ops_;
+    RasterStore* mirror_;
+    int64_t w_, h_;
+    int ch_;
+    size_t rowVals_;
+    std::vector<float> window_;
+    int64_t winStart_ = 0, winEnd_ = 0;
+};
+
+// Padded luma (and optionally RGB) planes of one context image for one
+// band: rows y0-m .. y1+m, columns -m .. W+m, edge-clamped. Column 0 of the
+// plane is global column -m, so a tile's padded origin is plane column x0.
+struct ContextPlanes {
+    PlaneSource* plane = nullptr;
+    bool built = false;
+    std::vector<float> luma, color;
+};
+
+void buildContextPlanes(ContextPlanes& cp, int m, bool wantColor, int64_t y0,
+                        int bh, int64_t W, int C) {
+    const size_t ps = static_cast<size_t>(W) + 2 * static_cast<size_t>(m);
+    const size_t rows = static_cast<size_t>(bh) + 2 * static_cast<size_t>(m);
+    cp.luma.resize(ps * rows);
+    if (wantColor) cp.color.resize(ps * rows * 3);
+    std::vector<float> rowbuf(ps * static_cast<size_t>(C));
+    for (size_t r = 0; r < rows; ++r) {
+        cp.plane->readRect(Rect64{-m, y0 - m + static_cast<int64_t>(r),
+                                  static_cast<int64_t>(ps), 1},
+                           rowbuf.data());
+        float* ld = cp.luma.data() + r * ps;
+        for (size_t x = 0; x < ps; ++x)
+            ld[x] = encodedLuma(rowbuf.data() + x * static_cast<size_t>(C), C);
+        if (wantColor) {
+            float* cd = cp.color.data() + r * ps * 3;
+            for (size_t x = 0; x < ps; ++x) {
+                const float* px = rowbuf.data() + x * static_cast<size_t>(C);
+                float* o = cd + x * 3;
+                o[0] = px[0];
+                o[1] = C >= 3 ? px[1] : px[0];
+                o[2] = C >= 3 ? px[2] : px[0];
+            }
+        }
+    }
+    cp.built = true;
+}
+
 } // namespace
+
+void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
+                       ImageReader& source, ImageWriter& dest,
+                       const ColorManager& cm, const RenderExecutionOptions& ro,
+                       RenderExecutionStats* stats) {
+    const PipelineOptions& opt = ro.pipeline;
+    validatePipelineOptions(opt);
+    const ImageInfo& info = source.info();
+    validateImageShape(info.width, info.height, info.channels);
+    if (ro.scratchPageRows <= 0)
+        throw std::invalid_argument("executeRenderPlan: scratchPageRows must be positive");
+    const int64_t W = info.width, H = info.height;
+    const int C = info.channels;
+
+    for (const RenderPlanStage& st : plan.stages) {
+        if (st.layerIndex >= stack.layers.size())
+            throw std::invalid_argument("executeRenderPlan: plan does not match the stack");
+        const GrainLayer& l = stack.layers[st.layerIndex];
+        if ((st.kind == PlanStageKind::Model && !l.model) ||
+            (st.kind == PlanStageKind::Adjustment && !l.adjustment))
+            throw std::invalid_argument("executeRenderPlan: plan does not match the stack");
+    }
+
+    RenderExecutionStats local;
+    RenderExecutionStats& S = stats ? *stats : local;
+    S = RenderExecutionStats{};
+    int liveStores = 0;
+    auto newStore = [&](SampleFormat fmt) {
+        std::unique_ptr<RasterStoreBackend> backend =
+            ro.scratchBackend ? ro.scratchBackend()
+                              : std::make_unique<TempFileBackend>();
+        auto store = std::make_unique<RasterStore>(
+            W, H, C, fmt, std::move(backend), ro.scratchPageRows,
+            ro.scratchCacheBudgetBytes);
+        ++S.storesCreated;
+        S.peakLiveStores = std::max(S.peakLiveStores, ++liveStores);
+        return store;
+    };
+    auto release = [&](std::unique_ptr<RasterStore>& p) {
+        if (p) {
+            p.reset();
+            --liveStores;
+        }
+    };
+    auto noteResident = [&](const RasterStore* st) {
+        if (st)
+            S.peakResidentCacheBytes =
+                std::max(S.peakResidentCacheBytes, st->residentCacheBytes());
+    };
+
+    const size_t nPasses = std::max<size_t>(1, plan.passes.size());
+
+    // The original is needed after pass 0 only if some later pass reads it;
+    // pass 0 always has it in its own rolling window. When it is needed it
+    // is materialised once, as Float32, while pass 0 streams it in.
+    bool needSourceStore = false;
+    size_t lastSourcePass = 0;
+    for (const RenderPlanStage& st : plan.stages)
+        if (st.pass > 0 && st.kind == PlanStageKind::Model &&
+            st.modelContextId == plan.sourceId) {
+            needSourceStore = true;
+            lastSourcePass = std::max<size_t>(lastSourcePass, st.pass);
+        }
+
+    std::unique_ptr<RasterStore> sourceStore, inputStore;
+    if (needSourceStore) {
+        sourceStore = newStore(SampleFormat::Float32);
+        S.sourceMaterialised = true;
+    }
+    StreamPlane stream(source, cm, stack.pointOps, sourceStore.get());
+
+    for (size_t pass = 0; pass < nPasses; ++pass) {
+        const bool last = pass + 1 == nPasses;
+        const uint32_t firstStage =
+            plan.passes.empty() ? 0 : plan.passes[pass].firstStage;
+        const uint32_t stageCount =
+            plan.passes.empty() ? 0 : plan.passes[pass].stageCount;
+
+        // Pass-wide context margin (the legacy rule: the largest margin any
+        // model in the pass asks for, unclipped) and per-stage margins.
+        std::vector<int> stageMargin(stageCount, 0);
+        int m = 0;
+        bool wantColor = false;
+        for (uint32_t k = 0; k < stageCount; ++k) {
+            const RenderPlanStage& st = plan.stages[firstStage + k];
+            if (st.kind != PlanStageKind::Model) continue;
+            const GrainModel& model = *stack.layers[st.layerIndex].model;
+            stageMargin[k] = std::max(0, model.lumaMarginFor(W));
+            m = std::max(m, stageMargin[k]);
+            if (stageMargin[k] > 0 && model.wantsColorContext()) wantColor = true;
+        }
+        const int tile = std::clamp(2 * m, std::max(64, opt.tileSize), 1024);
+
+        // Explicit resource check instead of silently clipping context.
+        {
+            const uint64_t ps = checkedAdd(static_cast<uint64_t>(W),
+                                           2ull * static_cast<uint64_t>(m));
+            const uint64_t prow = checkedAdd(static_cast<uint64_t>(tile),
+                                             2ull * static_cast<uint64_t>(m));
+            uint64_t planeBytes = checkedMul(checkedMul(ps, prow),
+                                             static_cast<uint64_t>(wantColor ? 4 : 1) * 4);
+            const uint64_t contexts = pass == 0 ? 1 : 2;
+            const uint64_t bandBytes = checkedMul(
+                checkedMul(static_cast<uint64_t>(W), static_cast<uint64_t>(tile)),
+                static_cast<uint64_t>(C) * 4);
+            const uint64_t need =
+                checkedAdd(checkedMul(planeBytes, contexts), bandBytes);
+            if (need > ro.maxContextBytes)
+                throw std::runtime_error(
+                    "render plan: pass " + std::to_string(pass) + " needs " +
+                    std::to_string(need) + " bytes of context (margin " +
+                    std::to_string(m) + " px on a " + std::to_string(W) +
+                    " px wide image), over the " +
+                    std::to_string(ro.maxContextBytes) + " byte limit");
+        }
+
+        std::unique_ptr<StorePlane> inStore, srcStore;
+        PlaneSource* inPlane = &stream;
+        PlaneSource* srcPlane = &stream;
+        if (pass > 0) {
+            inStore = std::make_unique<StorePlane>(*inputStore);
+            inPlane = inStore.get();
+            if (sourceStore) {
+                srcStore = std::make_unique<StorePlane>(*sourceStore);
+                srcPlane = srcStore.get();
+            }
+        }
+        std::unique_ptr<RasterStore> outStore;
+        if (!last) outStore = newStore(SampleFormat::UNorm16);
+        ++S.passesExecuted;
+
+        std::vector<float> band(static_cast<size_t>(W) * tile * C);
+        std::vector<uint16_t> qrows;
+        ContextPlanes ctx[2];
+
+        for (int64_t y0 = 0; y0 < H; y0 += tile) {
+            const int64_t y1 = std::min<int64_t>(y0 + tile, H);
+            const int bh = static_cast<int>(y1 - y0);
+            if (pass == 0) stream.extendTo(y1 + m);
+            inPlane->readRect(Rect64{0, y0, W, bh}, band.data());
+            ctx[0].built = ctx[1].built = false;
+
+            auto planesFor = [&](PlaneSource* plane) -> ContextPlanes& {
+                ContextPlanes* slot = nullptr;
+                for (ContextPlanes& c : ctx)
+                    if (c.plane == plane) { slot = &c; break; }
+                if (!slot) {
+                    for (ContextPlanes& c : ctx)
+                        if (!c.plane) { slot = &c; break; }
+                    slot->plane = plane;
+                }
+                if (!slot->built)
+                    buildContextPlanes(*slot, m, wantColor, y0, bh, W, C);
+                return *slot;
+            };
+
+            auto runTiles = [&](auto&& body) {
+                const int tilesX = static_cast<int>((W + tile - 1) / tile);
+                std::atomic<int> next{0};
+                int n = opt.threads > 0
+                            ? opt.threads
+                            : static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+                n = std::min(n, tilesX);
+                runWorkers(n, [&](std::stop_token stoken) {
+                    std::vector<float> grainBuf, lumaBuf;
+                    for (int t = next.fetch_add(1); t < tilesX; t = next.fetch_add(1)) {
+                        if (stoken.stop_requested()) return;
+                        const int64_t x0 = static_cast<int64_t>(t) * tile;
+                        const int tw = static_cast<int>(std::min<int64_t>(tile, W - x0));
+                        body(x0, tw, grainBuf, lumaBuf);
+                    }
+                });
+            };
+
+            for (uint32_t k = 0; k < stageCount; ++k) {
+                const RenderPlanStage& st = plan.stages[firstStage + k];
+                const GrainLayer& layer = stack.layers[st.layerIndex];
+                if (st.kind == PlanStageKind::Inert) continue;
+                if (st.kind == PlanStageKind::Adjustment) {
+                    if (C < 3) continue; // colour adjustments skip gray images
+                    runTiles([&](int64_t x0, int tw, std::vector<float>&, std::vector<float>&) {
+                        applyAdjustmentToTile(layer, band.data(), W, bh, x0, tw, C);
+                    });
+                    continue;
+                }
+
+                // Model stage: the context comes strictly from modelContextId.
+                const bool ctxIsSource = st.modelContextId == plan.sourceId;
+                if (!ctxIsSource && k != 0)
+                    throw std::logic_error(
+                        "executeRenderPlan: a composite-context stage must open its pass");
+                ContextPlanes& cp = planesFor(ctxIsSource ? srcPlane : inPlane);
+                const int mm = stageMargin[k];
+                const bool wantsColor = mm > 0 && layer.model->wantsColorContext() &&
+                                        !cp.color.empty();
+                const int ps = static_cast<int>(W) + 2 * m;
+                runTiles([&](int64_t x0, int tw, std::vector<float>& grainBuf,
+                             std::vector<float>& lumaBuf) {
+                    grainBuf.resize(static_cast<size_t>(tw) * bh * 3);
+                    RenderRegion region{x0, y0, tw, bh, W, H};
+                    const float* lumaPtr;
+                    if (mm > 0) {
+                        region.lumaMargin = m;
+                        region.lumaStride = ps;
+                        lumaPtr = cp.luma.data() + x0;
+                        if (wantsColor) region.colorCtx = cp.color.data() + x0 * 3;
+                    } else {
+                        // Zero-margin model: an unpadded luma tile of the
+                        // SELECTED context — never the running composite
+                        // unless the plan says the composite is the context.
+                        lumaBuf.resize(static_cast<size_t>(tw) * bh);
+                        region.lumaMargin = 0;
+                        region.lumaStride = tw;
+                        for (int yy = 0; yy < bh; ++yy)
+                            for (int xx = 0; xx < tw; ++xx)
+                                lumaBuf[static_cast<size_t>(yy) * tw + xx] =
+                                    cp.luma[static_cast<size_t>(yy + m) * ps +
+                                            static_cast<size_t>(x0 + xx + m)];
+                        lumaPtr = lumaBuf.data();
+                    }
+                    layer.model->render(region, lumaPtr, grainBuf.data());
+                    blendGrainIntoTile(layer, band.data(), W, bh, x0, tw, C,
+                                       grainBuf.data());
+                });
+            }
+
+            const size_t nSamples = static_cast<size_t>(W) * bh * C;
+            if (last) {
+                // The output colour boundary: once, on the final composite.
+                fromWorkingEncoded(cm, band.data(), static_cast<int>(W * bh), C);
+                dest.writeRows(bh, band.data());
+            } else {
+                // The checkpoint: quantize on write, dequantize on read
+                // (Task 9's rule) — no profile transform, alpha included.
+                qrows.resize(nSamples);
+                quantizeWorkingRow(band.data(), qrows.data(), nSamples);
+                outStore->writeRows(bh, qrows.data());
+            }
+            noteResident(inputStore.get());
+            noteResident(sourceStore.get());
+            noteResident(outStore.get());
+            if (pass == 0) stream.discardBefore(std::max<int64_t>(0, y1 - m));
+            if (opt.progress) opt.progress(y1, H);
+        }
+
+        // Discard what the plan proves is no longer needed.
+        release(inputStore);
+        inputStore = std::move(outStore);
+        if (pass >= lastSourcePass) release(sourceStore);
+        if (!last) ++S.checkpointsApplied;
+    }
+}
 
 void applyGrain(ImageReader& reader, ImageWriter& writer,
                 const GrainStack& stack, const ColorManager& cm,
                 const PipelineOptions& opt) {
     // Reject an out-of-domain tileSize/threads before it reaches the
-    // std::clamp() bound computation below, whose lower bound is derived
-    // from opt.tileSize and can exceed its upper bound for large values.
+    // std::clamp() bound computation in the executor, whose lower bound is
+    // derived from opt.tileSize and can exceed its upper bound.
     validatePipelineOptions(opt);
     // A stack that cannot change any sample must not take the working-
     // space round trip: for an ICC source that round trip clamps
@@ -421,159 +784,13 @@ void applyGrain(ImageReader& reader, ImageWriter& writer,
         streamIdentity(reader, writer, opt);
         return;
     }
-    std::vector<GrainStack> passes = splitIntoPasses(stack);
-    if (passes.size() == 1) {
-        applyGrainPass(reader, writer, stack, cm, cm, opt);
-        return;
-    }
-    // Chain passes through in-memory stores; ICC transforms only touch the
-    // real input (first read) and the real output (last write).
-    const ImageInfo& info = reader.info();
-    ColorManager identity({}, info.channels);
-    MemStore a, b;
-    for (size_t i = 0; i < passes.size(); ++i) {
-        bool first = i == 0, last = i + 1 == passes.size();
-        MemStore& dst = (i % 2 == 0) ? a : b;
-        MemStore& src = (i % 2 == 0) ? b : a;
-        std::unique_ptr<MemStoreReader> midReader;
-        if (!first) midReader = std::make_unique<MemStoreReader>(src);
-        std::unique_ptr<MemStoreWriter> midWriter;
-        if (!last) {
-            dst.width = info.width;
-            dst.height = info.height;
-            dst.channels = info.channels;
-            dst.px.resize(static_cast<size_t>(info.width) * info.height *
-                          info.channels);
-            midWriter = std::make_unique<MemStoreWriter>(dst);
-        }
-        applyGrainPass(first ? reader : *midReader,
-                       last ? writer : *midWriter, passes[i],
-                       first ? cm : identity, last ? cm : identity, opt);
-    }
+    // Everything else — one pass or many — runs the plan: original and
+    // running-composite inputs are separate, checkpoints are the plan's,
+    // and intermediates live in bounded RasterStores.
+    RenderExecutionOptions ro;
+    ro.pipeline = opt;
+    executeRenderPlan(makeRenderPlan(stack), stack, reader, writer, cm, ro);
 }
-
-namespace {
-
-void applyGrainPass(ImageReader& reader, ImageWriter& writer,
-                    const GrainStack& stack, const ColorManager& cmIn,
-                    const ColorManager& cmOut, const PipelineOptions& opt) {
-    const ImageInfo& info = reader.info();
-    const int64_t width = info.width, height = info.height;
-    const int ch = info.channels;
-    // Margin-heavy stacks (voronoi especially) waste most of their work
-    // re-rendering overlapping context windows when tiles are small: the
-    // per-tile cost scales with (tile + 2*grow)^2 / tile^2. Growing the
-    // tile toward 2*grow slashes that overlap; tile invariance guarantees
-    // the output is bit-identical for any tile size.
-    const int growAll = stackTotalGrow(stack, reader.info().width);
-    const int tileSize =
-        std::clamp(2 * growAll, std::max(64, opt.tileSize), 1024);
-    const int m = stackLumaMargin(stack, width);
-
-    std::vector<float> band(static_cast<size_t>(width) * tileSize * ch);
-
-    if (m == 0) {
-        for (int64_t y0 = 0; y0 < height; y0 += tileSize) {
-            int bh = static_cast<int>(std::min<int64_t>(tileSize, height - y0));
-            reader.readRows(bh, band.data());
-            toWorkingEncoded(cmIn, band.data(), static_cast<int>(width * bh), ch);
-            stack.pointOps.apply(band.data(), static_cast<int>(width * bh), ch);
-            processBand(band.data(), width, bh, ch, 0, y0, width, height,
-                        stack, tileSize, opt.threads);
-            fromWorkingEncoded(cmOut, band.data(), static_cast<int>(width * bh), ch);
-            writer.writeRows(bh, band.data());
-            if (opt.progress) opt.progress(std::min(y0 + tileSize, height), height);
-        }
-        return;
-    }
-
-    // Neighborhood path: keep a rolling window of input rows so each band
-    // can hand models edge-clamped luma reaching `m` rows beyond the band.
-    // Memory stays O(width * (tileSize + 2m)) — still out-of-core.
-    const int paddedStride = static_cast<int>(width) + 2 * m;
-    std::vector<float> window; // encoded pixel rows [winStart, winEnd)
-    int64_t winStart = 0, winEnd = 0;
-    const size_t rowVals = static_cast<size_t>(width) * ch;
-
-    auto extendTo = [&](int64_t target) {
-        target = std::min(target, height);
-        if (target <= winEnd) return;
-        size_t add = static_cast<size_t>(target - winEnd);
-        size_t old = window.size();
-        window.resize(old + add * rowVals);
-        reader.readRows(static_cast<int>(add), window.data() + old);
-        toWorkingEncoded(cmIn, window.data() + old,
-                  static_cast<int>(add * width), ch);
-        // Base point ops run before any layer (including neighborhood
-        // layers, whose padded luma is built from these adjusted rows).
-        stack.pointOps.apply(window.data() + old,
-                             static_cast<int>(add * width), ch);
-        winEnd = target;
-    };
-
-    std::vector<float> lumaPlane(static_cast<size_t>(paddedStride) *
-                                 (tileSize + 2 * m));
-    const bool wantColor = stackWantsColor(stack);
-    std::vector<float> colorPlane;
-    if (wantColor)
-        colorPlane.resize(static_cast<size_t>(paddedStride) *
-                          (tileSize + 2 * m) * 3);
-
-    for (int64_t y0 = 0; y0 < height; y0 += tileSize) {
-        int64_t y1 = std::min<int64_t>(y0 + tileSize, height);
-        int bh = static_cast<int>(y1 - y0);
-        extendTo(y1 + m);
-
-        // Build the padded luma (and optionally RGB) planes for rows
-        // y0-m .. y1+m, edge-clamped.
-        for (int64_t r = y0 - m; r < y1 + m; ++r) {
-            int64_t rc = std::clamp<int64_t>(r, 0, height - 1);
-            const float* src = window.data() + (rc - winStart) * rowVals;
-            size_t prow = static_cast<size_t>(r - (y0 - m)) * paddedStride;
-            float* dst = lumaPlane.data() + prow;
-            for (int64_t x = 0; x < width; ++x)
-                dst[m + x] = encodedLuma(src + x * ch, ch);
-            std::fill(dst, dst + m, dst[m]);
-            std::fill(dst + m + width, dst + paddedStride, dst[m + width - 1]);
-            if (wantColor) {
-                float* cdst = colorPlane.data() + prow * 3;
-                for (int64_t x = 0; x < width; ++x) {
-                    const float* px = src + x * ch;
-                    float* o = cdst + (m + x) * 3;
-                    o[0] = px[0];
-                    o[1] = ch >= 3 ? px[1] : px[0];
-                    o[2] = ch >= 3 ? px[2] : px[0];
-                }
-                for (int x = 0; x < m; ++x)
-                    for (int c = 0; c < 3; ++c) {
-                        cdst[x * 3 + c] = cdst[m * 3 + c];
-                        cdst[(m + width + x) * 3 + c] =
-                            cdst[(m + width - 1) * 3 + c];
-                    }
-            }
-        }
-
-        std::copy(window.data() + (y0 - winStart) * rowVals,
-                  window.data() + (y1 - winStart) * rowVals, band.data());
-        processBand(band.data(), width, bh, ch, 0, y0, width, height, stack,
-                    tileSize, opt.threads, lumaPlane.data(), m,
-                    wantColor ? colorPlane.data() : nullptr);
-        fromWorkingEncoded(cmOut, band.data(), static_cast<int>(width * bh), ch);
-        writer.writeRows(bh, band.data());
-
-        // Next band needs rows from y1 - m onward.
-        int64_t keepFrom = std::max<int64_t>(0, y1 - m);
-        if (keepFrom > winStart) {
-            window.erase(window.begin(),
-                         window.begin() +
-                             static_cast<int64_t>((keepFrom - winStart) * rowVals));
-            winStart = keepFrom;
-        }
-        if (opt.progress) opt.progress(y1, height);
-    }
-}
-
-} // namespace
 
 void applyGrainToRegion(float* pixels, const RenderRegion& region,
                         int channels, const GrainStack& stack, int tileSize,

@@ -1,8 +1,10 @@
 // Bounded, disk-backed raster storage for out-of-core rendering.
 //
-// This replaces (for new callers only — see Task 12) the pattern of
-// resizing a std::vector<uint16_t> to the full width*height*channels of an
-// intermediate render pass or a decoded source image. A RasterStore's shape
+// This replaces the pattern of resizing a std::vector<uint16_t> to the full
+// width*height*channels of an intermediate render pass or a decoded source
+// image. executeRenderPlan (core/pipeline.h) keeps its pass checkpoints
+// (UNorm16) and, when a later pass needs it, the post-base source (Float32)
+// here. A RasterStore's shape
 // and sample layout are fixed at construction; rows are written once,
 // sequentially, and then read back through arbitrary, edge-clamped
 // rectangles paged through a bounded LRU cache. Nothing here ever holds a
@@ -11,8 +13,7 @@
 // in-memory backend that never allocates proportional to the declared
 // shape either).
 //
-// This task only introduces the store; it does not rewire pipeline.cpp's
-// MemStore or ImageDocument's full-frame decode onto it (see Task 12).
+// ImageDocument's full-frame decode is not on it yet.
 #pragma once
 #include <cstddef>
 #include <cstdint>
