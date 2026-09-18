@@ -2,6 +2,7 @@
 // with different tile sizes must produce bit-identical output, which proves
 // the out-of-core pipeline is seam-free by construction.
 #include <algorithm>
+#include <bit>
 #include <lcms2.h>
 
 #include <atomic>
@@ -54,6 +55,7 @@
 #include "grain/high_pass.h"
 #include "grain/voronoi_raster.h"
 #include "grain/voronoi_solver.h"
+#include "grain/voronoi_state_store.h"
 #include "grain/voronoi_stipple.h"
 #include "screen/gray_space.h"
 #include "gpu/voronoi_gpu.h"
@@ -2332,6 +2334,292 @@ void testTask13HaloBudget() {
             applyGrainToRegion(px.data(), region, 3, stack, 64, 1, nullptr, 0, nullptr);
         }));
     }
+}
+
+// ---- Voronoi paged state store ---------------------------------------------
+
+bool sameBits(double a, double b) {
+    return std::memcmp(&a, &b, sizeof(double)) == 0;
+}
+
+// Deterministic pseudo-random cell state covering the awkward doubles:
+// arbitrary bit patterns (NaN payloads, denormals, infinities) and -0.0.
+CellState refCellState(CellId c, uint64_t gen) {
+    CellState cs;
+    for (int sl = 0; sl < kVoronoiMaxSlots; ++sl) {
+        const uint64_t h = hashCoords(0xC0FFEEull + gen, c.x, c.y, 10 + sl);
+        cs.slot[sl].active = (h & 1) != 0;
+        uint64_t bx = hashCoords(0xABCDull + gen, c.x, c.y, 100 + sl);
+        uint64_t by = hashCoords(0xDCBAull + gen, c.x, c.y, 200 + sl);
+        cs.slot[sl].x = std::bit_cast<double>(bx);
+        cs.slot[sl].y = std::bit_cast<double>(by);
+        if ((h >> 8) % 7 == 0) cs.slot[sl].x = -0.0;
+        if ((h >> 8) % 11 == 0) cs.slot[sl].y = 4.9e-324; // denormal
+        if ((h >> 8) % 13 == 0) cs.slot[sl].x = std::numeric_limits<double>::infinity();
+    }
+    return cs;
+}
+
+bool sameCell(const CellState& a, const CellState& b, int slots) {
+    for (int sl = 0; sl < slots; ++sl)
+        if (a.slot[sl].active != b.slot[sl].active ||
+            !sameBits(a.slot[sl].x, b.slot[sl].x) ||
+            !sameBits(a.slot[sl].y, b.slot[sl].y))
+            return false;
+    return true;
+}
+
+StateStoreConfig fakeStoreConfig(int pageEdge, uint64_t cacheBytes) {
+    StateStoreConfig cfg;
+    cfg.pageEdge = pageEdge;
+    cfg.cacheBytesPerPlane = cacheBytes;
+    cfg.backendFactory = [] { return std::make_unique<FakeMemoryBackend>(); };
+    return cfg;
+}
+
+size_t countScratchFiles() {
+    size_t n = 0;
+    for (const auto& e : std::filesystem::directory_iterator(std::filesystem::temp_directory_path()))
+        if (e.path().filename().string().rfind("grainstudio_raster_", 0) == 0) ++n;
+    return n;
+}
+
+void testVoronoiStateStore() {
+    // (CellId/CellState resolve via using namespace grain.)
+
+    // 1. Round trip over a domain with negative indices, several pages, and a
+    //    cache of a single page (constant eviction), all slots, exact bits.
+    {
+        const CellDomain dom{-37, -21, 40, 25};
+        VoronoiStateStore store(dom, kVoronoiMaxSlots, fakeStoreConfig(8, 8 * 8 * 68));
+        std::vector<CellId> cells;
+        for (int64_t y = dom.cy0; y <= dom.cy1; ++y)
+            for (int64_t x = dom.cx0; x <= dom.cx1; ++x) cells.push_back({x, y});
+        for (const CellId& c : cells) store.writeNext(c, refCellState(c, 1));
+        store.swapGenerations();
+        bool allSame = true;
+        for (const CellId& c : cells) {
+            const CellState ref = refCellState(c, 1);
+            CellState got;
+            for (int sl = 0; sl < kVoronoiMaxSlots; ++sl) got.slot[sl] = store.current().site(c, sl);
+            allSame = allSame && sameCell(ref, got, kVoronoiMaxSlots);
+            // cellBounds equals the fold over the active slots.
+            double mnx = 0, mny = 0, mxx = 0, mxy = 0;
+            bool any = false;
+            for (int sl = 0; sl < kVoronoiMaxSlots; ++sl) {
+                if (!ref.slot[sl].active) continue;
+                if (!any) {
+                    mnx = mxx = ref.slot[sl].x;
+                    mny = mxy = ref.slot[sl].y;
+                    any = true;
+                } else {
+                    mnx = std::min(mnx, ref.slot[sl].x);
+                    mxx = std::max(mxx, ref.slot[sl].x);
+                    mny = std::min(mny, ref.slot[sl].y);
+                    mxy = std::max(mxy, ref.slot[sl].y);
+                }
+            }
+            CellBounds gbounds;
+            const bool gotAny = store.current().cellBounds(c, &gbounds);
+            allSame = allSame && gotAny == any;
+            if (any && gotAny)
+                allSame = allSame && sameBits(mnx, gbounds.minX) && sameBits(mny, gbounds.minY) &&
+                          sameBits(mxx, gbounds.maxX) && sameBits(mxy, gbounds.maxY);
+        }
+        CHECK(allSame);
+        // Cache stayed bounded throughout (budget + one page per plane).
+        const auto est = estimateStateStoreBytes(dom, 8, 8 * 8 * 68);
+        CHECK(store.residentBytes() <= est.residentBytes);
+    }
+
+    // 2. Active vs inactive vs nonexistent cells.
+    {
+        const CellDomain dom{-3, -3, 4, 4};
+        VoronoiStateStore store(dom, 4, fakeStoreConfig(4, 1 << 20));
+        for (int64_t y = dom.cy0; y <= dom.cy1; ++y)
+            for (int64_t x = dom.cx0; x <= dom.cx1; ++x)
+                store.writeNext({x, y}, CellState{}); // all inactive
+        store.swapGenerations();
+        const SiteAccessor& v = store.current();
+        CHECK(v.hasCell({-3, -3}) && v.hasCell({4, 4}));
+        CHECK(!v.site({0, 0}, 2).active); // exists, inactive
+        CellBounds nobounds;
+        CHECK(!v.cellBounds({0, 0}, &nobounds));
+        CHECK(!v.hasCell({5, 0}) && !v.hasCell({-4, 0}));
+        CHECK(!v.hasCell({0, 5}) && !v.hasCell({0, -4}));
+        CHECK(throwsException([&] { v.site({5, 0}, 0); })); // nonexistent, not blank
+        CHECK(throwsException([&] { v.site({0, 0}, 4); }));  // slot out of range
+        float mn, mx;
+        CHECK(!store.cellExtrema({9, 9}, &mn, &mx));
+    }
+
+    // 3. Generation isolation, explicit swap, stable view.
+    {
+        const CellDomain dom{-5, -4, 6, 5};
+        VoronoiStateStore store(dom, 4, fakeStoreConfig(4, 2 * 16 * 68));
+        VoronoiSolverParams sp;
+        sp.adaptive = true; // slots() == kVoronoiMaxSlots
+        sp.spacing = 8.0;
+        store.fillInitial(sp);
+        const SiteAccessor& view = store.current(); // taken before any swap
+        auto initialOk = [&](CellId c) {
+            const SiteState s0 = view.site(c, 0);
+            const CellState e = initialCellState(sp, c);
+            return s0.active && sameBits(s0.x, e.slot[0].x) && sameBits(s0.y, e.slot[0].y) &&
+                   !view.site(c, 1).active && !view.site(c, 3).active;
+        };
+        bool isolated = true;
+        size_t written = 0;
+        for (int64_t y = dom.cy0; y <= dom.cy1; ++y)
+            for (int64_t x = dom.cx0; x <= dom.cx1; ++x) {
+                store.writeNext({x, y}, refCellState({x, y}, 2));
+                ++written;
+                // A next-generation write is invisible through the old view.
+                isolated = isolated && initialOk({x, y});
+                if (written == 5)
+                    CHECK(throwsException([&] { store.swapGenerations(); })); // incomplete
+            }
+        CHECK(isolated);
+        for (int64_t y = dom.cy0; y <= dom.cy1; ++y)
+            for (int64_t x = dom.cx0; x <= dom.cx1; ++x)
+                isolated = isolated && initialOk({x, y}); // still generation 1
+        CHECK(isolated);
+        store.swapGenerations();
+        bool nowNew = true;
+        for (int64_t y = dom.cy0; y <= dom.cy1; ++y)
+            for (int64_t x = dom.cx0; x <= dom.cx1; ++x) {
+                CellState got;
+                for (int sl = 0; sl < 4; ++sl) got.slot[sl] = view.site({x, y}, sl);
+                nowNew = nowNew && sameCell(got, refCellState({x, y}, 2), 4);
+            }
+        CHECK(nowNew); // the earlier reference now reads the new generation
+        // The old generation is the write target now; writing it must not
+        // disturb what current() reads.
+        store.writeNext({0, 0}, refCellState({0, 0}, 99));
+        CellState after;
+        for (int sl = 0; sl < 4; ++sl) after.slot[sl] = view.site({0, 0}, sl);
+        CHECK(sameCell(after, refCellState({0, 0}, 2), 4));
+        // Swapping twice without new writes is refused (O(1), not a copy).
+        CHECK(throwsException([&] { store.swapGenerations(); }));
+    }
+
+    // 4. Cache bound and content under thrash; offsets above 4 GiB at plane
+    //    level on a sparse fake (only touched 64 KiB chunks exist).
+    {
+        const CellDomain big{0, 0, 99999, 99999}; // 1e10 cells
+        auto fake = std::make_unique<FakeMemoryBackend>();
+        FakeMemoryBackend* fakePtr = fake.get();
+        const uint64_t pageBytes = 16 * 16 * kStateRecordBytes;
+        CellPlane plane(big, kStateRecordBytes, 16, 2 * pageBytes,
+                                 std::move(fake));
+        CHECK(plane.backingBytes() > (4ull << 30));
+        std::vector<CellId> probe = {{0, 0},         {15, 15},       {16, 0},
+                                     {0, 16},        {99999, 99999}, {99984, 99999},
+                                     {50000, 77777}, {31, 32}};
+        bool ok = true;
+        for (int round = 0; round < 3; ++round)
+            for (const CellId& c : probe) {
+                uint8_t rec[kStateRecordBytes], back[kStateRecordBytes];
+                for (size_t i = 0; i < sizeof(rec); ++i)
+                    rec[i] = static_cast<uint8_t>(c.x * 31 + c.y * 17 + i + round);
+                plane.write(c, rec);
+                plane.read(c, back);
+                ok = ok && std::memcmp(rec, back, sizeof(rec)) == 0;
+                CHECK(plane.residentBytes() <= plane.cacheBudgetBytes() + plane.pageBytes());
+            }
+        CHECK(ok);
+        // Evicted pages persisted: re-read every probe after thrashing.
+        for (const CellId& c : probe) {
+            uint8_t expect[kStateRecordBytes], back[kStateRecordBytes];
+            for (size_t i = 0; i < sizeof(expect); ++i)
+                expect[i] = static_cast<uint8_t>(c.x * 31 + c.y * 17 + i + 2);
+            plane.read(c, back);
+            CHECK(std::memcmp(expect, back, sizeof(expect)) == 0);
+        }
+        plane.flush();
+        CHECK(fakePtr->residentChunkCount() < 200); // sparse, not the grid
+        CHECK(throwsException([&] {
+            uint8_t r[kStateRecordBytes];
+            plane.read({100000, 0}, r);
+        }));
+    }
+
+    // 5. Checked arithmetic: impossible shapes fail before any allocation.
+    CHECK(throwsException([] {
+        CellDomain{std::numeric_limits<int64_t>::min(), 0,
+                            std::numeric_limits<int64_t>::max(), 0}.width();
+    }));
+    CHECK(throwsException([] {
+        CellPlane(CellDomain{0, 0, int64_t(1) << 40, int64_t(1) << 40},
+                           kStateRecordBytes, 16, 1 << 20,
+                           std::make_unique<FakeMemoryBackend>());
+    }));
+
+    // 6. Radii and extrema planes; the DensityAccessor adapter.
+    {
+        const CellDomain dom{-2, -2, 9, 9};
+        VoronoiStateStore store(dom, 4, fakeStoreConfig(4, 1 << 16));
+        float mn = -1, mx = -1;
+        CHECK(store.cellExtrema({3, 3}, &mn, &mx) && mn == 1.0f && mx == 0.0f);
+        store.setCellExtrema({3, 3}, 0.125f, 0.875f);
+        CHECK(store.cellExtrema({3, 3}, &mn, &mx) && mn == 0.125f && mx == 0.875f);
+        CHECK(!store.cellExtrema({10, 3}, &mn, &mx));
+        CellRadii r;
+        r.radius[0] = 1.5f;
+        r.radius[3] = 0.25f;
+        CHECK(store.radii({4, 4}).radius[0] == 0.0f); // unwritten
+        store.writeRadii({4, 4}, r);
+        CHECK(store.radii({4, 4}).radius[0] == 1.5f && store.radii({4, 4}).radius[3] == 0.25f);
+        PagedDensity dens(store, [](double x, double y) { return x + 2 * y; });
+        CHECK(dens.density(1.0, 2.0) == 5.0);
+        // Recorded coverage reads as may-hold-ink; the blank sentinel and
+        // out-of-domain cells read as pure paper.
+        CHECK(dens.cellHasInk({3, 3}));
+        CHECK(!dens.cellHasInk({10, 3}));
+    }
+
+    // 7. Resource estimate: both generations plus caches; resident bytes do
+    //    not grow with the grid.
+    {
+        const CellDomain small{0, 0, 15, 15};
+        const CellDomain huge{-20, -20, 10020, 10020}; // ~1e8 cells
+        const auto a = estimateStateStoreBytes(small, 16, 32ull << 20);
+        const auto b = estimateStateStoreBytes(huge, 16, 32ull << 20);
+        CHECK(a.residentBytes == b.residentBytes);
+        CHECK(b.scratchBytes > 2 * CellPlane::backingBytesFor(
+                                       huge, kStateRecordBytes, 16));
+        CHECK(b.scratchBytes ==
+              2 * CellPlane::backingBytesFor(huge, kStateRecordBytes, 16) +
+                  CellPlane::backingBytesFor(huge, kRadiusRecordBytes, 16) +
+                  CellPlane::backingBytesFor(huge, kExtremaRecordBytes, 16));
+    }
+
+    // 8. Real temp-file backend: works, and every scratch file is removed.
+    {
+        const size_t before = countScratchFiles();
+        {
+            const CellDomain dom{-4, -4, 5, 5};
+            StateStoreConfig cfg;
+            cfg.pageEdge = 4;
+            VoronoiStateStore store(dom, 4, cfg);
+            CHECK(countScratchFiles() == before + 4);
+            for (int64_t y = dom.cy0; y <= dom.cy1; ++y)
+                for (int64_t x = dom.cx0; x <= dom.cx1; ++x)
+                    store.writeNext({x, y}, refCellState({x, y}, 3));
+            store.swapGenerations();
+            CellState got;
+            for (int sl = 0; sl < 4; ++sl) got.slot[sl] = store.current().site({-4, 5}, sl);
+            CHECK(sameCell(got, refCellState({-4, 5}, 3), 4));
+        }
+        CHECK(countScratchFiles() == before);
+    }
+
+    // 9. Paged-solve parity (state store driving the extracted solver
+    //    against the in-memory region adapter) is deferred to the Task 18
+    //    port: it needs the modern solver/region adapter API
+    //    (initialCellState/solveCell/finalMassForCell with
+    //    VoronoiSolverParams), not the legacy SolverParams/RegionGeometry
+    //    spellings this section was written against.
 }
 
 void testRngDeterminism() {
@@ -5171,6 +5459,7 @@ int main() {
     testTask13HaloBudget();
     testTask14KernelSupport();
     testTask16VoronoiSolver();
+    testVoronoiStateStore();
     testRngDeterminism();
     testColorRoundTrip();
     testCurve();
