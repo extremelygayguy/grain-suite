@@ -25,6 +25,10 @@ test's presence in source is never recorded as a passing execution.
 | Native Grain Studio smoke check with **Open Test Target → Small (1600 × 1200)** | PASS | The generated 16-bit, three-channel target loaded, rendered, and reached `pixel-perfect (full-res)` without an error dialog or crash. |
 | `cmake --build build --target grain_tests -j4` after Task 15 | PASS | Physical Grain support/coordinate helpers and assertions compiled and linked. |
 | `./build/grain_tests` after Task 15 | PASS | Printed `all tests passed`, including the new finite-support and global-rounding assertions. |
+| Build `grain_tests`, `GrainStudio`, and `graingen` after Task 20 | PASS | Explicit `ReaderOptions` compiled through core, GUI, and CLI call paths. |
+| `./build/grain_tests` after Task 20 | PASS | Printed `all tests passed`, including independent RAW-option reader/snapshot assertions. |
+| `QT_QPA_PLATFORM=offscreen ./build/grain_ui_tests` after Task 20 | PASS | Existing editing-history and file-safety UI coverage remained green. |
+| `graingen apply ... --raw-highlight invalid` | PASS (rejected) | Returned an error naming the accepted values and created no output. |
 
 These are local macOS results, not a cross-platform bit-identity claim.
 
@@ -32,7 +36,7 @@ These are local macOS results, not a cross-platform bit-identity claim.
 
 `python3 tools/audit_static.py --repo . --check` completed successfully.
 The recorded source digest was
-`a9dba4beb80019ab26d9e688eb91d844adc134d29711566a4233b5986baf106a`.
+`2adb0487580db7b1755ece42ebeedf5cddef8995d74abcf8915e8ec10409a078`.
 The digest is evidence of the inspected checkout, not a substitute for test
 execution or a cross-platform reproducibility claim.
 

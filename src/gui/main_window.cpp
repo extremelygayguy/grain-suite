@@ -806,16 +806,13 @@ void MainWindow::openImage() {
 }
 
 bool MainWindow::openImagePath(const QString& path) {
-    {
-        RawDevelopOptions ro;
-        ro.highlightMode =
-            QSettings().value(QStringLiteral("rawHighlight"), 2).toInt();
-        setRawDevelopOptions(ro);
-    }
+    ReaderOptions readerOptions;
+    readerOptions.raw.highlightMode =
+        QSettings().value(QStringLiteral("rawHighlight"), 2).toInt();
     auto doc = std::make_shared<ImageDocument>();
     QString err;
     QApplication::setOverrideCursor(Qt::WaitCursor);
-    bool ok = doc->load(path, &err);
+    bool ok = doc->load(path, readerOptions, &err);
     QApplication::restoreOverrideCursor();
     if (!ok) {
         QMessageBox::warning(this, QStringLiteral("Open Image"), err);
@@ -869,22 +866,19 @@ bool MainWindow::redevelopRaw(int highlightMode) {
     if (!doc_ || !doc_->isLoaded() ||
         !isRedevelopablePath(doc_->path().toStdString()))
         return false;
-    const RawDevelopOptions previous = rawDevelopOptions();
-    if (previous.highlightMode == highlightMode) return true;
-    RawDevelopOptions next = previous;
-    next.highlightMode = highlightMode;
+    const ReaderOptions previous = doc_->readerOptions();
+    if (previous.raw.highlightMode == highlightMode) return true;
+    ReaderOptions next = previous;
+    next.raw.highlightMode = highlightMode;
 
-    // Re-decode the SAME document in place. The option is applied only for
-    // the decode; if it fails the document still holds the previous
-    // development, so the option that produced it is put back - there is no
-    // fallback to a different mode and nothing is half-replaced.
-    setRawDevelopOptions(next);
+    // Re-decode the SAME document in place with one immutable option value.
+    // If it fails, the document still holds the previous pixels and options;
+    // there is no fallback to another mode and nothing is half-replaced.
     QString err;
     QApplication::setOverrideCursor(Qt::WaitCursor);
-    const bool ok = doc_->redevelop(&err);
+    const bool ok = doc_->redevelop(next, &err);
     QApplication::restoreOverrideCursor();
     if (!ok) {
-        setRawDevelopOptions(previous);
         QMessageBox::warning(this, QStringLiteral("RAW Development"), err);
         return false;
     }
@@ -2548,7 +2542,8 @@ void MainWindow::rebuildBaseEditor() {
         hl->addItems({QStringLiteral("Clip"),
                       QStringLiteral("Blend (recover)"),
                       QStringLiteral("Rebuild")});
-        int hm = QSettings().value(QStringLiteral("rawHighlight"), 2).toInt();
+        int hm = doc_ ? doc_->readerOptions().raw.highlightMode
+                      : QSettings().value(QStringLiteral("rawHighlight"), 2).toInt();
         hl->setCurrentIndex(hm == 0 ? 0 : hm == 2 ? 1 : 2);
         hl->setToolTip(QStringLiteral(
             "Recover clipped highlights during RAW development. Blend "
@@ -2562,7 +2557,7 @@ void MainWindow::rebuildBaseEditor() {
             QTimer::singleShot(0, this, [this, rawCombo, m] {
                 if (redevelopRaw(m) || !rawCombo) return;
                 // Failed: show the mode the document really has.
-                const int had = rawDevelopOptions().highlightMode;
+                const int had = doc_ ? doc_->readerOptions().raw.highlightMode : 2;
                 QSignalBlocker block(rawCombo);
                 rawCombo->setCurrentIndex(had == 0 ? 0 : had == 2 ? 1 : 2);
             });

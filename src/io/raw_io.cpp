@@ -31,7 +31,7 @@ std::mutex g_devMutex;
 
 class RawReader final : public ImageReader {
 public:
-    explicit RawReader(const std::string& path) {
+    RawReader(const std::string& path, const RawDevelopOptions& options) {
         // Heap-allocated: the LibRaw object embeds its full decoder state
         // (~0.5MB) by value, which overflows the 512KB default stack of
         // macOS worker threads (the GUI export path runs on one).
@@ -45,7 +45,7 @@ public:
         raw.imgdata.params.gamm[1] = 12.92;
         raw.imgdata.params.user_qual = 3;      // AHD demosaic
         // Highlight recovery: 0 clip, 2 blend (recover), 3 rebuild.
-        raw.imgdata.params.highlight = rawDevelopOptions().highlightMode;
+        raw.imgdata.params.highlight = options.highlightMode;
 
         int rc = raw.open_file(path.c_str());
         if (rc != LIBRAW_SUCCESS) fail(path, libraw_strerror(rc));
@@ -101,8 +101,9 @@ RawDevelopOptions rawDevelopOptions() {
     return g_dev;
 }
 
-std::unique_ptr<ImageReader> openRawReader(const std::string& path) {
-    return std::make_unique<RawReader>(path);
+std::unique_ptr<ImageReader> openRawReader(
+    const std::string& path, const RawDevelopOptions& options) {
+    return std::make_unique<RawReader>(path, options);
 }
 
 bool isRawExtension(const std::string& extLower) {

@@ -23,10 +23,12 @@ namespace grain {
 class ImageDocument {
 public:
     bool load(const QString& path, QString* error);
+    bool load(const QString& path, const ReaderOptions& options, QString* error);
 
     // Re-decodes the SAME file in place (e.g. after a RAW development option
     // changed). All-or-nothing: on failure the previous pixels are untouched.
     bool redevelop(QString* error);
+    bool redevelop(const ReaderOptions& options, QString* error);
 
     bool isLoaded() const { return src_.loaded(); }
     // By value: a consistent copy of the current snapshot's info, so a
@@ -36,6 +38,7 @@ public:
     // never changes it.
     QString path() const { return path_; }
     uint64_t revision() const { return src_.revision(); }
+    ReaderOptions readerOptions() const { return src_.readerOptions(); }
 
     // Samples a crop at integer decimation `step` into interleaved encoded
     // floats [0,1] (channels() values per pixel). x0/y0 are full-resolution

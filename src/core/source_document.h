@@ -36,14 +36,15 @@ struct SourceImage {
     // decode (load or redevelop), stable for the snapshot's lifetime:
     // cache keys change if and only if the source snapshot changes.
     uint64_t snapshotId = 0;
-    // Decoder options effective at decode time (RAW highlight mode, ...).
-    RawDevelopOptions rawOptions;
+    // Immutable decoder options effective for this published decode.
+    ReaderOptions readerOptions;
 };
 
-// Opens a reader for a path. Empty means the real openReader(); tests inject
-// a mock (e.g. a RAW reader whose output depends on RawDevelopOptions).
+// Opens a reader for a path with the immutable options captured by the
+// document. Empty means the real explicit openReader(path, options).
 using ReaderFactory =
-    std::function<std::unique_ptr<ImageReader>(const std::string& path)>;
+    std::function<std::unique_ptr<ImageReader>(const std::string& path,
+                                               const ReaderOptions& options)>;
 
 // Scratch-file factory for the snapshot backing store. Empty means a
 // TempFileBackend in the system temp directory; tests inject
@@ -57,6 +58,9 @@ using StoreBackendFactory =
 // reader throws. Allocates only band-sized buffers plus the paged store.
 std::shared_ptr<const SourceImage>
 decodeSourceImage(ImageReader& reader,
+                  const StoreBackendFactory& backend = {});
+std::shared_ptr<const SourceImage>
+decodeSourceImage(ImageReader& reader, const ReaderOptions& options,
                   const StoreBackendFactory& backend = {});
 
 // Sequential reader over one immutable snapshot: rows flow through the
@@ -78,17 +82,24 @@ public:
     bool load(const std::string& path, std::string* error,
               const ReaderFactory& open = {},
               const StoreBackendFactory& backend = {});
+    bool load(const std::string& path, std::string* error,
+              const ReaderOptions& options, const ReaderFactory& open = {},
+              const StoreBackendFactory& backend = {});
 
     // Re-decodes the currently loaded path in place. Identity (this object and
     // its path) is preserved and the revision advances; the new decode must
     // have the same geometry. On any failure nothing changes.
     bool redevelop(std::string* error, const ReaderFactory& open = {},
                    const StoreBackendFactory& backend = {});
+    bool redevelop(std::string* error, const ReaderOptions& options,
+                   const ReaderFactory& open = {},
+                   const StoreBackendFactory& backend = {});
 
     bool loaded() const;
     std::string path() const;
     // 0 until loaded; +1 for every published decode (load or redevelop).
     uint64_t revision() const;
+    ReaderOptions readerOptions() const;
     // The current immutable snapshot (null if nothing is loaded). Safe to
     // hold and read from any thread across a later redevelop.
     std::shared_ptr<const SourceImage> snapshot() const;
@@ -97,6 +108,7 @@ private:
     mutable std::mutex mu_;
     std::shared_ptr<const SourceImage> img_;
     std::string path_;
+    ReaderOptions options_;
     uint64_t revision_ = 0;
 };
 

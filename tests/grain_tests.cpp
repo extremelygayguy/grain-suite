@@ -4742,15 +4742,15 @@ void testCommitOnlyRebuild() {
     }
 }
 
-// A stand-in for the RAW reader: like the real RawReader it consults the
-// global RawDevelopOptions when it is constructed, so changing the option
-// really changes the decoded pixels. Every pixel of one decode carries the
+// A stand-in for the RAW reader: like the real RawReader it receives one
+// immutable RawDevelopOptions value at construction. Every pixel carries the
 // same mode "block" (value / 40 == mode + 1), which makes a torn or mixed
 // snapshot detectable.
 class MockRawReader final : public ImageReader {
 public:
-    explicit MockRawReader(int w = 8, int h = 6, bool throwMidRead = false)
-        : mode_(rawDevelopOptions().highlightMode), throwMidRead_(throwMidRead) {
+    explicit MockRawReader(int w = 8, int h = 6, bool throwMidRead = false,
+                           int highlightMode = 2)
+        : mode_(highlightMode), throwMidRead_(throwMidRead) {
         info_.width = w;
         info_.height = h;
         info_.channels = 3;
@@ -4772,20 +4772,26 @@ private:
 };
 
 void testRawRedevelop() {
-    const RawDevelopOptions savedOptions = rawDevelopOptions();
-    const ReaderFactory mock = [](const std::string&) {
-        return std::unique_ptr<ImageReader>(new MockRawReader());
-    };    const ReaderFactory failing = [](const std::string&) -> std::unique_ptr<ImageReader> {
+    const ReaderOptions blend{{2}}, clip{{0}}, rebuild{{3}};
+    const ReaderFactory mock = [](const std::string&, const ReaderOptions& o) {
+        return std::unique_ptr<ImageReader>(
+            new MockRawReader(8, 6, false, o.raw.highlightMode));
+    };
+    const ReaderFactory failing = [](const std::string&,
+                                     const ReaderOptions&) -> std::unique_ptr<ImageReader> {
         throw std::runtime_error("cannot decode this file");
     };
-    const ReaderFactory failsMidRead = [](const std::string&) {
-        return std::unique_ptr<ImageReader>(new MockRawReader(8, 6, true));
+    const ReaderFactory failsMidRead = [](const std::string&, const ReaderOptions& o) {
+        return std::unique_ptr<ImageReader>(new MockRawReader(8, 6, true,
+                                                              o.raw.highlightMode));
     };
-    const ReaderFactory otherGeometry = [](const std::string&) {
-        return std::unique_ptr<ImageReader>(new MockRawReader(9, 6));
+    const ReaderFactory otherGeometry = [](const std::string&, const ReaderOptions& o) {
+        return std::unique_ptr<ImageReader>(new MockRawReader(9, 6, false,
+                                                              o.raw.highlightMode));
     };
-    const ReaderFactory tooBig = [](const std::string&) {
-        return std::unique_ptr<ImageReader>(new MockRawReader(20000, 10000));
+    const ReaderFactory tooBig = [](const std::string&, const ReaderOptions& o) {
+        return std::unique_ptr<ImageReader>(new MockRawReader(20000, 10000, false,
+                                                              o.raw.highlightMode));
     };
     // Store-backed snapshots in tests: hermetic (no temp files) and fast.
     const StoreBackendFactory fakeStores = [] {
@@ -4809,19 +4815,18 @@ void testRawRedevelop() {
     const SourceDocument* const identity = &doc;
     std::string err;
     CHECK(!doc.loaded() && !doc.snapshot() && doc.revision() == 0);
-    CHECK(!doc.redevelop(&err, mock, fakeStores) && !err.empty()); // nothing loaded: nothing to redevelop
+    CHECK(!doc.redevelop(&err, blend, mock, fakeStores) && !err.empty());
 
-    setRawDevelopOptions({2});
-    CHECK(doc.load("/photos/shot.dng", &err, mock, fakeStores));
+    CHECK(doc.load("/photos/shot.dng", &err, blend, mock, fakeStores));
     const auto before = doc.snapshot();
     CHECK(before && doc.revision() == 1 && doc.path() == "/photos/shot.dng");
     CHECK(block(snapPixels(before).front()) == 3 && block(snapPixels(before).back()) == 3);
 
     // --- changing the RAW option and redeveloping changes the decoded source
-    setRawDevelopOptions({0});
-    CHECK(doc.redevelop(&err, mock, fakeStores));
+    CHECK(doc.redevelop(&err, clip, mock, fakeStores));
     const auto after = doc.snapshot();
     CHECK(after && after != before && snapPixels(after) != snapPixels(before));
+    CHECK(before->readerOptions == blend && after->readerOptions == clip);
     CHECK(block(snapPixels(after).front()) == 1 && block(snapPixels(after).back()) == 1);
     // ...while the document keeps its identity and geometry
     CHECK(&doc == identity && doc.path() == "/photos/shot.dng" && doc.revision() == 2);
@@ -4834,26 +4839,26 @@ void testRawRedevelop() {
 
     // --- every failure leaves the old decode, path and revision exactly as they were
     for (const ReaderFactory* bad : {&failing, &failsMidRead, &otherGeometry, &tooBig}) {
-        setRawDevelopOptions({3});
         err.clear();
-        CHECK(!doc.redevelop(&err, *bad, fakeStores));
+        CHECK(!doc.redevelop(&err, rebuild, *bad, fakeStores));
         CHECK(!err.empty());
         CHECK(doc.snapshot() == after);        // the very same snapshot object
         CHECK(doc.revision() == 2 && doc.path() == "/photos/shot.dng");
         CHECK(block(snapPixels(doc.snapshot()).front()) == 1);
     }
     // A failed load of a DIFFERENT file also leaves the loaded document alone.
-    CHECK(!doc.load("/photos/other.dng", &err, failing, fakeStores));
+    CHECK(!doc.load("/photos/other.dng", &err, rebuild, failing, fakeStores));
     CHECK(doc.snapshot() == after && doc.path() == "/photos/shot.dng" && doc.revision() == 2);
     // A geometry change is reported as such, not swallowed.
     err.clear();
-    CHECK(!doc.redevelop(&err, otherGeometry, fakeStores) && err.find("geometry") != std::string::npos);
+    CHECK(!doc.redevelop(&err, rebuild, otherGeometry, fakeStores) &&
+          err.find("geometry") != std::string::npos);
     // The 150MP preview cap trips before anything is allocated.
-    CHECK(!doc.load("/photos/huge.dng", &err, tooBig, fakeStores) && err.find("150MP") != std::string::npos);
+    CHECK(!doc.load("/photos/huge.dng", &err, rebuild, tooBig, fakeStores) &&
+          err.find("150MP") != std::string::npos);
 
     // --- redevelopment is repeatable and reversible (switching back restores the look)
-    setRawDevelopOptions({2});
-    CHECK(doc.redevelop(&err, mock, fakeStores));
+    CHECK(doc.redevelop(&err, blend, mock, fakeStores));
     CHECK(snapPixels(doc.snapshot()) == snapPixels(before) && doc.revision() == 3);
 
     // --- render threads read snapshots while redevelopment swaps them: every
@@ -4876,15 +4881,13 @@ void testRawRedevelop() {
                 }
             });
         for (int i = 0; i < 60; ++i) {
-            setRawDevelopOptions({i % 3 == 0 ? 0 : i % 3 == 1 ? 2 : 3});
-            CHECK(doc.redevelop(&err, mock, fakeStores));
+            ReaderOptions options{{i % 3 == 0 ? 0 : i % 3 == 1 ? 2 : 3}};
+            CHECK(doc.redevelop(&err, options, mock, fakeStores));
         }
         stop.store(true);
         for (auto& th : readers) th.join();
         CHECK(torn.load() == 0 && reads.load() > 0);
     }
-    setRawDevelopOptions(savedOptions);
-
     // --- only RAW documents are redevelopable; every other image never is
     for (const char* raw : {"/a/IMG_1.dng", "x.CR2", "x.Nef", "/p/q.arw", "x.RAF"})
         CHECK(isRedevelopablePath(raw));
@@ -4900,7 +4903,7 @@ void testRawRedevelop() {
     };
     const std::string body = between(src, "bool MainWindow::redevelopRaw", "void MainWindow::addRecentFile");
     CHECK(!body.empty());
-    for (const char* needed : {"isRedevelopablePath(", "doc_->redevelop(", "setRawDevelopOptions(previous)",
+    for (const char* needed : {"isRedevelopablePath(", "doc_->readerOptions(", "doc_->redevelop(next",
                                "discardLock(", "computeHistograms()", "++stackRev_",
                                "renderGen_.fetch_add", "previewCache_.clear()", "lastReqView_",
                                "schedulePreview()"}) {
@@ -4916,15 +4919,14 @@ void testRawRedevelop() {
         CHECK(body.find(forbidden) == std::string::npos);
         if (body.find(forbidden) != std::string::npos) std::printf("  redevelopRaw must not use %s\n", forbidden);
     }
-    // Failure restores the previous option BEFORE the choice is persisted, and
-    // the failure branch has its own return (no fallback to another mode).
+    // Failure publishes no new options, and persistence happens only after a
+    // successful immutable-options redevelopment.
     {
-        const size_t restore = body.find("setRawDevelopOptions(previous)");
         const size_t persist = body.find("QSettings().setValue(QStringLiteral(\"rawHighlight\")");
         const size_t warn = body.find("QMessageBox::warning");
-        CHECK(restore != std::string::npos && persist != std::string::npos && warn != std::string::npos);
-        CHECK(restore < persist && warn < persist);
-        CHECK(body.find("return false;", restore) < persist);
+        CHECK(persist != std::string::npos && warn != std::string::npos);
+        CHECK(warn < persist && body.find("return false;", warn) < persist);
+        CHECK(body.find("setRawDevelopOptions(") == std::string::npos);
     }
     // The RAW combo goes through redevelopRaw, never a reopen, and persists nothing itself.
     const std::string combo = between(src, "QPointer<QComboBox> rawCombo", "rrf->addRow(QStringLiteral(\"Highlights\")");
@@ -4940,9 +4942,11 @@ void testRawRedevelop() {
         CHECK(panel != std::string::npos && panel > 600);
         CHECK(src.substr(panel - 600, 600).find("isRawExtension(") != std::string::npos);
     }
-    // A normal open is unchanged: it still applies the saved option and builds a fresh document.
+    // A normal open captures the saved option into explicit ReaderOptions.
     const std::string open = between(src, "bool MainWindow::openImagePath", "bool MainWindow::redevelopRaw");
-    CHECK(open.find("setRawDevelopOptions(ro)") != std::string::npos);
+    CHECK(open.find("ReaderOptions readerOptions") != std::string::npos);
+    CHECK(open.find("doc->load(path, readerOptions") != std::string::npos);
+    CHECK(open.find("setRawDevelopOptions(") == std::string::npos);
     CHECK(open.find("make_shared<ImageDocument>") != std::string::npos);
     CHECK(open.find("viewport_->setImageSize") != std::string::npos);
     // ImageDocument::redevelop delegates to the in-place snapshot swap, not load().
@@ -5012,15 +5016,18 @@ void testDocumentSnapshot() {
         SourceDocument doc;
         std::string err;
         int opens = 0;
-        ReaderFactory evolving = [&](const std::string&) {
+        ReaderFactory evolving = [&](const std::string&, const ReaderOptions& o) {
             ++opens;
-            return std::unique_ptr<ImageReader>(new MockRawReader());
+            return std::unique_ptr<ImageReader>(
+                new MockRawReader(8, 6, false, o.raw.highlightMode));
         };
-        CHECK(doc.load("/photos/a.dng", &err, evolving, fakeStores));
+        CHECK(doc.load("/photos/a.dng", &err, ReaderOptions{{0}}, evolving,
+                       fakeStores));
         const auto s1 = doc.snapshot();
         CHECK(s1 && s1->snapshotId != 0);
         CHECK(doc.snapshot() == s1); // stable object across reads
-        CHECK(doc.load("/photos/a.dng", &err, evolving, fakeStores));
+        CHECK(doc.load("/photos/a.dng", &err, ReaderOptions{{3}}, evolving,
+                       fakeStores));
         const auto s2 = doc.snapshot();
         CHECK(s2 && s2 != s1 && s2->snapshotId != s1->snapshotId);
         CHECK(opens == 2);
@@ -5032,15 +5039,14 @@ void testDocumentSnapshot() {
         SourceDocument doc;
         std::string err;
         int opens = 0;
-        int version = 1;
-        ReaderFactory evolving = [&](const std::string&) -> std::unique_ptr<ImageReader> {
+        ReaderFactory evolving = [&](const std::string&,
+                                     const ReaderOptions& o) -> std::unique_ptr<ImageReader> {
             ++opens;
-            // v1 reads mode 0, v2 reads mode 2: disjoint pixel values.
-            setRawDevelopOptions({version == 1 ? 0 : 2});
-            return std::unique_ptr<ImageReader>(new MockRawReader());
+            return std::unique_ptr<ImageReader>(
+                new MockRawReader(8, 6, false, o.raw.highlightMode));
         };
-        const RawDevelopOptions saved = rawDevelopOptions();
-        CHECK(doc.load("/photos/shot.dng", &err, evolving, fakeStores));
+        CHECK(doc.load("/photos/shot.dng", &err, ReaderOptions{{0}}, evolving,
+                       fakeStores));
         const auto snap = doc.snapshot();
         auto readFloats = [](const std::shared_ptr<const SourceImage>& s) {
             auto r = openSnapshotReader(s);
@@ -5050,23 +5056,25 @@ void testDocumentSnapshot() {
             return out;
         };
         const std::vector<float> v1 = readFloats(snap);
-        version = 2; // the "file" changes out from under the document
+        // A later reader with different options cannot mutate the first.
+        auto other = evolving("/photos/shot.dng", ReaderOptions{{2}});
+        CHECK(other != nullptr);
         const std::vector<float> stillV1 = readFloats(snap);
         CHECK(stillV1 == v1);
-        CHECK(opens == 1); // the snapshot reader never re-polled the source
+        CHECK(opens == 2); // only the explicit second construction re-polled
         // The snapshot also captured the decode-time RAW options.
-        CHECK(snap->rawOptions.highlightMode == 0);
-        setRawDevelopOptions(saved);
+        CHECK(snap->readerOptions.raw.highlightMode == 0);
     }
 
     // --- snapshot reader: sequential, exact, bounded by the snapshot
     {
-        const RawDevelopOptions savedReaderOptions = rawDevelopOptions();
         SourceDocument doc;
         std::string err;
-        CHECK(doc.load("/photos/a.dng", &err,
-                       [](const std::string&) {
-                           return std::unique_ptr<ImageReader>(new MockRawReader(5, 4));
+        CHECK(doc.load("/photos/a.dng", &err, ReaderOptions{{0}},
+                       [](const std::string&, const ReaderOptions& o) {
+                           return std::unique_ptr<ImageReader>(
+                               new MockRawReader(5, 4, false,
+                                                 o.raw.highlightMode));
                        },
                        fakeStores));
         const auto snap = doc.snapshot();
@@ -5076,17 +5084,17 @@ void testDocumentSnapshot() {
         r->readRows(4, rows.data());
         CHECK(throwsException([&] { r->readRows(1, rows.data()); })); // past end
         // Reads survive a later redevelop (old content intact).
-        setRawDevelopOptions({2});
-        CHECK(doc.redevelop(&err,
-                            [](const std::string&) {
-                                return std::unique_ptr<ImageReader>(new MockRawReader(5, 4));
+        CHECK(doc.redevelop(&err, ReaderOptions{{2}},
+                            [](const std::string&, const ReaderOptions& o) {
+                                return std::unique_ptr<ImageReader>(
+                                    new MockRawReader(5, 4, false,
+                                                      o.raw.highlightMode));
                             },
                             fakeStores));
         auto r2 = openSnapshotReader(snap);
         std::vector<float> rows2(rows.size());
         r2->readRows(4, rows2.data());
         CHECK(rows2 == rows);
-        setRawDevelopOptions(savedReaderOptions);
     }
 
     // --- 40k-dimension shape arithmetic without giant allocation

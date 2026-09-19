@@ -5,8 +5,15 @@
 namespace grain {
 
 bool ImageDocument::load(const QString& path, QString* error) {
+    ReaderOptions options;
+    options.raw = rawDevelopOptions();
+    return load(path, options, error);
+}
+
+bool ImageDocument::load(const QString& path, const ReaderOptions& options,
+                         QString* error) {
     std::string err;
-    if (src_.load(path.toStdString(), &err)) {
+    if (src_.load(path.toStdString(), &err, options)) {
         path_ = path;
         return true;
     }
@@ -15,8 +22,12 @@ bool ImageDocument::load(const QString& path, QString* error) {
 }
 
 bool ImageDocument::redevelop(QString* error) {
+    return redevelop(src_.readerOptions(), error);
+}
+
+bool ImageDocument::redevelop(const ReaderOptions& options, QString* error) {
     std::string err;
-    if (src_.redevelop(&err)) return true;
+    if (src_.redevelop(&err, options)) return true;
     if (error) *error = QString::fromUtf8(err.c_str());
     return false;
 }

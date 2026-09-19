@@ -122,14 +122,16 @@ int cmdApply(const Args& a) {
         throw std::runtime_error("apply needs -i and -o");
     GrainStack stack = loadStack(a);
 
+    ReaderOptions readerOptions;
     if (!a.rawHighlight.empty()) {
-        RawDevelopOptions ro;
-        ro.highlightMode = a.rawHighlight == "clip"      ? 0
-                           : a.rawHighlight == "rebuild" ? 3
-                                                         : 2;
-        setRawDevelopOptions(ro);
+        if (a.rawHighlight == "clip") readerOptions.raw.highlightMode = 0;
+        else if (a.rawHighlight == "blend") readerOptions.raw.highlightMode = 2;
+        else if (a.rawHighlight == "rebuild") readerOptions.raw.highlightMode = 3;
+        else
+            throw std::invalid_argument(
+                "--raw-highlight must be clip, blend, or rebuild");
     }
-    auto reader = openReader(a.input);
+    auto reader = openReader(a.input, readerOptions);
     const ImageInfo& info = reader->info();
     std::fprintf(stderr,
                  "input: %lld x %lld, %d channel(s), %d-bit%s | stack \"%s\" "

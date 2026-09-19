@@ -19,6 +19,12 @@ uint64_t nextSnapshotId() {
 
 std::shared_ptr<const SourceImage>
 decodeSourceImage(ImageReader& reader, const StoreBackendFactory& backend) {
+    return decodeSourceImage(reader, ReaderOptions{}, backend);
+}
+
+std::shared_ptr<const SourceImage>
+decodeSourceImage(ImageReader& reader, const ReaderOptions& options,
+                  const StoreBackendFactory& backend) {
     const ImageInfo& info = reader.info();
     if (info.width <= 0 || info.height <= 0 || info.channels <= 0)
         throw std::runtime_error("cannot decode an image with non-positive dimensions");
@@ -56,7 +62,7 @@ decodeSourceImage(ImageReader& reader, const StoreBackendFactory& backend) {
     img->info = info;
     img->store = std::move(store);
     img->snapshotId = nextSnapshotId();
-    img->rawOptions = rawDevelopOptions();
+    img->readerOptions = options;
     return img;
 }
 
@@ -70,11 +76,13 @@ bool isRedevelopablePath(const std::string& path) {
 
 namespace {
 std::shared_ptr<const SourceImage> decode(const std::string& path,
+                                          const ReaderOptions& options,
                                           const ReaderFactory& open,
                                           const StoreBackendFactory& backend) {
-    std::unique_ptr<ImageReader> reader = open ? open(path) : openReader(path);
+    std::unique_ptr<ImageReader> reader =
+        open ? open(path, options) : openReader(path, options);
     if (!reader) throw std::runtime_error("cannot open " + path);
-    return decodeSourceImage(*reader, backend);
+    return decodeSourceImage(*reader, options, backend);
 }
 
 // Sequential float reader over one immutable snapshot store.
@@ -116,11 +124,21 @@ openSnapshotReader(std::shared_ptr<const SourceImage> snap) {
 bool SourceDocument::load(const std::string& path, std::string* error,
                           const ReaderFactory& open,
                           const StoreBackendFactory& backend) {
+    ReaderOptions options;
+    options.raw = rawDevelopOptions(); // legacy adapter: capture once
+    return load(path, error, options, open, backend);
+}
+
+bool SourceDocument::load(const std::string& path, std::string* error,
+                          const ReaderOptions& options,
+                          const ReaderFactory& open,
+                          const StoreBackendFactory& backend) {
     try {
-        auto img = decode(path, open, backend);
+        auto img = decode(path, options, open, backend);
         std::lock_guard<std::mutex> lk(mu_);
         img_ = std::move(img);
         path_ = path;
+        options_ = options;
         ++revision_;
         return true;
     } catch (const std::exception& e) {
@@ -130,6 +148,18 @@ bool SourceDocument::load(const std::string& path, std::string* error,
 }
 
 bool SourceDocument::redevelop(std::string* error, const ReaderFactory& open,
+                               const StoreBackendFactory& backend) {
+    ReaderOptions options;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        options = options_;
+    }
+    return redevelop(error, options, open, backend);
+}
+
+bool SourceDocument::redevelop(std::string* error,
+                               const ReaderOptions& options,
+                               const ReaderFactory& open,
                                const StoreBackendFactory& backend) {
     std::string path;
     std::shared_ptr<const SourceImage> before;
@@ -143,7 +173,7 @@ bool SourceDocument::redevelop(std::string* error, const ReaderFactory& open,
         return false;
     }
     try {
-        auto img = decode(path, open, backend);
+        auto img = decode(path, options, open, backend);
         if (img->info.width != before->info.width ||
             img->info.height != before->info.height ||
             img->info.channels != before->info.channels)
@@ -152,6 +182,7 @@ bool SourceDocument::redevelop(std::string* error, const ReaderFactory& open,
                 "current development");
         std::lock_guard<std::mutex> lk(mu_);
         img_ = std::move(img); // path_ is untouched: same document
+        options_ = options;
         ++revision_;
         return true;
     } catch (const std::exception& e) {
@@ -173,6 +204,11 @@ std::string SourceDocument::path() const {
 uint64_t SourceDocument::revision() const {
     std::lock_guard<std::mutex> lk(mu_);
     return revision_;
+}
+
+ReaderOptions SourceDocument::readerOptions() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return options_;
 }
 
 std::shared_ptr<const SourceImage> SourceDocument::snapshot() const {

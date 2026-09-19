@@ -44,8 +44,23 @@ public:
     virtual void finish() = 0; // flush and close; must be called once
 };
 
+// RAW development is part of reader identity.  Explicit ReaderOptions are
+// immutable for one open/decode; the process-global accessors below exist
+// only as compatibility defaults for legacy one-argument callers.
+struct RawDevelopOptions {
+    int highlightMode = 2; // 0 clip, 2 blend, 3 rebuild
+    bool operator==(const RawDevelopOptions&) const = default;
+};
+
+struct ReaderOptions {
+    RawDevelopOptions raw;
+    bool operator==(const ReaderOptions&) const = default;
+};
+
 // Dispatch on file extension (.tif/.tiff/.png). Throws std::runtime_error.
 std::unique_ptr<ImageReader> openReader(const std::string& path);
+std::unique_ptr<ImageReader> openReader(const std::string& path,
+                                        const ReaderOptions& options);
 std::unique_ptr<ImageWriter> openWriter(const std::string& path,
                                         int64_t width, int64_t height,
                                         int channels, const WriterOptions& opt);
@@ -57,16 +72,12 @@ std::unique_ptr<ImageWriter> openTiffWriter(const std::string& path,
                                             const WriterOptions& opt);
 std::unique_ptr<ImageReader> openPngReader(const std::string& path);
 std::unique_ptr<ImageReader> openJpegReader(const std::string& path); // in jpeg_io.cpp
-std::unique_ptr<ImageReader> openRawReader(const std::string& path);  // in raw_io.cpp
+std::unique_ptr<ImageReader> openRawReader(const std::string& path,
+                                           const RawDevelopOptions& options); // raw_io.cpp
 bool isRawExtension(const std::string& extLower);
 
-// RAW development options (LibRaw), consulted by the RAW reader at decode
-// time — set before opening a RAW file. highlightMode: 0 = clip,
-// 2 = blend (reconstruct clipped highlights from the unclipped channels),
-// 3 = rebuild (more aggressive). Default 2.
-struct RawDevelopOptions {
-    int highlightMode = 2;
-};
+// Compatibility defaults used only by openReader(path).  New document and
+// CLI code captures ReaderOptions once and uses the explicit overload.
 void setRawDevelopOptions(const RawDevelopOptions& o);
 RawDevelopOptions rawDevelopOptions();
 std::unique_ptr<ImageWriter> openPngWriter(const std::string& path,

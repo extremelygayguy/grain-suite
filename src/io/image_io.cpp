@@ -19,11 +19,18 @@ std::string extensionLower(const std::string& path) {
 } // namespace
 
 std::unique_ptr<ImageReader> openReader(const std::string& path) {
+    ReaderOptions options;
+    options.raw = rawDevelopOptions(); // resolve the legacy default once
+    return openReader(path, options);
+}
+
+std::unique_ptr<ImageReader> openReader(const std::string& path,
+                                        const ReaderOptions& options) {
     std::string ext = extensionLower(path);
     if (ext == "tif" || ext == "tiff") return openTiffReader(path);
     if (ext == "png") return openPngReader(path);
     if (ext == "jpg" || ext == "jpeg") return openJpegReader(path);
-    if (isRawExtension(ext)) return openRawReader(path);
+    if (isRawExtension(ext)) return openRawReader(path, options.raw);
     throw std::runtime_error("unsupported input format: ." + ext);
 }
 

@@ -26,7 +26,7 @@ contract whose implementation or focused assertion is still absent.
 | 17 | SOURCE CHECKED | `testVoronoiStateStore` and padding/budget fixtures: bounded paged generations. |
 | 18 | SOURCE CHECKED | Global Voronoi requested-iteration, tile-invariance, legacy-match, negative-control, refusal and key-mismatch fixtures. |
 | 19 | SOURCE CHECKED | `testDocumentSnapshot`: immutable snapshot identity, bounded store, mutation isolation and injected failures. |
-| 20 | BLOCKED | RAW decoding still consults process-global `rawDevelopOptions()`; immutable per-reader options are not implemented. |
+| 20 | SOURCE CHECKED | `ReaderOptions` is captured per open, passed into `RawReader`, and stored in each immutable source snapshot; `testRawRedevelop` verifies independent modes and failed-publication rollback. |
 | 21 | SOURCE CHECKED | `testTask21ExactSnapshotRegion`: 8/16-bit gray/RGB/RGBA, ICC boundary counts and checkpoint parity. |
 | 22 | BLOCKED | Preview/cache identity does not yet use snapshot ID plus immutable edit identity as one result gate. |
 | 23 | BLOCKED | Some detached GUI render/export completion paths still lack a common exception-safe job owner. |
