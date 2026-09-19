@@ -1114,6 +1114,146 @@ void testVoronoiSolverExtraction() {
     }
 }
 
+// Recording density: constant value, explicit extrema, logs every sample.
+class RecordingDensity final : public voronoi::DensityAccessor {
+public:
+    double value = 0.5;
+    bool blank = false; // extrema pinned at paper (luma 1)
+    mutable std::vector<std::pair<double, double>> calls;
+    double density(double gx, double gy) const override {
+        calls.push_back({gx, gy});
+        return value;
+    }
+    bool cellExtrema(voronoi::CellId, float* mn, float* mx) const override {
+        *mn = blank ? 1.0f : 0.0f;
+        *mx = blank ? 0.0f : 1.0f;
+        return true;
+    }
+};
+
+std::string activeMask(const voronoi::CellState& c) {
+    std::string m;
+    for (const auto& st : c.slot) m += st.active ? '1' : '0';
+    return m;
+}
+
+// Test-hardening for the extracted solver: cases the extraction test does
+// not already pin (hysteresis band, sample coordinates, blank shortcut,
+// removal vs retention, split slot layouts).
+void testVoronoiSolverHardening() {
+    const double kTwoPi = 2.0 * 3.14159265358979323846;
+    // Sample coordinates of a lone site at (8,8): the final-mass stream is
+    // iterations + 1 (also for 0 iterations); the pass stream is the
+    // 1-based iteration. Expected values are recomputed from the literal
+    // hash expression (stream * 4 + slot) * 1024 + k.
+    auto expectSample = [&](uint64_t seed, double spacing, uint64_t stream,
+                            int slot, int k) {
+        const uint64_t h =
+            hashCoords(seed, 0, 0, (stream * 4 + uint64_t(slot)) * 1024 + uint64_t(k));
+        const double rad = 1.6 * spacing * std::sqrt(u01(h));
+        const double ang = kTwoPi * u01(splitmix64(h));
+        return std::pair<double, double>{8.0 + rad * std::cos(ang),
+                                         8.0 + rad * std::sin(ang)};
+    };
+    for (int iterations : {0, 3}) {
+        for (int slot : {0, 2}) {
+            voronoi::SolverParams sp = mockAdaptiveParams(4);
+            sp.iterations = iterations;
+            sp.samples = 8;
+            MockField f;
+            f.cells[{0, 0}].slot[slot] = {8.0, 8.0, true};
+            RecordingDensity d;
+            (void)voronoi::finalMassForCell({0, 0}, f, d, sp);
+            CHECK(d.calls.size() == 8); // a lone site wins every sample
+            for (int k = 0; k < 8 && k < int(d.calls.size()); ++k) {
+                const auto e = expectSample(sp.seed, sp.spacing,
+                                            uint64_t(iterations) + 1, slot, k);
+                CHECK(d.calls[size_t(k)].first == e.first);
+                CHECK(d.calls[size_t(k)].second == e.second);
+            }
+        }
+    }
+    {
+        voronoi::SolverParams sp = mockAdaptiveParams(4);
+        sp.samples = 8;
+        MockField f;
+        f.cells[{0, 0}].slot[0] = {8.0, 8.0, true};
+        RecordingDensity d;
+        (void)voronoi::solveCell(2, {0, 0}, f, d, sp); // stream 2, not 1 or 3
+        CHECK(d.calls.size() == 8);
+        for (int k = 0; k < 8 && k < int(d.calls.size()); ++k) {
+            const auto e = expectSample(sp.seed, sp.spacing, 2, 0, k);
+            CHECK(d.calls[size_t(k)].first == e.first);
+            CHECK(d.calls[size_t(k)].second == e.second);
+        }
+    }
+
+    // Blank shortcut: a site whose whole neighbourhood is pure paper takes
+    // no samples at all (density is never called).
+    {
+        MockField f;
+        f.cells[{0, 0}].slot[0] = {8.0, 8.0, true};
+        RecordingDensity d;
+        d.blank = true;
+        voronoi::SolverParams relax = mockAdaptiveParams(1);
+        relax.adaptive = false;
+        const voronoi::CellState c = voronoi::solveCell(1, {0, 0}, f, d, relax);
+        CHECK(d.calls.empty());
+        CHECK(c.slot[0].active && c.slot[0].x == 8.0 && c.slot[0].y == 8.0);
+        (void)voronoi::finalMassForCell({0, 0}, f, d, relax);
+        CHECK(d.calls.empty());
+        RecordingDensity ink; // same fixture with ink does sample
+        (void)voronoi::solveCell(1, {0, 0}, f, ink, relax);
+        CHECK(!ink.calls.empty());
+    }
+
+    // Starvation: zero density removes an adaptive site; relax keeps it.
+    {
+        MockField f;
+        f.cells[{0, 0}].slot[0] = {8.0, 8.0, true};
+        RecordingDensity none;
+        none.value = 0.0;
+        CHECK(activeMask(voronoi::solveCell(1, {0, 0}, f, none,
+                                            mockAdaptiveParams(4))) == "0000");
+        voronoi::SolverParams relax = mockAdaptiveParams(1);
+        relax.adaptive = false;
+        CHECK(activeMask(voronoi::solveCell(1, {0, 0}, f, none, relax)) == "1000");
+    }
+
+    // Hysteresis band widens with the iteration: mass/capacity = 1.4 splits
+    // at iteration 1 (band 0.3) but not at iteration 5 (band 0.54). A lone
+    // site takes every sample, so mass = v * discArea and (dot clamped at
+    // maxRadius 4) capacity = pi * 16.
+    {
+        MockField f;
+        f.cells[{0, 0}].slot[0] = {8.0, 8.0, true};
+        RecordingDensity mid;
+        mid.value = 1.4 / 40.96;
+        const voronoi::SolverParams sp = mockAdaptiveParams(4);
+        CHECK(activeMask(voronoi::solveCell(1, {0, 0}, f, mid, sp)) == "1100");
+        CHECK(activeMask(voronoi::solveCell(5, {0, 0}, f, mid, sp)) == "1000");
+    }
+
+    // Split slot layouts.
+    {
+        RecordingDensity dense;
+        dense.value = 1.0;
+        const voronoi::SolverParams sp = mockAdaptiveParams(4);
+        MockField lone; // lone-site split into the lowest free slot
+        lone.cells[{0, 0}].slot[0] = {8.0, 8.0, true};
+        CHECK(activeMask(voronoi::solveCell(1, {0, 0}, lone, dense, sp)) == "1100");
+        MockField two; // only slot 2 active: child takes slot 0, not 1 or 3
+        two.cells[{0, 0}].slot[2] = {8.0, 8.0, true};
+        CHECK(activeMask(voronoi::solveCell(1, {0, 0}, two, dense, sp)) == "1010");
+        MockField three; // slots 0-2 active: slot 0's child takes 3, the
+                         // rest have no free slot and just move
+        three.cells[{0, 0}].slot[0] = {4.0, 4.0, true};
+        three.cells[{0, 0}].slot[1] = {12.0, 4.0, true};
+        three.cells[{0, 0}].slot[2] = {8.0, 12.0, true};
+        CHECK(activeMask(voronoi::solveCell(1, {0, 0}, three, dense, sp)) == "1111");
+    }
+}
+
 // ---- Voronoi paged state store ---------------------------------------------
 
 bool sameBits(double a, double b) {
@@ -2997,6 +3137,7 @@ int main() {
     testHaloBudget();
     testKernelSupportIndependence();
     testVoronoiSolverExtraction();
+    testVoronoiSolverHardening();
     testVoronoiStateStore();
     testVoronoiGlobalSolve();
     testVoronoiPipelineExecution();
