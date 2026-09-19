@@ -15,7 +15,14 @@ uint64_t nextSnapshotId() {
     static std::atomic<uint64_t> next{1};
     return next.fetch_add(1, std::memory_order_relaxed);
 }
+
+uint64_t nextDocumentId() {
+    static std::atomic<uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
 } // namespace
+
+SourceDocument::SourceDocument() : documentId_(nextDocumentId()) {}
 
 std::shared_ptr<const SourceImage>
 decodeSourceImage(ImageReader& reader, const StoreBackendFactory& backend) {

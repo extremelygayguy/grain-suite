@@ -39,6 +39,7 @@ public:
     // never changes it.
     QString path() const { return path_; }
     uint64_t revision() const { return src_.revision(); }
+    uint64_t documentId() const { return src_.documentId(); }
     ReaderOptions readerOptions() const { return src_.readerOptions(); }
 
     // Samples a crop at integer decimation `step` into interleaved encoded

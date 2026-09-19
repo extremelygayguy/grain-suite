@@ -825,8 +825,9 @@ MainWindow::MainWindow() {
     debounce_->setSingleShot(true);
     debounce_->setInterval(120);
     connect(debounce_, &QTimer::timeout, this, &MainWindow::startRender);
-    connect(viewport_, &Viewport::viewChanged, this,
-            &MainWindow::schedulePreview);
+    connect(viewport_, &Viewport::viewChanged, this, [this] {
+        schedulePreview();
+    });
     connect(viewport_, &Viewport::zoomPillClicked, this, [this] {
         QMenu menu(this);
         menu.addAction(QStringLiteral("Fit"), this,
@@ -2863,28 +2864,42 @@ void renderLog(const char* what, const Viewport::View& v) {
 }
 } // namespace
 
-MainWindow::CachedPreview* MainWindow::cacheFind(const Viewport::View& v,
-                                                 uint64_t rev) {
+MainWindow::CachedPreview* MainWindow::cacheFind(const RenderJobKey& key) {
     for (CachedPreview& c : previewCache_)
-        if (c.rev == rev && c.view == v) return &c;
+        if (sameRenderCacheIdentity(c.key, key)) return &c;
     return nullptr;
 }
 
-void MainWindow::cacheStore(const Viewport::View& v, uint64_t rev,
-                            const QImage& img, bool exact) {
-    if (CachedPreview* hit = cacheFind(v, rev)) {
-        if (exact || !hit->exact) {
-            hit->img = img;
-            hit->exact = hit->exact || exact;
-        }
+void MainWindow::cacheStore(const RenderJobKey& key, const QImage& img) {
+    if (CachedPreview* hit = cacheFind(key)) {
+        hit->img = img;
         return;
     }
-    previewCache_.push_back({v, rev, img, exact});
+    previewCache_.push_back({key, img});
     while (previewCache_.size() > 8)
         previewCache_.erase(previewCache_.begin());
 }
 
-void MainWindow::schedulePreview() { debounce_->start(); }
+RenderJobKey MainWindow::renderJobKey(const Viewport::View& view,
+                                      RenderQuality quality) const {
+    RenderJobKey key;
+    key.documentId = doc_ ? doc_->documentId() : 0;
+    key.editRevision = stackRev_;
+    key.view = {view.x0, view.y0, view.srcW, view.srcH, view.step,
+                view.outW, view.outH};
+    key.quality = quality;
+    key.decoderRevision = doc_ ? doc_->revision() : 0;
+    key.requestEpoch = requestEpoch_.load(std::memory_order_relaxed);
+    return key;
+}
+
+void MainWindow::schedulePreview() {
+    // Invalidate callbacks immediately, before the debounce delay can leave
+    // an older job temporarily looking current.
+    requestEpoch_.fetch_add(1, std::memory_order_relaxed);
+    renderGen_.fetch_add(1, std::memory_order_relaxed);
+    debounce_->start();
+}
 
 void MainWindow::startRender() {
     if (!doc_ || !doc_->isLoaded() || !stack_) {
@@ -2899,18 +2914,27 @@ void MainWindow::startRender() {
     if (!v.valid()) return;
     // Nothing changed (e.g. panning a fit view against its clamp, or a
     // click that didn't move the image): keep the current preview.
-    if (v == lastReqView_ && stackRev_ == lastReqStackRev_) return;
+    const uint64_t epoch = requestEpoch_.load(std::memory_order_relaxed);
+    if (v == lastReqView_ && stackRev_ == lastReqStackRev_ &&
+        epoch == lastReqEpoch_)
+        return;
     lastReqView_ = v;
     lastReqStackRev_ = stackRev_;
+    lastReqEpoch_ = epoch;
+
+    const RenderJobKey draftKey = renderJobKey(v, RenderQuality::Draft);
+    const RenderJobKey exactKey = renderJobKey(v, RenderQuality::Exact);
 
     // Pure navigation back to a view we already rendered: serve it from
     // the cache — no re-render.
     bool navRoughOuter = false;
     if (previewEnabled_) {
-        if (CachedPreview* hit = cacheFind(v, stackRev_)) {
+        CachedPreview* hit = cacheFind(exactKey);
+        if (!hit) hit = cacheFind(draftKey);
+        if (hit) {
             viewport_->setPreview(hit->img, v);
             shownRev_ = stackRev_;
-            if (hit->exact) {
+            if (hit->key.quality == RenderQuality::Exact) {
                 // Deliberately leave any in-flight refine running: it can
                 // no longer steal the display (view-gated below) but its
                 // result still banks into the cache for the next visit.
@@ -2923,7 +2947,7 @@ void MainWindow::startRender() {
             const uint64_t gen2 = renderGen_.fetch_add(1) + 1;
             setPreviewLight(PreviewLight::Amber,
                             QStringLiteral("draft (cached) — refining…"));
-            startAccurateRender(v, gen2, stackRev_);
+            startAccurateRender(v, gen2, exactKey);
             return;
         }
         // Navigation while a current-revision preview is on screen: the
@@ -2950,7 +2974,7 @@ void MainWindow::startRender() {
                     const uint64_t gen2 = renderGen_.fetch_add(1) + 1;
                     setPreviewLight(PreviewLight::Amber,
                                     QStringLiteral("refining view…"));
-                    startAccurateRender(v, gen2, stackRev_);
+                    startAccurateRender(v, gen2, exactKey);
                     return;
                 }
                 navRough = true; // shown render is far coarser: rough in
@@ -2971,7 +2995,10 @@ void MainWindow::startRender() {
 
     renderLog("draft", v);
     const bool draftMode = v.step > 1 || navRoughDraft;
-    std::thread([this, doc, stack, v, ch, gen, rev, enabled, draftMode] {
+    const RenderJobKey resultKey =
+        draftMode ? draftKey : exactKey;
+    std::thread([this, doc, stack, v, ch, gen, rev, enabled, draftMode,
+                 resultKey, exactKey] {
         // At reduced zoom the grain is generated on the decimated raster
         // (scaled coordinates), a fast preview approximation; at 100%+ the
         // coordinates are exact and the preview matches export bit-for-bit.
@@ -3006,13 +3033,16 @@ void MainWindow::startRender() {
         QImage img = toQImage(buf, v.outW, v.outH, ch);
         QMetaObject::invokeMethod(
             this,
-            [this, img, v, gen, rev, enabled, draftMode] {
+            [this, img, v, gen, rev, enabled, draftMode, resultKey, exactKey] {
                 rendering_ = false;
-                if (gen == renderGen_.load()) {
+                const RenderJobKey current = renderJobKey(
+                    viewport_->currentView(), resultKey.quality);
+                if (gen == renderGen_.load() &&
+                    renderResultIsCurrent(resultKey, current)) {
                     viewport_->setPreview(img, v);
                     if (enabled) shownRev_ = rev;
                     if (enabled)
-                        cacheStore(v, rev, img, v.step == 1 && !draftMode);
+                        cacheStore(resultKey, img);
                     if (!enabled) {
                         setPreviewLight(
                             PreviewLight::Red,
@@ -3024,7 +3054,7 @@ void MainWindow::startRender() {
                         setPreviewLight(PreviewLight::Amber,
                                         QStringLiteral("draft — refining…"));
                         viewport_->setOverlay({});
-                        startAccurateRender(v, gen, rev);
+                        startAccurateRender(v, gen, exactKey);
                     } else {
                         setPreviewLight(PreviewLight::Green,
                                         QStringLiteral("pixel-perfect"));
@@ -3042,14 +3072,14 @@ void MainWindow::startRender() {
 }
 
 void MainWindow::startAccurateRender(const Viewport::View& v, uint64_t gen,
-                                    uint64_t rev) {
+                                    const RenderJobKey& key) {
     auto doc = renderDoc();
     auto stack = renderStack();
     if (!doc || !stack) return;
     renderLog("refine", v);
     busyThreads_.fetch_add(1);
 
-    std::thread([this, doc, stack, v, gen, rev] {
+    std::thread([this, doc, stack, v, gen, key] {
         const auto snapshot = doc->snapshot();
         if (!snapshot) {
             busyThreads_.fetch_sub(1);
@@ -3136,15 +3166,17 @@ void MainWindow::startAccurateRender(const Viewport::View& v, uint64_t gen,
             QImage img = toQImage(out, outW, outH, ch);
             QMetaObject::invokeMethod(
                 this,
-                [this, img, v, gen, rev] {
-                    cacheStore(v, rev, img, true);
+                [this, img, v, gen, key] {
+                    const RenderJobKey current = renderJobKey(
+                        viewport_->currentView(), RenderQuality::Exact);
                     // Display only if this is still the view on screen —
                     // a newer cache hit may have replaced it without
                     // cancelling this render.
-                    if (gen == renderGen_.load() && v == lastReqView_ &&
-                        rev == lastReqStackRev_) {
+                    if (gen == renderGen_.load() &&
+                        renderResultIsCurrent(key, current)) {
+                        cacheStore(key, img);
                         viewport_->setPreview(img, v);
-                        shownRev_ = rev;
+                        shownRev_ = key.editRevision;
                         viewport_->setOverlay({});
                         setPreviewLight(
                             PreviewLight::Green,

@@ -80,6 +80,7 @@ bool isRedevelopablePath(const std::string& path);
 
 class SourceDocument {
 public:
+    SourceDocument();
     // Decodes `path` and, only on success, publishes it (a fresh document
     // open). On failure returns false with `error` set and leaves any
     // previously loaded image untouched.
@@ -104,6 +105,7 @@ public:
     std::string path() const;
     // 0 until loaded; +1 for every published decode (load or redevelop).
     uint64_t revision() const;
+    uint64_t documentId() const { return documentId_; }
     ReaderOptions readerOptions() const;
     // The current immutable snapshot (null if nothing is loaded). Safe to
     // hold and read from any thread across a later redevelop.
@@ -115,6 +117,7 @@ private:
     std::string path_;
     ReaderOptions options_;
     uint64_t revision_ = 0;
+    const uint64_t documentId_;
 };
 
 } // namespace grain

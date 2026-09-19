@@ -28,7 +28,7 @@ contract whose implementation or focused assertion is still absent.
 | 19 | SOURCE CHECKED | `testDocumentSnapshot`: immutable snapshot identity, bounded store, mutation isolation and injected failures. |
 | 20 | SOURCE CHECKED | `ReaderOptions` is captured per open, passed into `RawReader`, and stored in each immutable source snapshot; `testRawRedevelop` verifies independent modes and failed-publication rollback. |
 | 21 | SOURCE CHECKED | `testTask21ExactSnapshotRegion`: 8/16-bit gray/RGB/RGBA, ICC boundary counts and checkpoint parity. |
-| 22 | BLOCKED | Preview/cache identity does not yet use snapshot ID plus immutable edit identity as one result gate. |
+| 22 | SOURCE CHECKED | `RenderJobKey` binds document, edit revision, view, quality, decoder revision, and request epoch; every render callback passes the same freshness predicate before cache or viewport publication. |
 | 23 | BLOCKED | Some detached GUI render/export completion paths still lack a common exception-safe job owner. |
 | 24 | BLOCKED | No focused fixture binds a locked bake artifact and suffix cache to the exact source snapshot identity. |
 | 25 | BLOCKED | No matrix fixture covers draft edge ceiling division at tile edges and half-coordinate origins. |

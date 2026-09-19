@@ -16,6 +16,7 @@
 #include "gui/histogram_panel.h"
 #include "gui/image_document.h"
 #include "gui/levels_widget.h"
+#include "gui/render_job_key.h"
 #include "gui/viewport.h"
 
 class QComboBox;
@@ -132,21 +133,20 @@ private:
     // exact export coordinates, box-downsamples to the viewport, and swaps
     // it in — so zoomed-out previews match export precisely.
     void startAccurateRender(const Viewport::View& v, uint64_t gen,
-                             uint64_t rev);
+                             const RenderJobKey& key);
 
     // Navigation cache: delivered previews keyed by exact view + settings
     // revision, so toggling between views (fit <-> 100%) re-renders
     // nothing. Invalidated whenever settings change.
     struct CachedPreview {
-        Viewport::View view;
-        uint64_t rev = 0;
+        RenderJobKey key;
         QImage img;
-        bool exact = false;
     };
     std::vector<CachedPreview> previewCache_;
-    CachedPreview* cacheFind(const Viewport::View& v, uint64_t rev);
-    void cacheStore(const Viewport::View& v, uint64_t rev, const QImage& img,
-                    bool exact);
+    CachedPreview* cacheFind(const RenderJobKey& key);
+    void cacheStore(const RenderJobKey& key, const QImage& img);
+    RenderJobKey renderJobKey(const Viewport::View& view,
+                              RenderQuality quality) const;
 
     ImageInfo docInfo() const;
 
@@ -206,6 +206,7 @@ private:
     QTimer* debounce_ = nullptr;
 
     std::atomic<uint64_t> renderGen_{0};
+    std::atomic<uint64_t> requestEpoch_{1};
     bool rendering_ = false;
     bool renderPending_ = false;
     bool previewEnabled_ = true;
@@ -214,6 +215,7 @@ private:
     uint64_t stackRev_ = 1;
     uint64_t shownRev_ = 0; // stack revision of the preview on screen
     uint64_t lastReqStackRev_ = 0;
+    uint64_t lastReqEpoch_ = 0;
     Viewport::View lastReqView_;
 
     enum class PreviewLight { Amber, Green, Red };

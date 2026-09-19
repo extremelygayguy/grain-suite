@@ -21,7 +21,7 @@ test's presence in source is never recorded as a passing execution.
 | `cmake --build build --target GrainStudio grain_ui_tests -j4` | PASS | Grain Studio and UI-test target compiled and linked. |
 | `ctest --test-dir build --output-on-failure -E '^grain_tests$'` | PASS, 3/3 | `tile_tests`, `lre_ui_tests`, and `grain_ui_tests` executed. |
 | `git diff --check` for the Task 21 working diff | PASS | No whitespace errors in the Task 21 patch. |
-| `python3 tools/audit_static.py --repo . --check` | PASS | 190 product source/test/preset files hashed; 23 preset JSON fixtures parsed; required source contracts found. |
+| `python3 tools/audit_static.py --repo . --check` | PASS | 191 product source/test/preset files hashed; 23 preset JSON fixtures parsed; required source contracts found. |
 | Native Grain Studio smoke check with **Open Test Target → Small (1600 × 1200)** | PASS | The generated 16-bit, three-channel target loaded, rendered, and reached `pixel-perfect (full-res)` without an error dialog or crash. |
 | `cmake --build build --target grain_tests -j4` after Task 15 | PASS | Physical Grain support/coordinate helpers and assertions compiled and linked. |
 | `./build/grain_tests` after Task 15 | PASS | Printed `all tests passed`, including the new finite-support and global-rounding assertions. |
@@ -32,6 +32,8 @@ test's presence in source is never recorded as a passing execution.
 | `./build/grain_tests` after responsive-load repair | PASS | Printed `all tests passed`; cancellation after one bounded decode band published no partial document. |
 | `QT_QPA_PLATFORM=offscreen ./build/grain_ui_tests` after responsive-load repair | PASS | Existing GUI assertions remained green. |
 | Native 100 MP target load and Cancel | PASS | A modal progress sheet appeared while snapshot I/O ran off-thread; Cancel returned to the responsive main window without publishing the partial source. |
+| Build `GrainStudio`, `grain_tests`, and `grain_ui_tests` after Task 22 | PASS | Immutable render-key and document-identity changes compiled across the affected targets. |
+| `QT_QPA_PLATFORM=offscreen ./build/grain_ui_tests` after Task 22 | PASS | Pure state transitions rejected pre-edit, prior-document, and stale-exact callbacks while preserving valid identical-content cache reuse. |
 
 These are local macOS results, not a cross-platform bit-identity claim.
 
@@ -39,7 +41,7 @@ These are local macOS results, not a cross-platform bit-identity claim.
 
 `python3 tools/audit_static.py --repo . --check` completed successfully.
 The recorded source digest was
-`1110f0da58574b89987ddd36fb008e9bbb44bbc2f74ac82127aee37c548cd800`.
+`6891a76573ce52ccff3efe5a60ac9fcd657635deaed1d30eea95db8dc74dc1a6`.
 The digest is evidence of the inspected checkout, not a substitute for test
 execution or a cross-platform reproducibility claim.
 

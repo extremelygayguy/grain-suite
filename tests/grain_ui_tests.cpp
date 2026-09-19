@@ -16,6 +16,7 @@
 
 #include "gui/file_safety.h"
 #include "gui/main_window.h"
+#include "gui/render_job_key.h"
 
 namespace grain {
 struct MainWindowTestAccess {
@@ -61,6 +62,30 @@ int main(int argc, char** argv) {
     using namespace grain;
     using Access = MainWindowTestAccess;
     try {
+        const RenderViewKey view{10, 20, 640, 480, 2, 320, 240};
+        const RenderJobKey submitted{11, 4, view, RenderQuality::Draft, 7, 30};
+        check(renderResultIsCurrent(submitted, submitted),
+              "identical render request is current");
+        RenderJobKey edited = submitted;
+        ++edited.editRevision;
+        ++edited.requestEpoch; // accepted before its replacement job starts
+        check(!renderResultIsCurrent(submitted, edited),
+              "edit invalidates a submitted result during debounce");
+        RenderJobKey otherDocument = submitted;
+        otherDocument.documentId = 12;
+        otherDocument.decoderRevision = 1;
+        ++otherDocument.requestEpoch;
+        check(!renderResultIsCurrent(submitted, otherDocument),
+              "adopting another document rejects the old result");
+        RenderJobKey staleExact = submitted;
+        staleExact.quality = RenderQuality::Exact;
+        RenderJobKey newExact = staleExact;
+        ++newExact.requestEpoch;
+        check(!renderResultIsCurrent(staleExact, newExact),
+              "stale exact result is ineligible for cache and viewport");
+        check(sameRenderCacheIdentity(staleExact, newExact),
+              "an already-published identical render remains cacheable");
+
         const QString preset = dir.filePath("look.json");
         saveFileAtomically(preset, "original");
         saveFileAtomically(preset, "replacement");
