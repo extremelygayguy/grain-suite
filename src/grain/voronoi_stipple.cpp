@@ -4,12 +4,14 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <stdexcept>
 #include <vector>
 
 #include "core/color.h"
 #include "core/rng.h"
 #include "gpu/voronoi_gpu.h"
+#include "grain/voronoi_global.h"
 
 namespace grain {
 
@@ -85,7 +87,7 @@ voronoi::SolverParams VoronoiStipple::solverParams(bool draft,
     sp.spacing = std::max(3.0, p_.spacing * rs);
     sp.adaptive = p_.placement == VoronoiPlacement::Adaptive;
     sp.slots = sp.adaptive ? kMaxSlots : 1;
-    sp.iterations = effIterations_;
+    sp.iterations = draft ? effIterations_ : p_.iterations;
     sp.samples = p_.samples;
     sp.jitter = p_.jitter;
     sp.dotScale = p_.dotScale;
@@ -96,6 +98,121 @@ voronoi::SolverParams VoronoiStipple::solverParams(bool draft,
     sp.gamma = p_.gamma;
     sp.invertTone = p_.invertTone;
     return sp;
+}
+
+int VoronoiStipple::rasterMarginFor(int64_t /*imageWidth*/) const {
+    // Rasterisation reads colour at a covering site's position: a site
+    // covers a pixel only within radius + 0.5 <= maxR + 0.5, so this much
+    // context around a tile is enough.
+    return static_cast<int>(std::ceil(maxR_)) + 2;
+}
+
+GlobalSolveEstimate VoronoiStipple::estimateGlobalSolve(int64_t imageWidth,
+                                                        int64_t imageHeight,
+                                                        const GlobalSolveOptions& opt) const {
+    return voronoi::GlobalVoronoi::estimate(solverParams(), imageWidth, imageHeight, opt);
+}
+
+std::shared_ptr<const GlobalSolution> VoronoiStipple::solveGlobal(
+    const LumaSource& luma, int64_t imageWidth, int64_t imageHeight,
+    const GlobalSolveOptions& opt) const {
+    return voronoi::GlobalVoronoi::solve(solverParams(), imageWidth, imageHeight, luma, opt);
+}
+
+void VoronoiStipple::renderFromSolution(const RenderRegion& r, const GlobalSolution& gs,
+                                        float* out) const {
+    const auto& sol = dynamic_cast<const voronoi::GlobalVoronoi&>(gs);
+    const voronoi::SolverParams& sp = sol.params();
+    const int w = r.width, h = r.height;
+    const int m = r.lumaMargin;
+    const int stride = r.lumaStride;
+    const double s = sp.spacing;
+    const float maxR = sp.maxRadius;
+    const int64_t px0 = r.x0 - m, py0 = r.y0 - m; // colour-context window origin
+    const int pw = w + 2 * m, ph = h + 2 * m;
+    const int ring = static_cast<int>(std::ceil((maxR + 1.0) / s));
+
+    // Final dots near this tile, straight from the solved global state
+    // (never a re-solve), bucketed by position cell in the legacy order.
+    const int64_t pcxMin = static_cast<int64_t>(std::floor((static_cast<double>(r.x0) + 0.5) / s));
+    const int64_t pcxMax = static_cast<int64_t>(
+        std::floor((static_cast<double>(r.x0 + w - 1) + 0.5) / s));
+    const int64_t pcyMin = static_cast<int64_t>(std::floor((static_cast<double>(r.y0) + 0.5) / s));
+    const int64_t pcyMax = static_cast<int64_t>(
+        std::floor((static_cast<double>(r.y0 + h - 1) + 0.5) / s));
+    const std::vector<voronoi::Dot> dots =
+        sol.dotsInBuckets(pcxMin - ring, pcyMin - ring, pcxMax + ring, pcyMax + ring);
+    std::map<std::pair<int64_t, int64_t>, std::vector<int32_t>> buckets; // (y, x)
+    for (size_t i = 0; i < dots.size(); ++i)
+        buckets[{dots[i].bucketY, dots[i].bucketX}].push_back(static_cast<int32_t>(i));
+
+    // Rasterize: coverage with a 1px soft edge; nearest covering site
+    // wins the ink color in image mode.
+    const float* ctx = r.colorCtx;
+    std::vector<int32_t> rcand;
+    rcand.reserve(64);
+    int64_t curCX = INT64_MIN, curCY = INT64_MIN;
+    for (int y = 0; y < h; ++y) {
+        const double gy = static_cast<double>(r.y0 + y) + 0.5;
+        for (int x = 0; x < w; ++x) {
+            const double gx = static_cast<double>(r.x0 + x) + 0.5;
+            const int64_t pcx = static_cast<int64_t>(std::floor(gx / s));
+            const int64_t pcy = static_cast<int64_t>(std::floor(gy / s));
+            if (pcx != curCX || pcy != curCY) {
+                // All pixels of a spacing cell share one candidate list.
+                curCX = pcx;
+                curCY = pcy;
+                rcand.clear();
+                for (int64_t cy = pcy - ring; cy <= pcy + ring; ++cy)
+                    for (int64_t cx = pcx - ring; cx <= pcx + ring; ++cx) {
+                        auto it = buckets.find({cy, cx});
+                        if (it == buckets.end()) continue;
+                        rcand.insert(rcand.end(), it->second.begin(), it->second.end());
+                    }
+            }
+            float cov = 0.0f;
+            int32_t covSite = -1;
+            for (int32_t i : rcand) {
+                const voronoi::Dot& d = dots[static_cast<size_t>(i)];
+                const double dx = d.x - gx;
+                const double dy = d.y - gy;
+                const double d2 = dx * dx + dy * dy;
+                const double rr = d.radius + 0.5;
+                if (d2 >= rr * rr) continue; // coverage would be zero
+                const float c = static_cast<float>(
+                    std::clamp(rr - std::sqrt(d2), 0.0, 1.0));
+                if (c > cov) {
+                    cov = c;
+                    covSite = i;
+                }
+            }
+
+            const float* img =
+                ctx + ((static_cast<size_t>(y) + m) * stride +
+                       (static_cast<size_t>(x) + m)) * 3;
+            float ink[3] = {p_.ink[0], p_.ink[1], p_.ink[2]};
+            if (p_.inkMode == VoronoiInk::Image && covSite >= 0) {
+                // The dot inherits the image color under its site.
+                const int64_t sx = std::clamp<int64_t>(
+                    static_cast<int64_t>(std::floor(dots[static_cast<size_t>(covSite)].x)) - px0,
+                    0, pw - 1);
+                const int64_t sy = std::clamp<int64_t>(
+                    static_cast<int64_t>(std::floor(dots[static_cast<size_t>(covSite)].y)) - py0,
+                    0, ph - 1);
+                const float* sc = ctx + (static_cast<size_t>(sy) * stride +
+                                         static_cast<size_t>(sx)) * 3;
+                ink[0] = sc[0];
+                ink[1] = sc[1];
+                ink[2] = sc[2];
+            }
+            const size_t o = (static_cast<size_t>(y) * w + x) * 3;
+            for (int c = 0; c < 3; ++c) {
+                const float paper = p_.overpaint ? img[c] : p_.paper[c];
+                const float canvas = paper + (ink[c] - paper) * cov;
+                out[o + c] = canvas - img[c];
+            }
+        }
+    }
 }
 
 void VoronoiStipple::render(const RenderRegion& r, const float* lumaEnc,

@@ -178,6 +178,12 @@ double dotCapacity(double mass, const SolverParams& p) {
 
 } // namespace
 
+double densityOfLuma(float v, const SolverParams& p) {
+    double d = 1.0 - srgbToLinear(std::clamp(v, 0.0f, 1.0f));
+    if (p.invertTone) d = 1.0 - d;
+    return p.gamma == 1.0f ? d : std::pow(d, double(p.gamma));
+}
+
 SiteState initialSite(CellId c, const SolverParams& p) {
     const double s = p.spacing;
     const double jx = (u01(hashCoords(p.seed, c.x, c.y, 900)) - 0.5) * p.jitter;
@@ -403,10 +409,7 @@ public:
             static_cast<int64_t>(std::floor(gx)) - px0_, 0, pw_ - 1);
         const int64_t iy = std::clamp<int64_t>(
             static_cast<int64_t>(std::floor(gy)) - py0_, 0, ph_ - 1);
-        const float v = g_.lumaEnc[iy * g_.stride + ix];
-        double d = 1.0 - srgbToLinear(std::clamp(v, 0.0f, 1.0f));
-        if (p_.invertTone) d = 1.0 - d;
-        return p_.gamma == 1.0f ? d : std::pow(d, double(p_.gamma));
+        return densityOfLuma(g_.lumaEnc[iy * g_.stride + ix], p_);
     }
     bool cellExtrema(CellId c, float* mn, float* mx) const override {
         if (!hasCell(c)) return false;

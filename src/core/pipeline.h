@@ -28,6 +28,8 @@ struct PipelineOptions {
     uint64_t memoryBudgetBytes = 4ull << 30;
     // Scratch-disk budget for intermediate stores; 0 = unlimited.
     uint64_t scratchBudgetBytes = 0;
+    // Bounded-state knobs for global solves (Voronoi state pages and caches).
+    GlobalSolveOptions globalSolve;
     // Called after each band: (rowsDone, totalRows).
     std::function<void(int64_t, int64_t)> progress;
 };

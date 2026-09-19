@@ -6,6 +6,8 @@
 // any tiling of the image produces bit-identical output (no seams).
 #pragma once
 #include <cstdint>
+#include <memory>
+#include <stdexcept>
 
 namespace grain {
 
@@ -34,6 +36,35 @@ struct RenderRegion {
     // (voronoi spacing, dot radii) multiply them by this on drafts so a
     // decimated draft depicts the same structure the exact render will.
     float renderScale = 1.0f;
+};
+
+// Whole-image luma access for models that solve globally. Coordinates are
+// image pixels; anything outside the image reads the nearest edge pixel
+// (clamping happens only at true image edges). Not required to be
+// thread-safe: a global solve runs on one thread before tile workers start.
+class LumaSource {
+public:
+    virtual ~LumaSource() = default;
+    virtual float luma(int64_t x, int64_t y) const = 0;
+    virtual void lumaRow(int64_t y, int64_t x0, int n, float* out) const {
+        for (int i = 0; i < n; ++i) out[i] = luma(x0 + i, y);
+    }
+};
+
+// Bounded-state knobs for a global solve (see voronoi_state_store.h).
+struct GlobalSolveOptions {
+    int pageEdge = 16;                         // cells per state page side
+    uint64_t cacheBytesPerPlane = 32ull << 20; // resident cache per plane
+    int threads = 0;                           // sweep workers; 0 = hardware
+};
+struct GlobalSolveEstimate {
+    uint64_t scratchBytes = 0;  // scratch disk for the solved state
+    uint64_t residentBytes = 0; // bounded resident memory while solving
+};
+// Opaque solved state a model rasterises tiles from.
+class GlobalSolution {
+public:
+    virtual ~GlobalSolution() = default;
 };
 
 class GrainModel {
@@ -66,6 +97,31 @@ public:
     // monochrome grain replicate across the three channels.
     virtual void render(const RenderRegion& r, const float* lumaEnc,
                         float* out) const = 0;
+
+    // ---- Exact global execution (optional) --------------------------------
+    // Models with an iterative whole-image state (Voronoi stipple) solve it
+    // once per (context image, dimensions) and then rasterise any tile from
+    // the solved state, so output is independent of tile shape and order.
+    // The render-plan executor uses these instead of render(); render()
+    // remains the region-local path (GUI crop, plate, draft).
+    virtual bool hasGlobalSolve() const { return false; }
+    // Context padding the rasteriser needs around a tile (colour context
+    // only; the solve itself reads the whole image through LumaSource).
+    virtual int rasterMarginFor(int64_t imageWidth) const { return lumaMarginFor(imageWidth); }
+    virtual GlobalSolveEstimate estimateGlobalSolve(int64_t /*imageWidth*/,
+                                                    int64_t /*imageHeight*/,
+                                                    const GlobalSolveOptions&) const {
+        return {};
+    }
+    virtual std::shared_ptr<const GlobalSolution> solveGlobal(
+        const LumaSource&, int64_t /*imageWidth*/, int64_t /*imageHeight*/,
+        const GlobalSolveOptions&) const {
+        throw std::logic_error("model has no global solve");
+    }
+    virtual void renderFromSolution(const RenderRegion&, const GlobalSolution&,
+                                    float* /*out*/) const {
+        throw std::logic_error("model has no global solve");
+    }
 };
 
 } // namespace grain

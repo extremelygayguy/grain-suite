@@ -71,6 +71,10 @@ struct SolverParams {
     bool invertTone = false;
 };
 
+// Tone density of an encoded-luma sample: the one expression shared by the
+// region-local adapter and the global solve.
+double densityOfLuma(float encodedLuma, const SolverParams& p);
+
 // Hash stream id of Monte-Carlo sample k of (stream, slot).
 inline uint64_t sampleStreamId(uint64_t stream, int slot, int k) {
     return (stream * kMaxSlots + static_cast<uint64_t>(slot)) * 1024 +

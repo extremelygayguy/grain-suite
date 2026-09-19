@@ -204,6 +204,7 @@ StateStoreEstimate estimateStateStoreBytes(const CellDomain& d, int pageEdge,
 VoronoiStateStore::VoronoiStateStore(const CellDomain& domain, int slots,
                                      const StateStoreConfig& cfg)
     : domain_(domain), slots_(slots), cfg_(cfg), currentView_(*this) {
+    epoch_.store(nextEpoch());
     if (slots_ < 1 || slots_ > kMaxSlots)
         throw std::invalid_argument("VoronoiStateStore: slots must be 1..kMaxSlots");
     cellCount_ = domain_.cellCount(); // validates the domain
@@ -243,6 +244,7 @@ void VoronoiStateStore::fillInitial(const SolverParams& p) {
         for (int sl = 0; sl < kMaxSlots; ++sl) putSlot(rec, sl, cs.slot[sl]);
         currentPlane().write(c, rec);
     });
+    epoch_.store(nextEpoch(), std::memory_order_release);
 }
 
 void VoronoiStateStore::writeNext(CellId c, const CellState& state) {
@@ -263,26 +265,53 @@ void VoronoiStateStore::swapGenerations() {
             std::to_string(nextWrites_.load()) + " of " + std::to_string(cellCount_) +
             " cells)");
     cur_ = 1 - cur_;
+    epoch_.store(nextEpoch(), std::memory_order_release);
     nextWrites_.store(0);
+}
+
+uint64_t VoronoiStateStore::nextEpoch() {
+    static std::atomic<uint64_t> counter{0};
+    return counter.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+CellState VoronoiStateStore::currentCell(CellId c) const {
+    struct Entry {
+        const VoronoiStateStore* owner = nullptr;
+        uint64_t epoch = 0;
+        CellId cell;
+        CellState state;
+    };
+    thread_local Entry table[4096];
+    const uint64_t h = (static_cast<uint64_t>(c.x) * 0x9E3779B97F4A7C15ull) ^
+                       (static_cast<uint64_t>(c.y) * 0xC2B2AE3D27D4EB4Full);
+    Entry& e = table[(h >> 32) & 4095];
+    const uint64_t epoch = epoch_.load(std::memory_order_acquire);
+    if (e.owner == this && e.epoch == epoch && e.cell == c) return e.state;
+    uint8_t rec[kStateRecordBytes];
+    currentPlane().read(c, rec); // throws for cells outside the domain
+    CellState cs;
+    for (int sl = 0; sl < kMaxSlots; ++sl) cs.slot[sl] = getSlot(rec, sl);
+    e.owner = this;
+    e.epoch = epoch;
+    e.cell = c;
+    e.state = cs;
+    return cs;
 }
 
 SiteState VoronoiStateStore::CurrentView::site(CellId c, int slot) const {
     if (slot < 0 || slot >= store_.slots_)
         throw std::out_of_range("site: slot out of range");
-    uint8_t rec[kStateRecordBytes];
-    store_.currentPlane().read(c, rec);
-    return getSlot(rec, slot);
+    return store_.currentCell(c).slot[slot];
 }
 
 bool VoronoiStateStore::CurrentView::activeBounds(CellId c, double* mnx, double* mny,
                                                   double* mxx, double* mxy) const {
-    uint8_t rec[kStateRecordBytes];
-    store_.currentPlane().read(c, rec);
+    const CellState cell = store_.currentCell(c);
     // Same fold, in the same order, as the legacy per-pass bounding boxes.
     bool any = false;
     double minX = 0.0, minY = 0.0, maxX = 0.0, maxY = 0.0;
     for (int sl = 0; sl < store_.slots_; ++sl) {
-        const SiteState s = getSlot(rec, sl);
+        const SiteState s = cell.slot[sl];
         if (!s.active) continue;
         if (!any) {
             minX = maxX = s.x;

@@ -14,6 +14,7 @@
 #include <cassert>
 
 #include "core/render_budget.h"
+#include "grain/voronoi_global.h"
 #include "core/working_pixels.h"
 
 namespace grain {
@@ -46,6 +47,9 @@ struct StageBandContext {
     std::vector<int> slotOfLayer; // parallel to the stage stack's layers
     const float* paddedLuma[2] = {nullptr, nullptr};
     const float* paddedColor[2] = {nullptr, nullptr};
+    // Parallel to slotOfLayer: solved global state for models that rasterise
+    // from one (Voronoi); null for every other layer.
+    std::vector<const GlobalSolution*> globalOfLayer;
 };
 
 // Applies the grain stack to one band of encoded working-space pixels.
@@ -116,9 +120,20 @@ void processBand(float* band, int64_t width, int bandH, int channels,
                     // composite is never used as a model's image context.
                     const int slot = stageCtx->slotOfLayer[layerIdx];
                     const float* plane = stageCtx->paddedLuma[slot];
-                    assert(margin >= layer.model->lumaMarginFor(imgW) &&
+                    const GlobalSolution* solved = stageCtx->globalOfLayer[layerIdx];
+                    assert(margin >= (solved ? layer.model->rasterMarginFor(imgW)
+                                             : layer.model->lumaMarginFor(imgW)) &&
                            "supplied context margin below the model's declared support");
-                    if (margin > 0 && layer.model->lumaMarginFor(imgW) > 0) {
+                    if (solved) {
+                        // Rasterise this tile from the globally solved state;
+                        // no per-tile solve, nothing depends on the tile origin.
+                        region.lumaMargin = margin;
+                        region.lumaStride = paddedStride;
+                        lumaPtr = plane + x0; // unused by renderFromSolution
+                        const float* color = stageCtx->paddedColor[slot];
+                        if (color) region.colorCtx = color + x0 * 3;
+                        layer.model->renderFromSolution(region, *solved, grainBuf.data());
+                    } else if (margin > 0 && layer.model->lumaMarginFor(imgW) > 0) {
                         region.lumaMargin = margin;
                         region.lumaStride = paddedStride;
                         lumaPtr = plane + x0;
@@ -162,7 +177,8 @@ void processBand(float* band, int64_t width, int bandH, int channels,
                     }
                     lumaPtr = lumaBuf.data();
                 }
-                layer.model->render(region, lumaPtr, grainBuf.data());
+                if (!(stageCtx && stageCtx->globalOfLayer[layerIdx]))
+                    layer.model->render(region, lumaPtr, grainBuf.data());
 
                 // Per-layer grain response: tone weight ramps between the
                 // shadows and highlights settings; channel gains rebalance
@@ -394,6 +410,7 @@ struct StageAnalysis {
     bool useSlot[2] = {false, false};
     bool colorSlot[2] = {false, false};
     std::vector<const GrainModel*> models;
+    std::vector<const GrainModel*> globalModels; // rasterise from a global solve
     std::string widestType;
 };
 
@@ -406,7 +423,12 @@ StageAnalysis analyseStage(const RenderStage& stage, const GrainStack& stack,
         const GrainLayer& layer = stack.layers[static_cast<size_t>(pl.layerIndex)];
         if (!layer.model) continue;
         a.models.push_back(layer.model.get());
-        const int m = layer.model->lumaMarginFor(width);
+        const bool global = layer.model->hasGlobalSolve();
+        if (global) a.globalModels.push_back(layer.model.get());
+        // A global-solve model only needs colour context around each tile;
+        // the solve itself reads the whole image through LumaSource.
+        const int m = global ? layer.model->rasterMarginFor(width)
+                             : layer.model->lumaMarginFor(width);
         if (m < 0)
             throw std::invalid_argument("layer '" + layer.type +
                                         "' declares a negative context margin (" +
@@ -495,7 +517,7 @@ struct StageConfig {
 // with its full context cannot fit.
 StageConfig chooseStageConfig(const StageAnalysis& a, int64_t width, int ch,
                               const PipelineOptions& opt, int scratchStores,
-                              size_t stageIndex) {
+                              size_t stageIndex, uint64_t extraFixedBytes) {
     StageConfig c;
     c.tile = std::min(std::max(2 * a.margin, std::max(kMinTile, opt.tileSize)), kMaxTile);
     c.threads = resolveThreads(opt.threads);
@@ -510,6 +532,7 @@ StageConfig chooseStageConfig(const StageAnalysis& a, int64_t width, int ch,
         shape.lumaSlots = (a.useSlot[0] ? 1 : 0) + (a.useSlot[1] ? 1 : 0);
         shape.colorSlots = (a.colorSlot[0] ? 1 : 0) + (a.colorSlot[1] ? 1 : 0);
         shape.scratchStores = scratchStores;
+        shape.extraFixedBytes = extraFixedBytes;
         for (const GrainModel* m : a.models)
             shape.modelWorkspacePerWorker = std::max(
                 shape.modelWorkspacePerWorker, m->workspaceBytes(c.tile, c.tile));
@@ -537,18 +560,32 @@ RenderPreflight preflightRenderPlan(const RenderPlan& plan, const GrainStack& st
                                     int64_t width, int64_t height, int channels,
                                     const PipelineOptions& opt) {
     RenderPreflight pf;
+    uint64_t maxGlobalScratch = 0;
     const size_t S = plan.stages.size();
     for (size_t si = 0; si < S; ++si) {
         const RenderStage& stage = plan.stages[si];
         const StageAnalysis a =
             analyseStage(stage, stack, width, stage.runningCompositeId == kPostBaseSourceId);
         const int scratchStores = 1 + (si > 0 ? 1 : 0) + (si + 1 < S ? 1 : 0);
-        const StageConfig c = chooseStageConfig(a, width, channels, opt, scratchStores, si);
+        // Global solves (Voronoi) hold bounded resident state and scratch
+        // disk while their stage runs; the requested iteration count is
+        // never reduced to fit -- an over-budget solve is refused here.
+        uint64_t globalResident = 0, globalScratch = 0;
+        for (const GrainModel* gm : a.globalModels) {
+            const GlobalSolveEstimate e =
+                gm->estimateGlobalSolve(width, height, opt.globalSolve);
+            globalResident = budgetAdd(globalResident, e.residentBytes);
+            globalScratch = budgetAdd(globalScratch, e.scratchBytes);
+        }
+        maxGlobalScratch = std::max(maxGlobalScratch, globalScratch);
+        const StageConfig c =
+            chooseStageConfig(a, width, channels, opt, scratchStores, si, globalResident);
         pf.stages.push_back({c.tile, c.threads, a.margin, c.bytes});
         pf.peakWorkingBytes = std::max(pf.peakWorkingBytes, c.bytes);
     }
     const uint64_t one = scratchStoreBytes(width, height, channels);
-    pf.scratchBytes = budgetMul(one, 1 + std::min<uint64_t>(2, S > 0 ? S - 1 : 0));
+    pf.scratchBytes = budgetAdd(
+        budgetMul(one, 1 + std::min<uint64_t>(2, S > 0 ? S - 1 : 0)), maxGlobalScratch);
     if (opt.scratchBudgetBytes != 0 && pf.scratchBytes > opt.scratchBudgetBytes)
         throw std::runtime_error("render needs " + std::to_string(pf.scratchBytes) +
                                  " bytes of scratch disk, over the " +
@@ -595,6 +632,22 @@ void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
         const int margin = pf.stages[si].margin;
         const int tile = pf.stages[si].tile;
         const int threads = pf.stages[si].threads;
+
+        // Solve every global-solve layer once, over its whole context image
+        // (original or stage input), before any tile is rendered. The solved
+        // state stays alive for the stage; tiles only rasterise from it.
+        std::vector<std::shared_ptr<const GlobalSolution>> solutions;
+        ctx.globalOfLayer.assign(stage.layers.size(), nullptr);
+        for (size_t li = 0; li < stage.layers.size(); ++li) {
+            const GrainLayer& layer = stageStack.layers[li];
+            if (!layer.model || !layer.model->hasGlobalSolve()) continue;
+            const RasterStore& ctxStore = ctx.slotOfLayer[li] == 0 ? source : input;
+            const voronoi::RasterStoreLuma luma(ctxStore);
+            GlobalSolveOptions gopt = opt.globalSolve;
+            gopt.threads = threads;
+            solutions.push_back(layer.model->solveGlobal(luma, W, H, gopt));
+            ctx.globalOfLayer[li] = solutions.back().get();
+        }
 
         std::unique_ptr<RasterStore> output;
         if (!last) output = makeScratchStore(W, H, ch);

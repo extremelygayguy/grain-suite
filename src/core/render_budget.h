@@ -35,6 +35,7 @@ struct StageBudgetShape {
     int colorSlots = 0;       // of those, planes that also carry RGB
     int scratchStores = 2;    // stores with a resident page cache
     uint64_t modelWorkspacePerWorker = 0;
+    uint64_t extraFixedBytes = 0; // e.g. resident state of a global solve
 };
 
 // Peak working memory of one stage: band buffer, padded context planes, the
@@ -56,7 +57,7 @@ inline uint64_t estimateStageWorkingBytes(const StageBudgetShape& s) {
     total = budgetAdd(total, budgetMul(perWorker, static_cast<uint64_t>(s.workers)));
     total = budgetAdd(total, budgetMul(kScratchStoreCacheBytes,
                                         static_cast<uint64_t>(s.scratchStores)));
-    return total;
+    return budgetAdd(total, s.extraFixedBytes);
 }
 
 // Bytes of one Float32 scratch store of the given shape.

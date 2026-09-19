@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <array>
 #include <atomic>
 #include <limits>
 #include <map>
@@ -33,6 +34,7 @@
 #include "grain/clarity.h"
 #include "grain/halation.h"
 #include "grain/high_pass.h"
+#include "grain/voronoi_global.h"
 #include "grain/voronoi_solver.h"
 #include "grain/voronoi_state_store.h"
 #include "grain/voronoi_stipple.h"
@@ -1484,6 +1486,441 @@ void testVoronoiStateStore() {
     }
 }
 
+// ---- Voronoi global solve + tile rasterisation ------------------------------
+
+namespace vg {
+
+float lumaFn(int64_t x, int64_t y) {
+    if (x >= 232) return 1.0f; // pure paper on the right
+    const float dx = static_cast<float>(x - 210), dy = static_cast<float>(y - 165);
+    return 0.15f + 0.85f * (1.0f - std::exp(-(dx * dx + dy * dy) / 1800.0f));
+}
+float colorFn(int64_t x, int64_t y, int c) {
+    return 0.1f + 0.8f * (0.5f + 0.5f * std::sin(0.05f * static_cast<float>(x) +
+                                                 0.9f * static_cast<float>(c) +
+                                                 0.03f * static_cast<float>(y)));
+}
+constexpr int64_t kW = 480, kH = 360;
+
+// Context image: a single luma channel so density luma is bit-identical to
+// the legacy test's directly supplied plane.
+std::unique_ptr<RasterStore> makeImage() {
+    auto img = std::make_unique<RasterStore>(kW, kH, 1, SampleFormat::Float32,
+                                             std::make_unique<FakeMemoryBackend>(), 16,
+                                             1u << 20);
+    std::vector<float> row(static_cast<size_t>(kW));
+    for (int64_t y = 0; y < kH; ++y) {
+        for (int64_t x = 0; x < kW; ++x) row[static_cast<size_t>(x)] = lumaFn(x, y);
+        img->writeRows(1, row.data());
+    }
+    return img;
+}
+
+std::vector<float> colorWindow(int64_t x0, int64_t y0, int w, int h, int m) {
+    const int pw = w + 2 * m, ph = h + 2 * m;
+    std::vector<float> v(static_cast<size_t>(pw) * ph * 3);
+    for (int y = 0; y < ph; ++y)
+        for (int x = 0; x < pw; ++x)
+            for (int c = 0; c < 3; ++c)
+                v[(static_cast<size_t>(y) * pw + x) * 3 + c] = colorFn(x0 - m + x, y0 - m + y, c);
+    return v;
+}
+
+// Renders (x0,y0,w,h) from a solved state; the colour window is built per call.
+std::vector<float> rasterTile(const VoronoiStipple& model, const GlobalSolution& sol,
+                              int64_t x0, int64_t y0, int w, int h) {
+    const int m = model.rasterMarginFor(kW);
+    std::vector<float> ctx = colorWindow(x0, y0, w, h, m);
+    RenderRegion r{x0, y0, w, h, kW, kH};
+    r.lumaMargin = m;
+    r.lumaStride = w + 2 * m;
+    r.colorCtx = ctx.data();
+    std::vector<float> out(static_cast<size_t>(w) * h * 3);
+    model.renderFromSolution(r, sol, out.data());
+    return out;
+}
+
+// Legacy region-local render of the same region (the untouched reference).
+std::vector<float> legacyRegion(const VoronoiStipple& model, int64_t x0, int64_t y0, int w,
+                                int h) {
+    const int m = model.lumaMarginFor(kW);
+    const int pw = w + 2 * m, ph = h + 2 * m;
+    std::vector<float> luma(static_cast<size_t>(pw) * ph);
+    for (int y = 0; y < ph; ++y)
+        for (int x = 0; x < pw; ++x)
+            luma[static_cast<size_t>(y) * pw + x] = lumaFn(x0 - m + x, y0 - m + y);
+    std::vector<float> ctx = colorWindow(x0, y0, w, h, m);
+    RenderRegion r{x0, y0, w, h, kW, kH};
+    r.lumaMargin = m;
+    r.lumaStride = pw;
+    r.colorCtx = ctx.data();
+    std::vector<float> out(static_cast<size_t>(w) * h * 3);
+    model.render(r, luma.data(), out.data());
+    return out;
+}
+
+bool sameFloats(const std::vector<float>& a, const std::vector<float>& b) {
+    return a.size() == b.size() &&
+           std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+}
+
+// Copies a tile's rows into the big region buffer.
+void paste(std::vector<float>& big, int bw, const std::vector<float>& tile, int tw, int th,
+           int ox, int oy) {
+    for (int y = 0; y < th; ++y)
+        std::memcpy(&big[(static_cast<size_t>(oy + y) * bw + ox) * 3],
+                    &tile[static_cast<size_t>(y) * tw * 3], sizeof(float) * tw * 3);
+}
+
+// Luma clamped to a small window: what a per-tile independent solve would see.
+class WindowedLuma final : public LumaSource {
+public:
+    WindowedLuma(const LumaSource& base, int64_t x0, int64_t y0, int64_t x1, int64_t y1)
+        : base_(base), x0_(x0), y0_(y0), x1_(x1), y1_(y1) {}
+    float luma(int64_t x, int64_t y) const override {
+        return base_.luma(std::clamp(x, x0_, x1_), std::clamp(y, y0_, y1_));
+    }
+
+private:
+    const LumaSource& base_;
+    int64_t x0_, y0_, x1_, y1_;
+};
+
+} // namespace vg
+
+void testVoronoiGlobalSolve() {
+    // Padding bound arithmetic (n, s, R) -> H.
+    CHECK(voronoi::paddingBound(16.0, 4.0, 8) == 1864);
+    CHECK(voronoi::paddingBound(64.0, 64.0, 12) == 12971);
+
+    // Requested iterations run in full (the legacy margin-cap reduction, 12
+    // -> 9 at spacing 64, is gone from exact execution).
+    {
+        VoronoiStippleParams vp;
+        vp.spacing = 64.0f;
+        vp.iterations = 12;
+        VoronoiStipple model(vp);
+        CHECK(model.solverParams().iterations == 12);
+        // Its state needs real scratch; a tiny budget must be refusable from
+        // the estimate alone (no solve, no allocation).
+        const GlobalSolveEstimate e = model.estimateGlobalSolve(40000, 40000, GlobalSolveOptions{});
+        CHECK(e.scratchBytes > 0);
+        CHECK(e.residentBytes < (1ull << 30)); // bounded regardless of image size
+    }
+
+    struct Case {
+        const char* name;
+        VoronoiPlacement placement;
+        int iterations;
+        bool invert;
+        float gamma;
+        VoronoiInk ink;
+        bool overpaint;
+    };
+    const Case cases[] = {
+        {"relax it0", VoronoiPlacement::Relax, 0, false, 1.0f, VoronoiInk::Fixed, false},
+        {"relax it1", VoronoiPlacement::Relax, 1, false, 1.0f, VoronoiInk::Fixed, false},
+        {"relax it3", VoronoiPlacement::Relax, 3, false, 1.0f, VoronoiInk::Fixed, false},
+        {"relax it2 invert gamma", VoronoiPlacement::Relax, 2, true, 1.7f, VoronoiInk::Fixed, false},
+        {"adaptive it0", VoronoiPlacement::Adaptive, 0, false, 1.0f, VoronoiInk::Fixed, false},
+        {"adaptive it1", VoronoiPlacement::Adaptive, 1, false, 1.0f, VoronoiInk::Fixed, false},
+        {"adaptive it3 image ink", VoronoiPlacement::Adaptive, 3, false, 1.0f, VoronoiInk::Image, false},
+        {"adaptive it2 overpaint", VoronoiPlacement::Adaptive, 2, false, 1.0f, VoronoiInk::Fixed, true},
+    };
+    std::unique_ptr<RasterStore> image = vg::makeImage();
+    const voronoi::RasterStoreLuma luma(*image);
+    for (const Case& cs : cases) {
+        VoronoiStippleParams vp;
+        vp.spacing = 8.0f;
+        vp.samples = 16;
+        vp.seed = 91;
+        vp.placement = cs.placement;
+        vp.iterations = cs.iterations;
+        vp.invertTone = cs.invert;
+        vp.gamma = cs.gamma;
+        vp.inkMode = cs.ink;
+        vp.overpaint = cs.overpaint;
+        VoronoiStipple model(vp);
+        CHECK(model.solverParams().iterations == cs.iterations);
+
+        // Small pages and a cache far below the state size (16 of ~300 pages)
+        // force constant eviction and page-boundary crossings.
+        GlobalSolveOptions tiny;
+        tiny.pageEdge = 8;
+        tiny.cacheBytesPerPlane = 16 * 8 * 8 * voronoi::kStateRecordBytes;
+        std::shared_ptr<const GlobalSolution> sol = model.solveGlobal(luma, vg::kW, vg::kH, tiny);
+        const auto& gv = dynamic_cast<const voronoi::GlobalVoronoi&>(*sol);
+        CHECK(gv.iterationsRun() == cs.iterations); // never reduced
+
+        // Parity with the untouched legacy renderer, bit for bit.
+        const int64_t X0 = 200, Y0 = 150;
+        const int W = 40, H = 36;
+        const std::vector<float> legacy = vg::legacyRegion(model, X0, Y0, W, H);
+        const std::vector<float> whole = vg::rasterTile(model, *sol, X0, Y0, W, H);
+        const bool parity = vg::sameFloats(legacy, whole);
+        if (!parity) std::printf("  voronoi global parity mismatch: %s\n", cs.name);
+        CHECK(parity);
+        bool inked = false;
+        for (float v : legacy) inked = inked || v != 0.0f;
+        CHECK(inked);
+
+        // Tile invariance: different tile shapes (the region's tiles are
+        // independent of its origin), and reverse visiting order.
+        for (int tw : {16, 13}) {
+            for (int th : {16, 11}) {
+                for (bool reverse : {false, true}) {
+                    std::vector<float> stitched(static_cast<size_t>(W) * H * 3, -1.0f);
+                    std::vector<std::array<int, 2>> origins;
+                    for (int oy = 0; oy < H; oy += th)
+                        for (int ox = 0; ox < W; ox += tw) origins.push_back({ox, oy});
+                    if (reverse) std::reverse(origins.begin(), origins.end());
+                    for (const auto& o : origins) {
+                        const int w = std::min(tw, W - o[0]), h = std::min(th, H - o[1]);
+                        vg::paste(stitched, W, vg::rasterTile(model, *sol, X0 + o[0], Y0 + o[1], w, h),
+                                  w, h, o[0], o[1]);
+                    }
+                    const bool same = vg::sameFloats(stitched, whole);
+                    if (!same) std::printf("  tile mismatch %s tile %dx%d rev=%d\n", cs.name, tw, th, reverse);
+                    CHECK(same);
+                }
+            }
+        }
+
+        // A fresh solve with default (large) caches gives the same state.
+        if (&cs == &cases[0] || &cs == &cases[std::size(cases) - 1]) {
+            std::shared_ptr<const GlobalSolution> sol2 =
+                model.solveGlobal(luma, vg::kW, vg::kH, GlobalSolveOptions{});
+            CHECK(vg::sameFloats(vg::rasterTile(model, *sol2, X0, Y0, W, H), whole));
+        }
+    }
+
+    // Negative control: solving independently per tile (each tile only sees
+    // its own neighbourhood, the legacy locality bug) must NOT reproduce the
+    // global result -- proving the invariance checks above have teeth.
+    {
+        VoronoiStippleParams vp;
+        vp.spacing = 8.0f;
+        vp.samples = 16;
+        vp.seed = 91;
+        vp.placement = VoronoiPlacement::Adaptive;
+        vp.iterations = 3;
+        VoronoiStipple model(vp);
+        auto global = model.solveGlobal(luma, vg::kW, vg::kH, GlobalSolveOptions{});
+        const std::vector<float> ref = vg::rasterTile(model, *global, 200, 150, 40, 36);
+        const vg::WindowedLuma clipped(luma, 200 - 6, 150 - 6, 200 + 40 + 6, 150 + 36 + 6);
+        auto local = model.solveGlobal(clipped, vg::kW, vg::kH, GlobalSolveOptions{});
+        CHECK(!vg::sameFloats(vg::rasterTile(model, *local, 200, 150, 40, 36), ref));
+    }
+}
+
+// ---- Voronoi through the render-plan executor ----------------------------------
+
+// Global-solve mock: records what image its solve was given and how often
+// the executor solves versus rasterises. render() must never be called.
+class GlobalProbe final : public GrainModel {
+public:
+    struct Solved final : GlobalSolution {};
+    int lumaMarginFor(int64_t) const override { return 500; } // legacy, unused here
+    int rasterMarginFor(int64_t) const override { return 3; }
+    bool wantsColorContext() const override { return true; }
+    bool hasGlobalSolve() const override { return true; }
+    GlobalSolveEstimate estimateGlobalSolve(int64_t, int64_t,
+                                            const GlobalSolveOptions&) const override {
+        return {1024, 1024};
+    }
+    std::shared_ptr<const GlobalSolution> solveGlobal(const LumaSource& luma, int64_t, int64_t,
+                                                      const GlobalSolveOptions&) const override {
+        seenLuma.store(luma.luma(100, 80));
+        solves.fetch_add(1);
+        return std::make_shared<Solved>();
+    }
+    void renderFromSolution(const RenderRegion& r, const GlobalSolution&,
+                            float* out) const override {
+        rasters.fetch_add(1);
+        for (int i = 0; i < r.width * r.height * 3; ++i) out[i] = 0.0f;
+    }
+    void render(const RenderRegion&, const float*, float*) const override {
+        legacyCalls.fetch_add(1);
+    }
+    mutable std::atomic<float> seenLuma{-1.0f};
+    mutable std::atomic<int> solves{0}, rasters{0}, legacyCalls{0};
+};
+
+// Two-dimensional test image (dark blob, pure paper on the right) so context
+// really varies along both axes; the gradient MemReader varies along x only,
+// which cannot expose a vertical locality bug.
+float patternAt(int64_t x, int64_t y) {
+    if (x >= 150) return 1.0f;
+    const float dx = static_cast<float>(x - 60), dy = static_cast<float>(y - 70);
+    return 0.15f + 0.85f * (1.0f - std::exp(-(dx * dx + dy * dy) / 1800.0f));
+}
+
+class PatternReader final : public ImageReader {
+public:
+    PatternReader(int64_t w, int64_t h) {
+        info_.width = w;
+        info_.height = h;
+        info_.channels = 3;
+        info_.bitDepth = 16;
+    }
+    const ImageInfo& info() const override { return info_; }
+    void readRows(int count, float* dst) override {
+        for (int r = 0; r < count; ++r, ++row_)
+            for (int64_t x = 0; x < info_.width; ++x)
+                for (int c = 0; c < 3; ++c)
+                    dst[(static_cast<size_t>(r) * info_.width + x) * 3 + c] = patternAt(x, row_);
+    }
+
+private:
+    ImageInfo info_;
+    int64_t row_ = 0;
+};
+
+std::vector<float> runStackOpt(const GrainStack& stack, int tile, int threads,
+                               const PipelineOptions* base = nullptr, bool pattern = false) {
+    PatternReader patternReader(200, 160);
+    MemReader gradientReader(200, 160, 3);
+    ImageReader& reader = pattern ? static_cast<ImageReader&>(patternReader)
+                                  : static_cast<ImageReader&>(gradientReader);
+    MemWriter writer;
+    writer.rowVals = 200 * 3;
+    ColorManager cm({}, 3);
+    PipelineOptions opt = base ? *base : PipelineOptions{};
+    opt.tileSize = tile;
+    opt.threads = threads;
+    applyGrain(reader, writer, stack, cm, opt);
+    return writer.data;
+}
+
+void testVoronoiPipelineExecution() {
+    // Original vs composite context is preserved for global-solve layers, the
+    // solve runs once per layer (not per band/tile), and the legacy
+    // region-local render() is never used by the executor.
+    {
+        auto a = std::make_shared<ProbeModel>(0.1f);
+        auto gComposite = std::make_shared<GlobalProbe>();
+        auto gOriginal = std::make_shared<GlobalProbe>();
+        GrainStack st;
+        st.layers.push_back(probeLayer(a, false));
+        GrainLayer lc;
+        lc.type = "globalProbe";
+        lc.model = gComposite;
+        lc.fromComposite = true;
+        st.layers.push_back(lc);
+        GrainLayer lo;
+        lo.type = "globalProbe";
+        lo.model = gOriginal;
+        lo.fromComposite = false;
+        st.layers.push_back(lo);
+        runStackOpt(st, 64, 2);
+        CHECK(gComposite->solves.load() == 1);
+        CHECK(gOriginal->solves.load() == 1);
+        CHECK(gComposite->rasters.load() > 1); // several bands/tiles, one solve
+        CHECK(gOriginal->rasters.load() > 1);
+        CHECK(gComposite->legacyCalls.load() == 0 && gOriginal->legacyCalls.load() == 0);
+        const float src = 100.0f / 199.0f;
+        CHECK(std::abs(gOriginal->seenLuma.load() - src) < 1e-4f);
+        CHECK(std::abs(gComposite->seenLuma.load() - std::min(1.0f, src + 0.1f)) < 2e-5f);
+    }
+
+    // Real Voronoi: identical output for different tile sizes and worker
+    // counts, both placements.
+    for (VoronoiPlacement placement : {VoronoiPlacement::Relax, VoronoiPlacement::Adaptive}) {
+        VoronoiStippleParams vp;
+        vp.spacing = 8.0f;
+        vp.samples = 16;
+        vp.iterations = 2;
+        vp.seed = 5;
+        vp.placement = placement;
+        GrainStack st;
+        GrainLayer l;
+        l.type = "voronoiStipple";
+        l.model = std::make_shared<VoronoiStipple>(vp);
+        l.blendMode = BlendMode::Add;
+        st.layers.push_back(l);
+        const std::vector<float> ref = runStackOpt(st, 64, 1, nullptr, true);
+        CHECK(runStackOpt(st, 127, 2, nullptr, true) == ref);
+        CHECK(runStackOpt(st, 512, 2, nullptr, true) == ref);
+        // A tiny state cache forces eviction without changing a single sample.
+        PipelineOptions tiny;
+        tiny.globalSolve.pageEdge = 8;
+        tiny.globalSolve.cacheBytesPerPlane = 16 * 8 * 8 * voronoi::kStateRecordBytes;
+        CHECK(runStackOpt(st, 127, 2, &tiny, true) == ref);
+        PatternReader clean(200, 160);
+        std::vector<float> orig(static_cast<size_t>(200) * 160 * 3);
+        clean.readRows(160, orig.data());
+        CHECK(ref != orig); // dots were actually drawn
+    }
+
+    // The exact export agrees with the region-local renderer over a whole
+    // image, where the latter's window covers the full light cone.
+    {
+        VoronoiStippleParams vp;
+        vp.spacing = 8.0f;
+        vp.samples = 16;
+        vp.iterations = 2;
+        vp.seed = 5;
+        vp.placement = VoronoiPlacement::Adaptive;
+        GrainStack stack;
+        GrainLayer l;
+        l.type = "voronoiStipple";
+        l.model = std::make_shared<VoronoiStipple>(vp);
+        l.blendMode = BlendMode::Add;
+        stack.layers.push_back(l);
+        const std::vector<float> full = runStackOpt(stack, 64, 2, nullptr, true);
+        const int64_t x0 = 0, y0 = 0;
+        const int w = 200, h = 160;
+        const int grow = stackTotalGrow(stack, 200);
+        const int bw = w + 2 * grow, bh = h + 2 * grow;
+        std::vector<float> big(static_cast<size_t>(bw) * bh * 3);
+        for (int y = 0; y < bh; ++y)
+            for (int x = 0; x < bw; ++x) {
+                const int64_t gx = std::clamp<int64_t>(x0 - grow + x, 0, 199);
+                const int64_t gy = std::clamp<int64_t>(y0 - grow + y, 0, 159);
+                for (int c = 0; c < 3; ++c)
+                    big[(static_cast<size_t>(y) * bw + x) * 3 + c] = patternAt(gx, gy);
+            }
+        RenderRegion core{x0, y0, w, h, 200, 160};
+        renderStackOnCrop(big.data(), core, 3, stack, 64, 2);
+        bool equal = true;
+        for (int y = 0; y < h && equal; ++y)
+            for (int x = 0; x < w * 3; ++x)
+                if (big[(static_cast<size_t>(grow + y) * bw + grow) * 3 + x] !=
+                    full[(static_cast<size_t>(y0 + y) * 200 + x0) * 3 + x]) {
+                    equal = false;
+                    break;
+                }
+        CHECK(equal);
+    }
+
+    // Requested 12 at spacing 64 needs H = 12971 px of padding: an over-budget
+    // solve is refused up front, before any output row, instead of quietly
+    // running fewer iterations.
+    {
+        VoronoiStippleParams vp;
+        vp.spacing = 64.0f;
+        vp.iterations = 12;
+        GrainStack st;
+        GrainLayer l;
+        l.type = "voronoiStipple";
+        l.model = std::make_shared<VoronoiStipple>(vp);
+        st.layers.push_back(l);
+        MemReader reader(200, 160, 3);
+        CountingWriter writer;
+        ColorManager cm({}, 3);
+        PipelineOptions opt;
+        opt.scratchBudgetBytes = 1ull << 20;
+        std::string msg;
+        try {
+            applyGrain(reader, writer, st, cm, opt);
+        } catch (const std::exception& e) {
+            msg = e.what();
+        }
+        CHECK(msg.find("scratch") != std::string::npos);
+        CHECK(writer.calls == 0);
+    }
+}
+
 void testRngDeterminism() {
     CHECK(hashCoords(1, 5, -7, 3) == hashCoords(1, 5, -7, 3));
     CHECK(hashCoords(1, 5, -7, 3) != hashCoords(2, 5, -7, 3));
@@ -2561,6 +2998,8 @@ int main() {
     testKernelSupportIndependence();
     testVoronoiSolverExtraction();
     testVoronoiStateStore();
+    testVoronoiGlobalSolve();
+    testVoronoiPipelineExecution();
     testRngDeterminism();
     testColorRoundTrip();
     testCurve();

@@ -186,6 +186,13 @@ private:
         const VoronoiStateStore& store_;
     };
 
+    // Decoded copy of a current-generation cell from a small per-thread
+    // cache. The current generation is immutable between swaps, and every
+    // swap/fill takes a new process-unique epoch, so entries can never go
+    // stale. Purely an accelerator: same bytes, same decoding.
+    CellState currentCell(CellId c) const;
+    static uint64_t nextEpoch();
+
     CellPlane& currentPlane() const { return *gen_[cur_]; }
     CellPlane& nextPlane() const { return *gen_[1 - cur_]; }
 
@@ -196,6 +203,7 @@ private:
     int cur_ = 0;
     std::unique_ptr<CellPlane> radii_, extrema_;
     std::atomic<uint64_t> nextWrites_{0};
+    std::atomic<uint64_t> epoch_{0};
     uint64_t cellCount_ = 0;
     CurrentView currentView_;
 };
