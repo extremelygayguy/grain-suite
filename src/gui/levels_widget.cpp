@@ -73,11 +73,26 @@ LevelsWidget::LevelsWidget(QWidget* parent) : QWidget(parent) {
     inW_->setValue(255);
     for (QWidget* w : std::initializer_list<QWidget*>{outB_, outW_, inB_, mid_, inW_})
         w->setMaximumWidth(64);
-    connect(outB_, &QSpinBox::valueChanged, this, [this](int) { spinChanged(); });
-    connect(outW_, &QSpinBox::valueChanged, this, [this](int) { spinChanged(); });
-    connect(inB_, &QSpinBox::valueChanged, this, [this](int) { spinChanged(); });
-    connect(mid_, &QDoubleSpinBox::valueChanged, this, [this](double) { spinChanged(); });
-    connect(inW_, &QSpinBox::valueChanged, this, [this](int) { spinChanged(); });
+    // Commit on Enter/focus-out/arrow, not per keystroke: a paired-bound
+    // clamp re-syncs the spin, which would otherwise fight the typing.
+    for (QAbstractSpinBox* s : std::initializer_list<QAbstractSpinBox*>{
+             outB_, outW_, inB_, mid_, inW_})
+        s->setKeyboardTracking(false);
+    connect(outB_, &QSpinBox::valueChanged, this, [this](int v) {
+        spinEdited(LevelsField::OutBlack, v / 255.0);
+    });
+    connect(outW_, &QSpinBox::valueChanged, this, [this](int v) {
+        spinEdited(LevelsField::OutWhite, v / 255.0);
+    });
+    connect(inB_, &QSpinBox::valueChanged, this, [this](int v) {
+        spinEdited(LevelsField::InBlack, v / 255.0);
+    });
+    connect(mid_, &QDoubleSpinBox::valueChanged, this, [this](double v) {
+        spinEdited(LevelsField::Gamma, v);
+    });
+    connect(inW_, &QSpinBox::valueChanged, this, [this](int v) {
+        spinEdited(LevelsField::InWhite, v / 255.0);
+    });
 
     auto* top = new QHBoxLayout;
     top->addWidget(outB_);
@@ -105,7 +120,7 @@ void LevelsWidget::setHistograms(const std::array<std::vector<float>, 4>& hist) 
 }
 
 void LevelsWidget::setValues(int channel, const Values& v) {
-    vals_[channel] = v;
+    vals_[channel] = sanitizeLevels(v);
     if (channel == channel_) syncSpins();
     update();
 }
@@ -139,14 +154,13 @@ void LevelsWidget::syncSpins() {
     syncing_ = false;
 }
 
-void LevelsWidget::spinChanged() {
+void LevelsWidget::spinEdited(LevelsField field, double proposed) {
     if (syncing_) return;
-    Values& v = vals_[channel_];
-    v.inBlack = inB_->value() / 255.0;
-    v.inWhite = std::max(inW_->value() / 255.0, v.inBlack + 0.02);
-    v.gamma = mid_->value();
-    v.outBlack = outB_->value() / 255.0;
-    v.outWhite = outW_->value() / 255.0;
+    // Only the edited component (plus its paired-bound correction) changes;
+    // the other fields keep their full-precision values instead of being
+    // re-read from 8-bit-rounded spin displays.
+    vals_[channel_] = editLevel(vals_[channel_], field, proposed);
+    syncSpins(); // show a clamped value (e.g. black 255 -> 250) as applied
     update();
     emit valuesChanged();
 }
@@ -247,10 +261,10 @@ void LevelsWidget::mouseMoveEvent(QMouseEvent* e) {
     Values& v = vals_[channel_];
     switch (drag_) {
     case Handle::InBlack:
-        v.inBlack = std::min(f, v.inWhite - 0.02);
+        v.inBlack = clampInBlack(f, v.inWhite);
         break;
     case Handle::InWhite:
-        v.inWhite = std::max(f, v.inBlack + 0.02);
+        v.inWhite = clampInWhite(f, v.inBlack);
         break;
     case Handle::Mid: {
         double pfrac = std::clamp(

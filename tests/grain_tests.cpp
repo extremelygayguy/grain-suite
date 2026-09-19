@@ -16,6 +16,7 @@
 #include "core/blend.h"
 #include "core/color.h"
 #include "core/curve.h"
+#include "core/levels_edit.h"
 #include "core/numeric_control.h"
 #include "core/param_json.h"
 #include "core/numeric_edit.h"
@@ -789,6 +790,51 @@ void testBlurPrecision() {
     CHECK(std::abs(r19 - 0.9f * (spike / 5.0f)) < 1e-4f);
     CHECK(r10 < r11 && r11 < r15 && r15 < r19 && r19 < r20); // monotonic
     CHECK(std::abs(r11 - r19) > 1e-3f); // not both truncated to the same L=2
+}
+
+void testLevelsEdit() {
+    // Keyed edits: changing one field must leave every other component
+    // bit-for-bit unchanged (the old widget re-read all five fields from
+    // 8-bit-rounded spin displays after any single edit).
+    LevelsValues v;
+    v.inBlack = 0.123456;
+    v.inWhite = 0.876543;
+    v.gamma = 1.234;
+    LevelsValues e = editLevel(v, LevelsField::OutBlack, 40.0 / 255.0);
+    CHECK(e.inBlack == v.inBlack && e.inWhite == v.inWhite && e.gamma == v.gamma);
+    CHECK(e.outWhite == v.outWhite && e.outBlack == 40.0 / 255.0);
+    // Repeated identical edits / sanitising a valid import are lossless.
+    LevelsValues s = sanitizeLevels(v);
+    CHECK(s.inBlack == v.inBlack && s.inWhite == v.inWhite && s.gamma == v.gamma);
+    for (LevelsField f : {LevelsField::Gamma, LevelsField::OutWhite}) {
+        LevelsValues g = editLevel(v, f, 0.5);
+        CHECK(g.inBlack == v.inBlack && g.inWhite == v.inWhite);
+    }
+    // Input black 255 with white 1 clamps inward; neither endpoint exceeds 1
+    // (the old max(white, black + .02) produced white = 1.02).
+    LevelsValues w;
+    LevelsValues b255 = editLevel(w, LevelsField::InBlack, 255.0 / 255.0);
+    CHECK(std::abs(b255.inBlack - 0.98) < 1e-12 && b255.inWhite == 1.0);
+    LevelsValues w0 = editLevel(w, LevelsField::InWhite, 0.0);
+    CHECK(std::abs(w0.inWhite - 0.02) < 1e-12 && w0.inBlack == 0.0);
+    // Degenerate imported pair (white < gap) never inverts a clamp interval.
+    LevelsValues deg;
+    deg.inWhite = 0.01;
+    LevelsValues d = editLevel(deg, LevelsField::InBlack, 0.5);
+    CHECK(d.inBlack == 0.0 && d.inWhite == 0.01);
+    CHECK(clampInWhite(0.0, 1.0) == 1.0); // lo capped at 1
+    // Out-of-range / non-finite imports are validated; reversal is allowed.
+    LevelsValues bad;
+    bad.inBlack = std::nanf("");
+    bad.outWhite = 3.0;
+    bad.gamma = -1.0;
+    LevelsValues fixed = sanitizeLevels(bad);
+    CHECK(fixed.inBlack == 0.0 && fixed.outWhite == 1.0 && fixed.gamma == 0.10);
+    LevelsValues rev = editLevel(w, LevelsField::OutBlack, 0.9);
+    rev = editLevel(rev, LevelsField::OutWhite, 0.1);
+    CHECK(rev.outBlack == 0.9 && rev.outWhite == 0.1);
+    // Gamma edits stay in the editor range.
+    CHECK(editLevel(w, LevelsField::Gamma, 99.0).gamma == kLevelsGammaEditMax);
 }
 
 void testSeedExact() {
@@ -1922,6 +1968,7 @@ int main() {
     testPointillistPrimaries();
     testBlurLayer();
     testBlurPrecision();
+    testLevelsEdit();
     testSeedExact();
     testParameterSpecTable();
     testNumericEdit();
