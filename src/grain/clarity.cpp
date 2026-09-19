@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 #include <vector>
 
 namespace grain {
@@ -16,9 +17,15 @@ float Clarity::radiusPxFor(int64_t imageWidth) const {
                     2.0f);
 }
 
-int Clarity::lumaMarginFor(int64_t imageWidth) const {
+int Clarity::ownKernelRadius(int64_t imageWidth) const {
+    // 3 sigma of the Gaussian, sigma = radius/2, capped at 384. Depends only
+    // on this model's own parameters, never on the shared pass margin.
     float sigma = radiusPxFor(imageWidth) * 0.5f;
-    return std::clamp(static_cast<int>(std::ceil(3.0f * sigma)), 4, 384);
+    return std::clamp(static_cast<int>(std::ceil(3.0f * sigma)), 1, 384);
+}
+
+int Clarity::lumaMarginFor(int64_t imageWidth) const {
+    return std::max(ownKernelRadius(imageWidth), 4);
 }
 
 void Clarity::render(const RenderRegion& r, const float* lumaEnc,
@@ -28,8 +35,9 @@ void Clarity::render(const RenderRegion& r, const float* lumaEnc,
     const int stride = r.lumaStride > 0 ? r.lumaStride : w;
 
     float sigma = radiusPxFor(r.imageWidth) * 0.5f;
-    int K = std::clamp(static_cast<int>(std::ceil(3.0f * sigma)), 1,
-                       std::max(m, 1));
+    const int K = ownKernelRadius(r.imageWidth);
+    if (m < K)
+        throw std::logic_error("Clarity: supplied luma margin is smaller than the kernel support");
     std::vector<float> kernel(static_cast<size_t>(K) + 1);
     float ksum = 0.0f;
     for (int i = 0; i <= K; ++i) {

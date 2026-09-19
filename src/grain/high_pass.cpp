@@ -2,12 +2,18 @@
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 #include <vector>
 
 namespace grain {
 
 HighPassLayer::HighPassLayer(HighPassParams p) : p_(p) {
     p_.radius = std::clamp(p_.radius, 0.1f, 250.0f);
+}
+
+int HighPassLayer::ownKernelRadius() const {
+    const float sigma = std::max(0.4f, p_.radius * 0.5f);
+    return std::min(256, static_cast<int>(std::ceil(sigma * 3.0f)));
 }
 
 int HighPassLayer::lumaMarginFor(int64_t /*imageWidth*/) const {
@@ -27,7 +33,9 @@ void HighPassLayer::render(const RenderRegion& r, const float* /*lumaEnc*/,
     }
 
     const float sigma = std::max(0.4f, p_.radius * 0.5f);
-    const int k = std::min(m, static_cast<int>(std::ceil(sigma * 3.0f)));
+    const int k = ownKernelRadius();
+    if (m < k)
+        throw std::logic_error("HighPassLayer: supplied luma margin is smaller than the kernel support");
     std::vector<float> kern(static_cast<size_t>(k) + 1);
     float norm = 0.0f;
     for (int i = 0; i <= k; ++i) {

@@ -30,6 +30,8 @@
 #include "core/stack.h"
 #include "core/working_pixels.h"
 #include "grain/adjust_layers.h"
+#include "grain/clarity.h"
+#include "grain/halation.h"
 #include "grain/high_pass.h"
 #include "grain/voronoi_stipple.h"
 #include "gpu/voronoi_gpu.h"
@@ -3073,6 +3075,81 @@ void testGrainPlateStats() {
     CHECK(std > 0.005 && std < 0.15);
 }
 
+// Task 14: halation, clarity and high pass size their kernels from their own
+// declared support, never from the (larger) shared pass margin.
+void testTask14KernelSupport() {
+    const int W = 40, H = 30;
+    const int64_t imageW = 3000;
+    auto pattern = [](int64_t gx, int64_t gy) {
+        uint32_t v = static_cast<uint32_t>(gx * 73856093u) ^
+                     static_cast<uint32_t>(gy * 19349663u);
+        v ^= v >> 13; v *= 0x5bd1e995u; v ^= v >> 15;
+        return 0.3f + 0.7f * static_cast<float>(v & 1023) / 1023.0f;
+    };
+    // Renders the WxH region at global (200,200) with `m` pixels of context
+    // taken from one fixed infinite pattern.
+    auto renderWith = [&](const GrainModel& model, int m) {
+        const int stride = W + 2 * m, rows = H + 2 * m;
+        std::vector<float> luma(static_cast<size_t>(stride) * rows);
+        std::vector<float> rgb(luma.size() * 3);
+        for (int y = 0; y < rows; ++y)
+            for (int x = 0; x < stride; ++x) {
+                float v = pattern(200 + x - m, 200 + y - m);
+                luma[static_cast<size_t>(y) * stride + x] = v;
+                for (int c = 0; c < 3; ++c)
+                    rgb[(static_cast<size_t>(y) * stride + x) * 3 + c] = v;
+            }
+        RenderRegion rr;
+        rr.x0 = 200; rr.y0 = 200; rr.width = W; rr.height = H;
+        rr.imageWidth = imageW; rr.imageHeight = imageW;
+        rr.lumaMargin = m; rr.lumaStride = stride;
+        rr.colorCtx = rgb.data();
+        std::vector<float> out(static_cast<size_t>(W) * H * 3);
+        model.render(rr, luma.data(), out.data());
+        return out;
+    };
+    auto extraIdentical = [&](const GrainModel& model) {
+        int decl = model.lumaMarginFor(imageW);
+        auto a = renderWith(model, decl);
+        auto b = renderWith(model, decl + 100);
+        return a.size() == b.size() &&
+               std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+    };
+    HalationParams hp; hp.strength = 1.0f; hp.threshold = 0.3f;
+    for (float um : {20.0f, 300.0f, 900.0f, 3000.0f}) {
+        hp.radiusUm = um; // 3000 um at 3000 px => sigma 125 => own cap 375
+        CHECK(extraIdentical(Halation(hp)));
+    }
+    hp.radiusUm = 3000.0f; hp.radiusPx = 300.0f; // beyond the 384 cap
+    CHECK(Halation(hp).lumaMarginFor(imageW) == 384);
+    CHECK(extraIdentical(Halation(hp)));
+    for (float um : {100.0f, 1500.0f, 5000.0f}) {
+        ClarityParams cp; cp.amount = 0.8f; cp.radiusUm = um;
+        CHECK(extraIdentical(Clarity(cp)));
+    }
+    for (float rad : {0.1f, 1.0f, 8.0f, 100.0f, 250.0f}) {
+        HighPassParams hpp; hpp.radius = rad; hpp.amount = 1.0f;
+        CHECK(extraIdentical(HighPassLayer(hpp)));
+    }
+    // Default-radius margins are unchanged.
+    CHECK(HighPassLayer(HighPassParams{}).lumaMarginFor(imageW) == 13);
+    CHECK(HighPassLayer(HighPassParams{250.0f, 1.0f}).lumaMarginFor(imageW) == 256);
+    ClarityParams cd;
+    CHECK(Clarity(cd).lumaMarginFor(imageW) == 188); // ceil(3*62.5)
+    // Insufficient supplied support is refused, not silently shrunk.
+    {
+        HighPassParams hpp; hpp.radius = 100.0f;
+        HighPassLayer hpl(hpp);
+        CHECK(throwsException([&] { renderWith(hpl, hpl.lumaMarginFor(imageW) - 2); }));
+        HalationParams h2; h2.radiusUm = 900.0f; h2.strength = 1.0f;
+        Halation hl(h2);
+        CHECK(throwsException([&] { renderWith(hl, hl.lumaMarginFor(imageW) - 1); }));
+        ClarityParams c2; c2.amount = 0.5f;
+        Clarity cl(c2);
+        CHECK(throwsException([&] { renderWith(cl, cl.lumaMarginFor(imageW) - 1); }));
+    }
+}
+
 void testAdjustAndHighPass() {
     // Invert: amount 1 is the negative; applying twice restores.
     {
@@ -3398,6 +3475,7 @@ int main() {
     testRasterStoreSampleSizes();
     testTask12PlanExecutor();
     testTask13HaloBudget();
+    testTask14KernelSupport();
     testRngDeterminism();
     testColorRoundTrip();
     testCurve();

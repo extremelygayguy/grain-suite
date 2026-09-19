@@ -22,6 +22,7 @@ public:
 
 private:
     float radiusPxFor(int64_t imageWidth) const;
+    int ownKernelRadius(int64_t imageWidth) const;
     ClarityParams p_;
 };
 
