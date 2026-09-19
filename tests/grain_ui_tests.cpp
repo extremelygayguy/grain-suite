@@ -14,8 +14,10 @@
 #include <iostream>
 #include <stdexcept>
 
+#include "core/pipeline.h"
 #include "gui/file_safety.h"
 #include "gui/job_lifecycle.h"
+#include "gui/locked_bake.h"
 #include "gui/main_window.h"
 #include "gui/render_job_key.h"
 
@@ -113,6 +115,100 @@ int main(int argc, char** argv) {
               "stale exact result is ineligible for cache and viewport");
         check(sameRenderCacheIdentity(staleExact, newExact),
               "an already-published identical render remains cacheable");
+
+        LockedBakeKey bakeA;
+        bakeA.documentId = 41;
+        bakeA.decoderRevision = 3;
+        bakeA.snapshotId = 9;
+        bakeA.canonicalPrefix = "prefix-P";
+        bakeA.lookVersion = 2;
+        LockedBakeKey bakeB = bakeA;
+        ++bakeB.documentId;
+        check(!(bakeA == bakeB),
+              "same prefix on another document cannot reuse a bake");
+        bakeB = bakeA;
+        ++bakeB.snapshotId;
+        check(!(bakeA == bakeB),
+              "a new decode of the document cannot reuse a bake");
+
+        QString artifactA, artifactB;
+        {
+            LockedBakeArtifact a(dir.path());
+            LockedBakeArtifact b(dir.path());
+            artifactA = a.path();
+            artifactB = b.path();
+            check(artifactA != artifactB,
+                  "simultaneous bake artifacts have unique paths");
+            check(QFile::exists(artifactA) && QFile::exists(artifactB),
+                  "owned bake artifacts exist while retained");
+        }
+        check(!QFile::exists(artifactA) && !QFile::exists(artifactB),
+              "bake artifacts are removed by ownership release");
+
+        const GrainStack prefix = loadStackFromJson(R"({
+          "grainLayers":[{"type":"stochastic","parameters":{"seed":1},
+                           "input":"original"}]})");
+        const GrainStack compositeSuffix = loadStackFromJson(R"({
+          "grainLayers":[{"type":"stochastic","parameters":{"seed":2},
+                           "input":"composite"}]})");
+        const GrainStack originalSuffix = loadStackFromJson(R"({
+          "grainLayers":[{"type":"stochastic","parameters":{"seed":2},
+                           "input":"original"}]})");
+        ImageInfo cacheInfo;
+        cacheInfo.channels = 3;
+        cacheInfo.bitDepth = 16;
+        check(canUseLockedCheckpoint(prefix, compositeSuffix, cacheInfo),
+              "planner checkpoint permits a composite-only suffix cache");
+        check(!canUseLockedCheckpoint(prefix, originalSuffix, cacheInfo),
+              "Original-context suffix bypasses the baked composite");
+        cacheInfo.icc = {1, 2, 3};
+        check(!canUseLockedCheckpoint(prefix, compositeSuffix, cacheInfo),
+              "ICC source bypasses a compatibility cache round trip");
+
+        // The allowed cache path is exactly the planner's checkpoint: full
+        // render and prefix-TIFF-then-suffix must decode to the same UNORM16
+        // samples on a small fixture.
+        const QString lockSource = dir.filePath("lock-source.tif");
+        const QString fullOutput = dir.filePath("lock-full.tif");
+        const QString stageOutput = dir.filePath("lock-stage.tif");
+        const QString cachedOutput = dir.filePath("lock-cached.tif");
+        const float lockPixels[] = {
+            0.10f, 0.20f, 0.30f, 0.40f, 0.50f, 0.60f,
+            0.70f, 0.80f, 0.90f, 0.25f, 0.50f, 0.75f};
+        {
+            WriterOptions options;
+            options.bitDepth = 16;
+            auto writer = openWriter(lockSource.toStdString(), 2, 2, 3, options);
+            writer->writeRows(2, lockPixels);
+            writer->finish();
+        }
+        auto renderFile = [](const QString& input, const QString& output,
+                             const GrainStack& stack) {
+            auto reader = openReader(input.toStdString());
+            WriterOptions options;
+            options.bitDepth = 16;
+            auto writer = openWriter(output.toStdString(), reader->info().width,
+                                     reader->info().height,
+                                     reader->info().channels, options);
+            ColorManager color(reader->info().icc, reader->info().channels);
+            applyGrain(*reader, *writer, stack, color, {});
+            writer->finish();
+        };
+        GrainStack fullStack = prefix;
+        fullStack.layers.insert(fullStack.layers.end(),
+                                compositeSuffix.layers.begin(),
+                                compositeSuffix.layers.end());
+        renderFile(lockSource, fullOutput, fullStack);
+        renderFile(lockSource, stageOutput, prefix);
+        renderFile(stageOutput, cachedOutput, compositeSuffix);
+        auto fullReader = openReader(fullOutput.toStdString());
+        auto cachedReader = openReader(cachedOutput.toStdString());
+        float fullPixels[12], cachedPixels[12];
+        fullReader->readRows(2, fullPixels);
+        cachedReader->readRows(2, cachedPixels);
+        for (int i = 0; i < 12; ++i)
+            check(fullPixels[i] == cachedPixels[i],
+                  "locked and unlocked checkpoint pixels are equal");
 
         const QString preset = dir.filePath("look.json");
         saveFileAtomically(preset, "original");

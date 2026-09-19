@@ -36,6 +36,13 @@ test's presence in source is never recorded as a passing execution.
 | `QT_QPA_PLATFORM=offscreen ./build/grain_ui_tests` after Task 22 | PASS | Pure state transitions rejected pre-edit, prior-document, and stale-exact callbacks while preserving valid identical-content cache reuse. |
 | Build `GrainStudio` and `grain_ui_tests` after Task 23 | PASS | All detached workers were replaced by the owned launcher and linked successfully. |
 | `QT_QPA_PLATFORM=offscreen ./build/grain_ui_tests` after Task 23 | PASS | Injected failures before render, during render, and before publication each restored the prior busy count and emitted no success. |
+| Full `./build/grain_tests` after large-source load repair | PASS | Printed `all tests passed`; mapped RasterStore I/O and the shared exact UNORM16 quantizer preserved existing core behavior. |
+| `QT_QPA_PLATFORM=offscreen ./build/grain_ui_tests` after large-source load repair | PASS | Existing GUI assertions remained green. |
+| Native `DSCF0057.RAF` load (11662 × 8746, 208.1 MB) | PASS | The responsive app loaded the image from the external SSD in about 59 seconds; the previous stdio snapshot path remained only 17.5% complete after several minutes. |
+| `grain_source_benchmark benchmarks/images/local/fuji-gfx-102mp.raf` | PASS | Warm local Release run completed source development and the immutable 102 MP snapshot in 2.242 seconds. |
+| Build `GrainStudio` and `grain_ui_tests` after Task 24 | PASS | Immutable bake identity, unique artifact ownership, and exact-cache policy compiled and linked. |
+| `QT_QPA_PLATFORM=offscreen ./build/grain_ui_tests` after Task 24 | PASS | Rejected cross-document and re-decoded bake keys, proved unique artifact lifetime, bypassed Original/ICC suffixes, and matched locked/unlocked UNORM16 pixels for an eligible checkpoint fixture. |
+| `git diff --check` and `python3 tools/audit_static.py --repo . --check` after Task 24 | PASS | No whitespace errors; 193 source/text files hashed, 23 preset JSON fixtures parsed, static source checks OK. |
 
 These are local macOS results, not a cross-platform bit-identity claim.
 
@@ -43,7 +50,7 @@ These are local macOS results, not a cross-platform bit-identity claim.
 
 `python3 tools/audit_static.py --repo . --check` completed successfully.
 The recorded source digest was
-`ac7638c6371adcb815145ba44537fece02245b626de50499deaf862442239395`.
+`72d7718be557840d50ecb5ca97edf5e11285d7465e2a81bde2873d17972f506e`.
 The digest is evidence of the inspected checkout, not a substitute for test
 execution or a cross-platform reproducibility claim.
 

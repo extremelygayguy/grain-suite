@@ -1323,6 +1323,7 @@ std::string MainWindow::prefixDumpFor(int lastIncl) const {
 }
 
 void MainWindow::rebuildSuffixStack() {
+    if (!lockedBake_) return;
     json j = stackJson();
     json layers = j.value("grainLayers", json::array());
     json arr = json::array();
@@ -1331,29 +1332,34 @@ void MainWindow::rebuildSuffixStack() {
     json sj;
     sj["name"] = "locked-suffix";
     sj["grainLayers"] = arr; // no base: it is baked into the checkpoint
-    suffixStack_ = std::make_shared<GrainStack>(loadStackFromJson(sj.dump()));
+    lockedBake_->suffixStack =
+        std::make_shared<GrainStack>(loadStackFromJson(sj.dump()));
+    lockedBake_->cacheUsable = canUseLockedCheckpoint(
+        *lockedBake_->prefixStack, *lockedBake_->suffixStack,
+        lockedBake_->originalSnapshot->info);
 }
 
 std::shared_ptr<ImageDocument> MainWindow::renderDoc() const {
-    return (lockedLayer_ >= 0 && bakedDoc_) ? bakedDoc_ : doc_;
+    return (lockedBake_ && lockedBake_->cacheUsable)
+               ? lockedBake_->stageDocument
+               : doc_;
 }
 
 std::shared_ptr<const GrainStack> MainWindow::renderStack() const {
-    return (lockedLayer_ >= 0 && bakedDoc_ && suffixStack_) ? suffixStack_
-                                                            : stack_;
+    return (lockedBake_ && lockedBake_->cacheUsable)
+               ? lockedBake_->suffixStack
+               : stack_;
 }
 
 void MainWindow::discardLock(const QString& why) {
-    if (lockedLayer_ < 0 && !bakedDoc_) return;
+    if (lockedLayer_ < 0 && !lockedBake_) return;
     lockedLayer_ = -1;
-    lockedPrefixJson_.clear();
-    bakedDoc_.reset();
-    suffixStack_.reset();
+    lockedBake_.reset();
     if (!why.isEmpty()) statusBar()->showMessage(why, 6000);
 }
 
 void MainWindow::toggleLockAt(int layerIndex) {
-    if (lockedLayer_ == layerIndex && bakedDoc_) {
+    if (lockedLayer_ == layerIndex && lockedBake_) {
         discardLock(QStringLiteral("Render lock removed"));
         ++stackRev_;
         previewCache_.clear();
@@ -1375,23 +1381,33 @@ void MainWindow::toggleLockAt(int layerIndex) {
     } catch (const std::exception&) {
         return;
     }
-    const QString bakePath =
-        QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) +
-        QStringLiteral("/locked_bake.tif");
-    QDir().mkpath(QFileInfo(bakePath).absolutePath());
+    const auto snapshot = doc_->snapshot();
+    if (!snapshot) return;
+    const LockedBakeKey bakeKey =
+        lockedBakeKey(*doc_, prefixJson, bakeStack->pointOps.lookVersion);
+    std::shared_ptr<LockedBakeArtifact> artifact;
+    try {
+        artifact = std::make_shared<LockedBakeArtifact>(
+            QStandardPaths::writableLocation(QStandardPaths::AppDataLocation));
+    } catch (const std::exception& e) {
+        statusBar()->showMessage(QStringLiteral("Lock bake failed: %1")
+                                     .arg(QString::fromUtf8(e.what())),
+                                 8000);
+        return;
+    }
+    const QString bakePath = artifact->path();
     discardLock({}); // any previous bake is superseded
     baking_.store(true);
     setPreviewLight(PreviewLight::Amber,
                     QStringLiteral("baking locked render…"), 0);
     auto doc = doc_;
-    launchOwnedJob([this, doc, bakeStack, bakePath, prefixJson, layerIndex] {
+    launchOwnedJob([this, doc, snapshot, bakeStack, bakePath, bakeKey,
+                    artifact, layerIndex] {
         QString err;
         try {
             // Bake from the immutable source snapshot (never by reopening
             // the file): the lock means exactly these pixels.
-            auto snap = doc->snapshot();
-            if (!snap) throw std::runtime_error("no source snapshot");
-            auto reader = openSnapshotReader(std::move(snap));
+            auto reader = openSnapshotReader(snapshot);
             const ImageInfo& info = reader->info();
             WriterOptions wopt;
             wopt.bitDepth = 16;
@@ -1420,7 +1436,8 @@ void MainWindow::toggleLockAt(int layerIndex) {
         }
         QMetaObject::invokeMethod(
             this,
-            [this, err, bakePath, prefixJson, layerIndex] {
+            [this, err, bakePath, bakeKey, artifact, doc, snapshot, bakeStack,
+             layerIndex] {
                 baking_.store(false);
                 if (!err.isEmpty()) {
                     setPreviewLight(PreviewLight::Red,
@@ -1430,9 +1447,11 @@ void MainWindow::toggleLockAt(int layerIndex) {
                         8000);
                     return;
                 }
-                // The stack may have changed while baking — a stale bake
-                // must never install itself.
-                if (prefixDumpFor(layerIndex) != prefixJson) {
+                // Document, decoder, colour policy, look version and prefix
+                // must all still name the exact submitted source snapshot.
+                if (!doc_ || !stack_ || layerIndex >= static_cast<int>(layers_.size()) ||
+                    lockedBakeKey(*doc_, prefixDumpFor(layerIndex),
+                                  stack_->pointOps.lookVersion) != bakeKey) {
                     statusBar()->showMessage(
                         QStringLiteral(
                             "Layers changed during bake — lock discarded"),
@@ -1448,15 +1467,21 @@ void MainWindow::toggleLockAt(int layerIndex) {
                     return;
                 }
                 lockedLayer_ = layerIndex;
-                lockedPrefixJson_ = prefixJson;
-                bakedDoc_ = std::move(baked);
+                lockedBake_ = std::make_shared<LockedBakeState>();
+                lockedBake_->key = bakeKey;
+                lockedBake_->layerIndex = layerIndex;
+                lockedBake_->sourceDocument = doc;
+                lockedBake_->originalSnapshot = snapshot;
+                lockedBake_->stageDocument = std::move(baked);
+                lockedBake_->prefixStack = bakeStack;
                 rebuildSuffixStack();
                 ++stackRev_;
                 previewCache_.clear();
                 updateFlowDiagram();
                 statusBar()->showMessage(
-                    QStringLiteral(
-                        "Render locked — layers below are baked to disk"),
+                    lockedBake_->cacheUsable
+                        ? QStringLiteral("Render locked — exact checkpoint cached")
+                        : QStringLiteral("Render locked — full plan retained for exactness"),
                     6000);
                 schedulePreview();
             },
@@ -1481,7 +1506,9 @@ void MainWindow::rebuildStack() {
         recordEdit();
         if (lockedLayer_ >= 0) {
             if (lockedLayer_ >= static_cast<int>(layers_.size()) ||
-                prefixDumpFor(lockedLayer_) != lockedPrefixJson_)
+                !lockedBake_ ||
+                prefixDumpFor(lockedLayer_) !=
+                    lockedBake_->key.canonicalPrefix)
                 discardLock(QStringLiteral(
                     "Render lock discarded — layers at or below it changed"));
             else
@@ -1728,7 +1755,7 @@ void MainWindow::updateFlowDiagram() {
         it.checkpoint = l.input == "composite";
         it.enabled = l.enabled;
         it.gated = !l.blendIfDefault();
-        it.locked = static_cast<int>(i) == lockedLayer_ && bakedDoc_ != nullptr;
+        it.locked = static_cast<int>(i) == lockedLayer_ && lockedBake_ != nullptr;
         // The lock bakes everything up to and including this layer to a
         // checkpoint on disk, which is worth doing above ANY expensive stack —
         // not just a Voronoi solve. The baking, the automatic discard when

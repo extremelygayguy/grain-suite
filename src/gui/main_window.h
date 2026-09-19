@@ -20,6 +20,7 @@
 #include "gui/image_document.h"
 #include "gui/levels_widget.h"
 #include "gui/render_job_key.h"
+#include "gui/locked_bake.h"
 #include "gui/viewport.h"
 
 class QComboBox;
@@ -227,14 +228,12 @@ private:
     void setPreviewLight(PreviewLight light, const QString& text,
                          int progress = -1);
 
-    // Locked render: the stack up to lockedLayer_ is baked ONCE to a
-    // 16-bit checkpoint on disk which then becomes the effective source —
-    // drafts, refines, and exports only run the layers above the lock.
-    // Discarded automatically when anything at or below the lock changes.
+    // Locked render: one exact source/prefix identity plus a RasterStore-
+    // backed immutable stage document and the immutable original snapshot.
+    // The compatibility checkpoint is used only when it is an exact planner
+    // boundary; otherwise rendering transparently uses the original full plan.
     int lockedLayer_ = -1;
-    std::string lockedPrefixJson_;
-    std::shared_ptr<ImageDocument> bakedDoc_;
-    std::shared_ptr<const GrainStack> suffixStack_;
+    std::shared_ptr<LockedBakeState> lockedBake_;
     std::atomic<bool> baking_{false};
     std::string prefixDumpFor(int lastIncl) const;
     void rebuildSuffixStack();

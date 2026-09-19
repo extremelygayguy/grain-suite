@@ -30,7 +30,7 @@ contract whose implementation or focused assertion is still absent.
 | 21 | SOURCE CHECKED | `testTask21ExactSnapshotRegion`: 8/16-bit gray/RGB/RGBA, ICC boundary counts and checkpoint parity. |
 | 22 | SOURCE CHECKED | `RenderJobKey` binds document, edit revision, view, quality, decoder revision, and request epoch; every render callback passes the same freshness predicate before cache or viewport publication. |
 | 23 | SOURCE CHECKED | `launchOwnedJob` plus `runGuardedGuiJob` owns and joins every GUI worker, catches the outer thread boundary, and releases `ScopedJobToken` independently of queued UI completion. |
-| 24 | BLOCKED | No focused fixture binds a locked bake artifact and suffix cache to the exact source snapshot identity. |
+| 24 | SOURCE CHECKED | `LockedBakeKey` binds document, decoder revision/options, snapshot, canonical prefix, colour policy, and look version; unique RAII artifacts cannot alias, and the compatibility checkpoint is used only for profile-free composite-only suffix plans whose first stage requires that exact checkpoint. |
 | 25 | BLOCKED | No matrix fixture covers draft edge ceiling division at tile edges and half-coordinate origins. |
 | 26 | BLOCKED | `renderGrainPlate` still has a separate execution path instead of using the stage planner. |
 | 27 | BLOCKED | Plan execution currently skips adjustment layers for single-channel images, including Invert. |
