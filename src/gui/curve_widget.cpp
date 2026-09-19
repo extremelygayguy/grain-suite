@@ -41,6 +41,7 @@ CurveWidget::CurveWidget(QWidget* parent) : QWidget(parent) {
     for (const char* n : {"RGB", "Luma", "Red", "Green", "Blue"})
         tabs_->addTab(QString::fromUtf8(n));
     connect(tabs_, &QTabBar::currentChanged, this, [this](int i) {
+        gesture_.cancel();
         channel_ = i;
         dragIdx_ = -1;
         update();
@@ -61,11 +62,19 @@ void CurveWidget::setHistograms(const std::array<std::vector<float>, 4>& hist) {
 }
 
 void CurveWidget::setPoints(int channel, const std::vector<QPointF>& pts) {
-    pts_[channel] = pts.size() >= 2 ? pts
-                                    : std::vector<QPointF>{QPointF(0, 0),
-                                                           QPointF(1, 1)};
-    std::sort(pts_[channel].begin(), pts_[channel].end(),
-              [](const QPointF& a, const QPointF& b) { return a.x() < b.x(); });
+    // Edit exactly the knot set the engine will consume (finite, sorted,
+    // unique-x), not a raw import the engine would silently thin out.
+    std::vector<CurvePoint> cp;
+    cp.reserve(pts.size());
+    for (const QPointF& p : pts)
+        cp.push_back({static_cast<float>(p.x()), static_cast<float>(p.y())});
+    cp = canonicalCurvePoints(std::move(cp));
+    if (cp.size() < 2) {
+        pts_[channel] = {QPointF(0, 0), QPointF(1, 1)};
+    } else {
+        pts_[channel].clear();
+        for (const CurvePoint& p : cp) pts_[channel].emplace_back(p.x, p.y);
+    }
     update();
 }
 
@@ -192,16 +201,28 @@ int CurveWidget::hitPoint(const QPointF& pos) const {
 void CurveWidget::mousePressEvent(QMouseEvent* e) {
     if (!curveRect().adjusted(-10, -10, 10, 10).contains(e->position().toPoint()))
         return;
+    gesture_.begin(pts_[channel_]); // snapshot BEFORE any insert/select edit
     dragIdx_ = hitPoint(e->position());
     if (dragIdx_ < 0) {
-        // Add a point at the click position, keeping x order.
+        // Add a point at the click position, keeping x order. A click at
+        // an x an existing knot already occupies (the engine would merge
+        // the two) selects and moves that knot instead of inserting a
+        // duplicate-x one.
         QPointF c = toCurve(e->position());
         auto& pts = pts_[channel_];
-        auto it = std::lower_bound(
-            pts.begin(), pts.end(), c.x(),
-            [](const QPointF& p, double x) { return p.x() < x; });
-        dragIdx_ = static_cast<int>(it - pts.begin());
-        pts.insert(it, c);
+        auto same = std::find_if(pts.begin(), pts.end(), [&](const QPointF& p) {
+            return std::abs(p.x() - c.x()) < kCurveKnotMergeEps;
+        });
+        if (same != pts.end()) {
+            same->setY(c.y());
+            dragIdx_ = static_cast<int>(same - pts.begin());
+        } else {
+            auto it = std::lower_bound(
+                pts.begin(), pts.end(), c.x(),
+                [](const QPointF& p, double x) { return p.x() < x; });
+            dragIdx_ = static_cast<int>(it - pts.begin());
+            pts.insert(it, c);
+        }
         emit pointsChanged();
     }
     update();
@@ -217,8 +238,10 @@ void CurveWidget::mouseMoveEvent(QMouseEvent* e) {
     else if (dragIdx_ == static_cast<int>(pts.size()) - 1)
         lo = 1.0;
     else {
-        lo = pts[static_cast<size_t>(dragIdx_) - 1].x() + 0.01;
-        hi = pts[static_cast<size_t>(dragIdx_) + 1].x() - 0.01;
+        // Bounds come from the actual neighbours (no fixed spacing imposed
+        // on valid close knots) and are guaranteed lo <= hi for clamp.
+        const size_t i = static_cast<size_t>(dragIdx_);
+        curveKnotDragInterval(pts[i - 1].x(), pts[i + 1].x(), pts[i].x(), lo, hi);
     }
     pts[static_cast<size_t>(dragIdx_)] =
         QPointF(std::clamp(c.x(), lo, hi), c.y());
@@ -226,7 +249,11 @@ void CurveWidget::mouseMoveEvent(QMouseEvent* e) {
     emit pointsChanged();
 }
 
-void CurveWidget::mouseReleaseEvent(QMouseEvent*) { dragIdx_ = -1; }
+void CurveWidget::mouseReleaseEvent(QMouseEvent*) {
+    const bool commit = gesture_.end(pts_[channel_]);
+    dragIdx_ = -1;
+    if (commit) emit pointsCommitted();
+}
 
 void CurveWidget::mouseDoubleClickEvent(QMouseEvent* e) {
     int idx = hitPoint(e->position());
@@ -234,8 +261,10 @@ void CurveWidget::mouseDoubleClickEvent(QMouseEvent* e) {
     if (idx > 0 && idx < static_cast<int>(pts.size()) - 1) {
         pts.erase(pts.begin() + idx);
         dragIdx_ = -1;
+        gesture_.cancel();
         update();
         emit pointsChanged();
+        emit pointsCommitted();
     }
 }
 

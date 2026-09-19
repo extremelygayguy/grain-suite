@@ -126,20 +126,31 @@ int main(int argc, char** argv) {
         saveFileAtomically(preset, QByteArray::fromStdString(initial.dump()));
         roundTrip([&] { check(window.loadPresetPath(preset), "load valid preset"); });
 
-        // Drive the actual slider callback through many values in one mouse
+        // Drive a real slider drag through many values in one mouse
         // gesture: one Undo must return all the way to the original value.
+        // Commit-only wiring (NumericControl/TickSlider): the press begins
+        // the gesture, moves are live-only, and the release commits once.
         const auto beforeDrag = Access::state(window);
         const int count = history->count();
-        QMouseEvent press(QEvent::MouseButtonPress, QPointF(1, 1), QPointF(1, 1),
-                          Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
-        QApplication::sendEvent(&window, &press);
         auto* slider = Access::slider(window);
         check(slider, "layer has a slider");
-        const int value = slider->value();
-        for (int i = 1; i <= 6; ++i) slider->setValue(value + i);
-        QMouseEvent release(QEvent::MouseButtonRelease, QPointF(1, 1), QPointF(1, 1),
-                            Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
-        QApplication::sendEvent(&window, &release);
+        slider->resize(400, 22); // real geometry so track positions map
+        const QPoint pressAt(slider->width() - 10, slider->height() / 2);
+        QMouseEvent press(QEvent::MouseButtonPress, QPointF(pressAt),
+                          QPointF(pressAt), Qt::LeftButton, Qt::LeftButton,
+                          Qt::NoModifier);
+        QApplication::sendEvent(slider, &press);
+        for (int i = 1; i <= 6; ++i) {
+            const QPoint at(pressAt.x() - i * 8, pressAt.y());
+            QMouseEvent move(QEvent::MouseMove, QPointF(at), QPointF(at),
+                             Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(slider, &move);
+        }
+        const QPoint relAt(pressAt.x() - 6 * 8, pressAt.y());
+        QMouseEvent release(QEvent::MouseButtonRelease, QPointF(relAt),
+                            QPointF(relAt), Qt::LeftButton, Qt::NoButton,
+                            Qt::NoModifier);
+        QApplication::sendEvent(slider, &release);
         check(history->count() == count + 1, "one drag is one undo command");
         const auto afterDrag = Access::state(window);
         history->undo();

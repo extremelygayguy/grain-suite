@@ -2,11 +2,19 @@
 
 #include "gui/blendif_bar.h"
 #include "gui/file_safety.h"
+#include "grain/blur_layer.h"
+#include "core/param_json.h"
+#include "core/seed_util.h"
+#include "gui/numeric_control.h"
+#include "gui/seed_edit.h"
 
 #include <QApplication>
 #include <QCheckBox>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <optional>
 
 #include <QActionGroup>
 #include "gui/color_picker.h"
@@ -40,12 +48,14 @@
 #include <QRandomGenerator>
 #include <QSlider>
 #include <QScrollArea>
+#include <QPointer>
 #include <QSettings>
 #include <QSpinBox>
 #include <QStandardPaths>
 #include <QSplitter>
 #include <QStatusBar>
 #include <QTabWidget>
+#include <QSignalBlocker>
 #include <QTimer>
 #include <QToolBar>
 #include <QToolButton>
@@ -848,6 +858,50 @@ bool MainWindow::openImagePath(const QString& path) {
     return true;
 }
 
+bool MainWindow::redevelopRaw(int highlightMode) {
+    // Only a loaded RAW document has development options to change; any
+    // other image never reaches this path.
+    if (!doc_ || !doc_->isLoaded() ||
+        !isRedevelopablePath(doc_->path().toStdString()))
+        return false;
+    const RawDevelopOptions previous = rawDevelopOptions();
+    if (previous.highlightMode == highlightMode) return true;
+    RawDevelopOptions next = previous;
+    next.highlightMode = highlightMode;
+
+    // Re-decode the SAME document in place. The option is applied only for
+    // the decode; if it fails the document still holds the previous
+    // development, so the option that produced it is put back - there is no
+    // fallback to a different mode and nothing is half-replaced.
+    setRawDevelopOptions(next);
+    QString err;
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    const bool ok = doc_->redevelop(&err);
+    QApplication::restoreOverrideCursor();
+    if (!ok) {
+        setRawDevelopOptions(previous);
+        QMessageBox::warning(this, QStringLiteral("RAW Development"), err);
+        return false;
+    }
+    // Persist the choice only now that it took effect.
+    QSettings().setValue(QStringLiteral("rawHighlight"), highlightMode);
+
+    // Only what depends on the decoded pixels is refreshed: a render lock was
+    // baked from the old pixels, the histograms describe them, and any preview
+    // still on screen or in flight was rendered from them. The layer stack,
+    // edit state, file association and the current view are untouched.
+    discardLock(QStringLiteral("Render lock discarded — RAW development changed"));
+    computeHistograms();
+    if (levelsW_) levelsW_->setHistograms(histograms_);
+    if (curveW_) curveW_->setHistograms(histograms_);
+    ++stackRev_;             // cached/in-flight previews are now stale
+    renderGen_.fetch_add(1); // ...and an in-flight render must not display
+    previewCache_.clear();
+    lastReqView_ = Viewport::View{}; // force a fresh render at the same view
+    schedulePreview();
+    return true;
+}
+
 void MainWindow::addRecentFile(const QString& path) {
     // The auto-generated target chart lives in app data; keep it out.
     if (path.startsWith(QStandardPaths::writableLocation(
@@ -929,8 +983,10 @@ void MainWindow::maybeOpenDefaultImage() {
 void MainWindow::computeHistograms() {
     for (auto& h : histograms_) h.assign(128, 0.0f);
     if (!doc_ || !doc_->isLoaded()) return;
-    const ImageInfo& info = doc_->info();
-    const auto& px = doc_->pixels();
+    const auto snap = doc_->snapshot();
+    if (!snap) return;
+    const ImageInfo& info = snap->info;
+    const auto& px = snap->pixels;
     const int ch = info.channels;
     const int64_t total = info.width * info.height;
     const int64_t step = std::max<int64_t>(1, total / 500000); // ~500k samples
@@ -962,8 +1018,10 @@ void MainWindow::buildHistProxy() {
     histProxyN_ = 0;
     histProxyCh_ = 0;
     if (!doc_ || !doc_->isLoaded()) return;
-    const ImageInfo& info = doc_->info();
-    const auto& px = doc_->pixels();
+    const auto snap = doc_->snapshot();
+    if (!snap) return;
+    const ImageInfo& info = snap->info;
+    const auto& px = snap->pixels;
     const int ch = info.channels;
     const int64_t total = info.width * info.height;
     const int64_t step = std::max<int64_t>(1, total / 500000);
@@ -1306,9 +1364,13 @@ bool MainWindow::loadPresetPath(const QString& path) {
             l.params = jl.value("parameters", json::object());
             double op = jl.value("opacity", 1.0);
             l.opacity = op > 1.0 ? op / 100.0 : op;
-            l.blendMode = jl.value("blendMode",
-                                   l.type == "halation" ? std::string("screen")
-                                                        : std::string("add"));
+            // Mirror core/stack.cpp's defaultBlend exactly: the engine
+            // defaults highPass to overlay when blendMode is omitted, not
+            // the generic "add" every other layer type gets.
+            l.blendMode = jl.value(
+                "blendMode", l.type == "halation"   ? std::string("screen")
+                            : l.type == "highPass" ? std::string("overlay")
+                                                    : std::string("add"));
             l.enabled = jl.value("enabled", true);
             l.input = jl.value("input", isTapType(l.type)
                                             ? std::string("composite")
@@ -1373,7 +1435,8 @@ void MainWindow::savePreset() {
 void MainWindow::addLayer(const std::string& type) {
     UiLayer l;
     l.type = type;
-    l.params["seed"] = QRandomGenerator::global()->bounded(1, 1000000);
+    if (layerTypeUsesSeed(type))
+        l.params["seed"] = QRandomGenerator::global()->bounded(1, 1000000);
     if (isTapType(type)) l.input = "composite";
     if (type == "highPass") {
         l.params["radius"] = 8;
@@ -1554,11 +1617,74 @@ void MainWindow::rebuildEditor() {
     form->setContentsMargins(0, 0, 0, 0);
     form->setLabelAlignment(Qt::AlignRight);
 
-    auto set = [this, &l](const char* key) {
-        return [this, &l, key](double v) {
-            l.params[key] = v;
-            rebuildStack();
-        };
+    // Descriptor-driven numeric row. The control is built from the model's
+    // ParameterSpec (range, precision, step, reset value), shows the exact
+    // stored value (the effective default when the key is absent - never
+    // pre-rounded or clamped), and writes only when an edit is COMMITTED.
+    // `effectiveDefault` overrides the descriptor default for controls whose
+    // neutral value depends on other state (a film stock); `absentValue`
+    // overrides only what is shown when the key is absent.
+    auto addNumeric = [this, &l, form](const QString& label, const char* model,
+                                       const char* key, const char* variant = "",
+                                       std::optional<double> effectiveDefault = std::nullopt,
+                                       std::optional<double> absentValue = std::nullopt,
+                                       std::optional<double> shownValue = std::nullopt) {
+        const ParameterSpec* found = findParameterSpec(model, key, variant);
+        if (!found) {
+            qWarning("no ParameterSpec for %s.%s[%s]", model, key, variant);
+            return;
+        }
+        ParameterSpec spec = *found;
+        if (effectiveDefault) spec.def = *effectiveDefault;
+        // `absentValue` is what is SHOWN when the key is not stored (a legacy
+        // fallback); Reset still goes to spec.def. `shownValue`, when given,
+        // replaces the stored value in the DISPLAY only (the value the engine
+        // will actually use); nothing is written until the user commits.
+        auto* control = new NumericControl(
+            spec, shownValue ? *shownValue
+                             : pval(l.params, key, absentValue.value_or(spec.def)));
+        connect(control, &NumericControl::valueCommitted, this,
+                [this, &l, key, spec](double v) {
+                    l.params[key] = parameterJsonValue(spec, v);
+                    rebuildStack();
+                });
+        form->addRow(label, control);
+    };
+
+    // Numeric row whose value lives outside l.params (a layer field or a
+    // computed component). The control comes from the descriptor; the caller
+    // supplies the current value and a writer callback; the helper rebuilds
+    // the stack once after each committed write.
+    auto addNumericField = [this, form](const QString& label, const char* model,
+                                        const char* key, double value,
+                                        std::function<void(double)> onCommit) {
+        const ParameterSpec* spec = findParameterSpec(model, key);
+        if (!spec) {
+            qWarning("no ParameterSpec for %s.%s", model, key);
+            return;
+        }
+        auto* control = new NumericControl(*spec, value);
+        // Exactly one rebuild per committed edit, here and nowhere else: the
+        // writer callbacks below only WRITE.
+        connect(control, &NumericControl::valueCommitted, this,
+                [this, onCommit](double v) {
+                    onCommit(v);
+                    rebuildStack();
+                });
+        form->addRow(label, control);
+    };
+    // The common Opacity row (adjustment layers show it in their own branch).
+    auto addOpacity = [&l, &addNumericField]() {
+        addNumericField(QStringLiteral("Opacity"), "layer", "opacity", l.opacity,
+                        [&l](double v) { l.opacity = v; });
+    };
+    // Per-channel grain gain: the descriptor key's last letter picks the channel.
+    auto addChannelGain = [&l, &addNumericField](const QString& label,
+                                                  const char* key) {
+        const char suffix = key[std::strlen("channelGain.")];
+        const int c = suffix == 'r' ? 0 : suffix == 'g' ? 1 : 2;
+        addNumericField(label, "layer", key, l.chGain[c],
+                        [&l, c](double v) { l.chGain[c] = v; });
     };
 
     if (l.type == "filmGrain") {
@@ -1582,54 +1708,28 @@ void MainWindow::rebuildEditor() {
                                        [this] { rebuildEditor(); });
                 });
         form->addRow(QStringLiteral("Stock"), stock);
-        form->addRow(QStringLiteral("ISO"),
-                     sliderRow(50, 6400, 0, pval(l.params, "iso", 400), 400, set("iso")));
-        form->addRow(QStringLiteral("Grain size (µm)"),
-                     sliderRow(0.5, 50, 1, pval(l.params, "grainSize", defs.grainSizeUm), defs.grainSizeUm,
-                               set("grainSize")));
-        form->addRow(QStringLiteral("Color saturation"),
-                     sliderRow(0, 1, 2,
-                               pval(l.params, "colorSaturation", defs.colorSaturation), defs.colorSaturation,
-                               set("colorSaturation")));
-        form->addRow(QStringLiteral("Amplitude"),
-                     sliderRow(0, 3, 2, pval(l.params, "amplitude", defs.amplitude), defs.amplitude,
-                               set("amplitude")));
+        addNumeric(QStringLiteral("ISO"), "filmGrain", "iso");
+        // Grain size / saturation / amplitude are stock-dependent: the shown
+        // default and the Reset target are the selected stock's values.
+        addNumeric(QStringLiteral("Grain size (µm)"), "filmGrain", "grainSize", "",
+                   floatAsDecimal(defs.grainSizeUm));
+        addNumeric(QStringLiteral("Color saturation"), "filmGrain", "colorSaturation", "",
+                   floatAsDecimal(defs.colorSaturation));
+        addNumeric(QStringLiteral("Amplitude"), "filmGrain", "amplitude", "",
+                   floatAsDecimal(defs.amplitude));
     } else if (l.type == "waveletNoise") {
-        form->addRow(QStringLiteral("Feature size (px)"),
-                     sliderRow(0.5, 64, 1, pval(l.params, "featureSize", 3), 3,
-                               set("featureSize")));
-        form->addRow(QStringLiteral("Octaves"),
-                     sliderRow(1, 6, 0, pval(l.params, "octaves", 3), 3,
-                               set("octaves")));
-        form->addRow(QStringLiteral("Lacunarity"),
-                     sliderRow(1.2, 4, 2, pval(l.params, "lacunarity", 2), 2,
-                               set("lacunarity")));
-        form->addRow(QStringLiteral("Gain"),
-                     sliderRow(0.1, 0.95, 2, pval(l.params, "gain", 0.5), 0.5,
-                               set("gain")));
-        form->addRow(QStringLiteral("Amplitude"),
-                     sliderRow(0, 3, 2, pval(l.params, "amplitude", 1), 1,
-                               set("amplitude")));
+        addNumeric(QStringLiteral("Feature size (px)"), "waveletNoise", "featureSize");
+        addNumeric(QStringLiteral("Octaves"), "waveletNoise", "octaves");
+        addNumeric(QStringLiteral("Lacunarity"), "waveletNoise", "lacunarity");
+        addNumeric(QStringLiteral("Gain"), "waveletNoise", "gain");
+        addNumeric(QStringLiteral("Amplitude"), "waveletNoise", "amplitude");
     } else if (l.type == "gaborNoise") {
-        form->addRow(QStringLiteral("Feature size (px)"),
-                     sliderRow(1, 64, 1, pval(l.params, "featureSize", 6), 6,
-                               set("featureSize")));
-        form->addRow(QStringLiteral("Stripe frequency"),
-                     sliderRow(0.02, 2, 2, pval(l.params, "frequency", 0.35),
-                               0.35, set("frequency")));
-        form->addRow(QStringLiteral("Angle (°)"),
-                     sliderRow(0, 180, 0, pval(l.params, "angle", 0), 0,
-                               set("angle")));
-        form->addRow(QStringLiteral("Direction spread"),
-                     sliderRow(0, 1, 2,
-                               pval(l.params, "orientationSpread", 0), 0,
-                               set("orientationSpread")));
-        form->addRow(QStringLiteral("Impulses / cell"),
-                     sliderRow(0.5, 32, 1, pval(l.params, "impulses", 6), 6,
-                               set("impulses")));
-        form->addRow(QStringLiteral("Amplitude"),
-                     sliderRow(0, 3, 2, pval(l.params, "amplitude", 1), 1,
-                               set("amplitude")));
+        addNumeric(QStringLiteral("Feature size (px)"), "gaborNoise", "featureSize");
+        addNumeric(QStringLiteral("Stripe frequency"), "gaborNoise", "frequency");
+        addNumeric(QStringLiteral("Angle (°)"), "gaborNoise", "angle");
+        addNumeric(QStringLiteral("Direction spread"), "gaborNoise", "orientationSpread");
+        addNumeric(QStringLiteral("Impulses / cell"), "gaborNoise", "impulses");
+        addNumeric(QStringLiteral("Amplitude"), "gaborNoise", "amplitude");
     } else if (l.type == "cellularNoise") {
         // No row set depends on these, so they need no editor rebuild — and
         // so cannot hit the delete-the-emitting-combo trap.
@@ -1659,46 +1759,21 @@ void MainWindow::rebuildEditor() {
         connect(met, &QComboBox::currentTextChanged, this,
                 setCellStr("metric"));
         form->addRow(QStringLiteral("Metric"), met);
-        form->addRow(QStringLiteral("Cell size (px)"),
-                     sliderRow(1, 96, 1, pval(l.params, "cellSize", 8), 8,
-                               set("cellSize")));
-        form->addRow(QStringLiteral("Jitter"),
-                     sliderRow(0, 1, 2, pval(l.params, "jitter", 1), 1,
-                               set("jitter")));
-        form->addRow(QStringLiteral("Amplitude"),
-                     sliderRow(0, 3, 2, pval(l.params, "amplitude", 1), 1,
-                               set("amplitude")));
+        addNumeric(QStringLiteral("Cell size (px)"), "cellularNoise", "cellSize");
+        addNumeric(QStringLiteral("Jitter"), "cellularNoise", "jitter");
+        addNumeric(QStringLiteral("Amplitude"), "cellularNoise", "amplitude");
     } else if (l.type == "physicalGrain") {
-        form->addRow(QStringLiteral("Grain size (µm)"),
-                     sliderRow(0.2, 40, 2, pval(l.params, "grainSize", 2.2),
-                               2.2, set("grainSize")));
-        form->addRow(QStringLiteral("Size variation"),
-                     sliderRow(0, 0.95, 2,
-                               pval(l.params, "sizeVariation", 0.25), 0.25,
-                               set("sizeVariation")));
-        auto* samples = sliderRow(1, 32, 0, pval(l.params, "samples", 6), 6,
-                                  set("samples"));
-        samples->setToolTip(QStringLiteral(
-            "Monte Carlo samples per pixel. More is smoother and slower — "
-            "this is the model's whole cost control."));
-        form->addRow(QStringLiteral("Samples"), samples);
-        form->addRow(QStringLiteral("Softness"),
-                     sliderRow(0.2, 2.0, 2,
-                               pval(l.params, "filterSigma", 0.8), 0.8,
-                               set("filterSigma")));
-        form->addRow(QStringLiteral("Amplitude"),
-                     sliderRow(0, 3, 2, pval(l.params, "amplitude", 1), 1,
-                               set("amplitude")));
+        addNumeric(QStringLiteral("Grain size (µm)"), "physicalGrain", "grainSize");
+        addNumeric(QStringLiteral("Size variation"), "physicalGrain", "sizeVariation");
+        // Monte Carlo samples per pixel. More is smoother and slower —
+        // this is the model's whole cost control.
+        addNumeric(QStringLiteral("Samples"), "physicalGrain", "samples");
+        addNumeric(QStringLiteral("Softness"), "physicalGrain", "filterSigma");
+        addNumeric(QStringLiteral("Amplitude"), "physicalGrain", "amplitude");
     } else if (l.type == "stochastic") {
-        form->addRow(QStringLiteral("Density"),
-                     sliderRow(0.01, 0.95, 2, pval(l.params, "density", 0.4), 0.4,
-                               set("density")));
-        form->addRow(QStringLiteral("Disc size min (px)"),
-                     sliderRow(0.5, 100, 1, pval(l.params, "discSizeMin", 1), 1,
-                               set("discSizeMin")));
-        form->addRow(QStringLiteral("Disc size max (px)"),
-                     sliderRow(0.5, 100, 1, pval(l.params, "discSizeMax", 8), 8,
-                               set("discSizeMax")));
+        addNumeric(QStringLiteral("Density"), "stochastic", "density");
+        addNumeric(QStringLiteral("Disc size min (px)"), "stochastic", "discSizeMin");
+        addNumeric(QStringLiteral("Disc size max (px)"), "stochastic", "discSizeMax");
         auto* colorNoise = new QCheckBox;
         colorNoise->setChecked(l.params.value("colorNoise", false));
         connect(colorNoise, &QCheckBox::toggled, this, [this, &l](bool on) {
@@ -1706,11 +1781,8 @@ void MainWindow::rebuildEditor() {
             rebuildStack();
         });
         form->addRow(QStringLiteral("Color noise"), colorNoise);
-        form->addRow(QStringLiteral("Color amount"),
-                     sliderRow(0, 1, 2, pval(l.params, "colorNoiseAmount", 0.3), 0.3,
-                               set("colorNoiseAmount")));
-        form->addRow(QStringLiteral("Amplitude"),
-                     sliderRow(0, 3, 2, pval(l.params, "amplitude", 1), 1, set("amplitude")));
+        addNumeric(QStringLiteral("Color amount"), "stochastic", "colorNoiseAmount");
+        addNumeric(QStringLiteral("Amplitude"), "stochastic", "amplitude");
     } else if (l.type == "spectral") {
         auto* spec = new QComboBox;
         for (const char* s : kSpectrumNames) spec->addItem(QString::fromUtf8(s));
@@ -1722,20 +1794,11 @@ void MainWindow::rebuildEditor() {
                     rebuildStack();
                 });
         form->addRow(QStringLiteral("Spectrum"), spec);
-        form->addRow(QStringLiteral("Custom exponent"),
-                     sliderRow(-3, 3, 1, pval(l.params, "customExponent", 0), 0,
-                               set("customExponent")));
-        form->addRow(QStringLiteral("Freq low (cy/px)"),
-                     sliderRow(0, 0.5, 3, pval(l.params, "freqLow", 0.05), 0.05,
-                               set("freqLow")));
-        form->addRow(QStringLiteral("Freq high (cy/px)"),
-                     sliderRow(0, 0.5, 3, pval(l.params, "freqHigh", 0.5), 0.5,
-                               set("freqHigh")));
-        form->addRow(QStringLiteral("Anisotropy"),
-                     sliderRow(0, 1, 2, pval(l.params, "anisotropy", 0), 0,
-                               set("anisotropy")));
-        form->addRow(QStringLiteral("Angle (°)"),
-                     sliderRow(0, 180, 0, pval(l.params, "angle", 0), 0, set("angle")));
+        addNumeric(QStringLiteral("Custom exponent"), "spectral", "customExponent");
+        addNumeric(QStringLiteral("Freq low (cy/px)"), "spectral", "freqLow");
+        addNumeric(QStringLiteral("Freq high (cy/px)"), "spectral", "freqHigh");
+        addNumeric(QStringLiteral("Anisotropy"), "spectral", "anisotropy");
+        addNumeric(QStringLiteral("Angle (°)"), "spectral", "angle");
         auto* toneMod = new QCheckBox;
         toneMod->setChecked(l.params.value("amplitudeModulation", false));
         connect(toneMod, &QCheckBox::toggled, this, [this, &l](bool on) {
@@ -1743,29 +1806,14 @@ void MainWindow::rebuildEditor() {
             rebuildStack();
         });
         form->addRow(QStringLiteral("Tone-modulated"), toneMod);
-        form->addRow(QStringLiteral("Amplitude"),
-                     sliderRow(0, 3, 2, pval(l.params, "amplitude", 1), 1, set("amplitude")));
+        addNumeric(QStringLiteral("Amplitude"), "spectral", "amplitude");
     } else if (l.type == "crystal") {
-        form->addRow(QStringLiteral("Crystal size (px)"),
-                     sliderRow(0.5, 12, 1, pval(l.params, "grainSize", 1.6), 1.6,
-                               set("grainSize")));
-        form->addRow(QStringLiteral("Size variability"),
-                     sliderRow(0, 0.8, 2, pval(l.params, "variability", 0.25), 0.25,
-                               set("variability")));
-        form->addRow(QStringLiteral("Emulsion layers"),
-                     sliderRow(1, 12, 0, pval(l.params, "layers", 6), 6,
-                               [this, &l](double v) {
-                                   l.params["layers"] = static_cast<int>(v);
-                                   rebuildStack();
-                               }));
-        form->addRow(QStringLiteral("Filling"),
-                     sliderRow(0.05, 0.9, 2, pval(l.params, "filling", 0.5), 0.5,
-                               set("filling")));
-        form->addRow(QStringLiteral("Sensitivity (EV)"),
-                     sliderRow(-3, 3, 1, pval(l.params, "sensitivity", 0), 0,
-                               set("sensitivity")));
-        form->addRow(QStringLiteral("Amplitude"),
-                     sliderRow(0, 3, 2, pval(l.params, "amplitude", 1), 1, set("amplitude")));
+        addNumeric(QStringLiteral("Crystal size (px)"), "crystal", "grainSize");
+        addNumeric(QStringLiteral("Size variability"), "crystal", "variability");
+        addNumeric(QStringLiteral("Emulsion layers"), "crystal", "layers"); // count: written as an integer
+        addNumeric(QStringLiteral("Filling"), "crystal", "filling");
+        addNumeric(QStringLiteral("Sensitivity (EV)"), "crystal", "sensitivity");
+        addNumeric(QStringLiteral("Amplitude"), "crystal", "amplitude");
     } else if (l.type == "pointillist") {
         auto sval = [&l](const char* key, const char* def) {
             return QString::fromStdString(
@@ -1820,41 +1868,25 @@ void MainWindow::rebuildEditor() {
         form->addRow(QStringLiteral("Mark type"), markCombo);
         QString mark = sval("markType", "dot");
 
-        form->addRow(QStringLiteral("Size min (px)"),
-                     sliderRow(0.5, 32, 1, pval(l.params, "sizeMin", 1.5), 1.5,
-                               set("sizeMin")));
-        form->addRow(QStringLiteral("Size max (px)"),
-                     sliderRow(0.5, 32, 1, pval(l.params, "sizeMax", 4), 4,
-                               set("sizeMax")));
+        addNumeric(QStringLiteral("Size min (px)"), "pointillist", "sizeMin");
+        addNumeric(QStringLiteral("Size max (px)"), "pointillist", "sizeMax");
         if (mark == "polygon")
-            form->addRow(QStringLiteral("Vertices"),
-                         sliderRow(3, 12, 0, pval(l.params, "vertices", 5), 5,
-                                   set("vertices")));
+            addNumeric(QStringLiteral("Vertices"), "pointillist", "vertices");
         if (mark != "dot") {
-            form->addRow(QStringLiteral("Angle (°)"),
-                         sliderRow(0, 360, 0, pval(l.params, "angle", 0), 0,
-                                   set("angle")));
-            form->addRow(QStringLiteral("Angle range (°)"),
-                         sliderRow(0, 180, 0, pval(l.params, "angleRange", 180),
-                                   180, set("angleRange")));
+            addNumeric(QStringLiteral("Angle (°)"), "pointillist", "angle");
+            addNumeric(QStringLiteral("Angle range (°)"), "pointillist", "angleRange");
         }
-        double legacyWarp = pval(l.params, "warp", 0);
-        form->addRow(QStringLiteral("Warp min"),
-                     sliderRow(0, 1, 2, pval(l.params, "warpMin", legacyWarp),
-                               0, set("warpMin")));
-        form->addRow(QStringLiteral("Warp max"),
-                     sliderRow(0, 1, 2, pval(l.params, "warpMax", legacyWarp),
-                               0, set("warpMax")));
+        // The legacy single "warp" seeds both bounds while they are absent;
+        // Reset still returns to the descriptor default.
+        const double legacyWarp = pval(l.params, "warp", 0);
+        addNumeric(QStringLiteral("Warp min"), "pointillist", "warpMin", "",
+                   std::nullopt, legacyWarp);
+        addNumeric(QStringLiteral("Warp max"), "pointillist", "warpMax", "",
+                   std::nullopt, legacyWarp);
         if (mark == "line") {
-            form->addRow(QStringLiteral("Length min (px)"),
-                         sliderRow(1, 128, 0, pval(l.params, "lengthMin", 8),
-                                   8, set("lengthMin")));
-            form->addRow(QStringLiteral("Length max (px)"),
-                         sliderRow(1, 128, 0, pval(l.params, "lengthMax", 24),
-                                   24, set("lengthMax")));
-            form->addRow(QStringLiteral("Segments"),
-                         sliderRow(1, 8, 0, pval(l.params, "segments", 3), 3,
-                                   set("segments")));
+            addNumeric(QStringLiteral("Length min (px)"), "pointillist", "lengthMin");
+            addNumeric(QStringLiteral("Length max (px)"), "pointillist", "lengthMax");
+            addNumeric(QStringLiteral("Segments"), "pointillist", "segments");
             auto* radial = new QCheckBox;
             radial->setChecked(l.params.value("radial", false));
             connect(radial, &QCheckBox::toggled, this, [this, &l](bool on) {
@@ -1863,12 +1895,8 @@ void MainWindow::rebuildEditor() {
             });
             form->addRow(QStringLiteral("Radial direction"), radial);
         }
-        form->addRow(QStringLiteral("Spacing min (px)"),
-                     sliderRow(1, 64, 1, pval(l.params, "spacingMin", 3), 3,
-                               set("spacingMin")));
-        form->addRow(QStringLiteral("Spacing max (px)"),
-                     sliderRow(1, 128, 1, pval(l.params, "spacingMax", 20), 20,
-                               set("spacingMax")));
+        addNumeric(QStringLiteral("Spacing min (px)"), "pointillist", "spacingMin");
+        addNumeric(QStringLiteral("Spacing max (px)"), "pointillist", "spacingMax");
         auto* invert = new QCheckBox;
         invert->setChecked(l.params.value("invertTone", false));
         connect(invert, &QCheckBox::toggled, this, [this, &l](bool on) {
@@ -1876,9 +1904,7 @@ void MainWindow::rebuildEditor() {
             rebuildStack();
         });
         form->addRow(QStringLiteral("Invert tone response"), invert);
-        form->addRow(QStringLiteral("Phases"),
-                     sliderRow(1, 4, 0, pval(l.params, "phases", 1), 1,
-                               set("phases")));
+        addNumeric(QStringLiteral("Phases"), "pointillist", "phases");
 
         auto* colorCombo = new QComboBox;
         colorCombo->addItems({QStringLiteral("image"), QStringLiteral("fixed"),
@@ -1896,17 +1922,10 @@ void MainWindow::rebuildEditor() {
             form->addRow(QStringLiteral("Mark color"),
                          colorBtn("markColor", 0.0, 0.0, 0.0));
         if (sval("colorMode", "image") == QStringLiteral("jitter"))
-            form->addRow(QStringLiteral("Jitter"),
-                         sliderRow(0, 1, 2, pval(l.params, "jitter", 0.15),
-                                   0.15, set("jitter")));
+            addNumeric(QStringLiteral("Jitter"), "pointillist", "jitter");
         if (sval("colorMode", "image") == QStringLiteral("buckets")) {
-            form->addRow(QStringLiteral("Hue buckets"),
-                         sliderRow(3, 12, 0, pval(l.params, "buckets", 6), 6,
-                                   set("buckets")));
-            form->addRow(QStringLiteral("Bucket saturation"),
-                         sliderRow(0, 1, 2,
-                                   pval(l.params, "bucketSaturation", 0.5),
-                                   0.5, set("bucketSaturation")));
+            addNumeric(QStringLiteral("Hue buckets"), "pointillist", "buckets");
+            addNumeric(QStringLiteral("Bucket saturation"), "pointillist", "bucketSaturation");
         }
         form->addRow(QStringLiteral("Background"),
                      colorBtn("background", 1.0, 1.0, 1.0));
@@ -1934,12 +1953,8 @@ void MainWindow::rebuildEditor() {
         });
         form->addRow(QStringLiteral("Pre-blur"), pb);
         if (preBlur)
-            form->addRow(QStringLiteral("Blur radius (px)"),
-                         sliderRow(0.5, 12, 1, pval(l.params, "blurRadius", 3),
-                                   3, set("blurRadius")));
-        form->addRow(QStringLiteral("Shadow lift"),
-                     sliderRow(0, 0.8, 2, pval(l.params, "lift", 0.35), 0.35,
-                               set("lift")));
+            addNumeric(QStringLiteral("Blur radius (px)"), "inkStipple", "blurRadius");
+        addNumeric(QStringLiteral("Shadow lift"), "inkStipple", "lift");
         auto svalNoise = [&l](const char* key, const char* def) {
             return QString::fromStdString(l.params.value(key, std::string(def)));
         };
@@ -1957,24 +1972,12 @@ void MainWindow::rebuildEditor() {
         form->addRow(QStringLiteral("Seed noise"), noiseCombo);
         QString nt = svalNoise("noiseType", "white");
         if (nt == QStringLiteral("pink") || nt == QStringLiteral("value"))
-            form->addRow(QStringLiteral("Noise scale (px)"),
-                         sliderRow(1, 64, 0, pval(l.params, "noiseScale", 4),
-                                   4, set("noiseScale")));
-        form->addRow(QStringLiteral("Noise amount"),
-                     sliderRow(0, 2, 2, pval(l.params, "noiseAmount", 1), 1,
-                               set("noiseAmount")));
-        form->addRow(QStringLiteral("Dot growth (px)"),
-                     sliderRow(0, 6, 1, pval(l.params, "minRadius", 1.5), 1.5,
-                               set("minRadius")));
-        form->addRow(QStringLiteral("Ripple amount (px)"),
-                     sliderRow(0, 8, 1, pval(l.params, "rippleAmount", 2.5),
-                               2.5, set("rippleAmount")));
-        form->addRow(QStringLiteral("Ripple scale (px)"),
-                     sliderRow(2, 64, 0, pval(l.params, "rippleScale", 9), 9,
-                               set("rippleScale")));
-        form->addRow(QStringLiteral("Sharpen"),
-                     sliderRow(0, 2, 2, pval(l.params, "sharpen", 0.4), 0.4,
-                               set("sharpen")));
+            addNumeric(QStringLiteral("Noise scale (px)"), "inkStipple", "noiseScale");
+        addNumeric(QStringLiteral("Noise amount"), "inkStipple", "noiseAmount");
+        addNumeric(QStringLiteral("Dot growth (px)"), "inkStipple", "minRadius");
+        addNumeric(QStringLiteral("Ripple amount (px)"), "inkStipple", "rippleAmount");
+        addNumeric(QStringLiteral("Ripple scale (px)"), "inkStipple", "rippleScale");
+        addNumeric(QStringLiteral("Sharpen"), "inkStipple", "sharpen");
         auto svalInk = [&l](const char* key, const char* def) {
             return QString::fromStdString(l.params.value(key, std::string(def)));
         };
@@ -2058,35 +2061,16 @@ void MainWindow::rebuildEditor() {
                     QTimer::singleShot(0, this, [this] { rebuildEditor(); });
                 });
         form->addRow(QStringLiteral("Placement"), placeCombo);
-        form->addRow(QStringLiteral("Spacing (px)"),
-                     sliderRow(4, 64, 1, pval(l.params, "spacing", 16), 16,
-                               set("spacing")));
+        addNumeric(QStringLiteral("Spacing (px)"), "voronoiStipple", "spacing");
         if (svalP("placement", "relax") == QStringLiteral("adaptive"))
-            form->addRow(QStringLiteral("Hysteresis"),
-                         sliderRow(0.05, 1.5, 2,
-                                   pval(l.params, "hysteresis", 0.6), 0.6,
-                                   set("hysteresis")));
-        form->addRow(QStringLiteral("Max radius (px)"),
-                     sliderRow(0, 24, 1, pval(l.params, "maxRadius", 0), 0,
-                               set("maxRadius")));
-        form->addRow(QStringLiteral("Relax iterations"),
-                     sliderRow(0, 12, 0, pval(l.params, "iterations", 8), 8,
-                               set("iterations")));
-        form->addRow(QStringLiteral("Samples / site"),
-                     sliderRow(8, 96, 0, pval(l.params, "samples", 32), 32,
-                               set("samples")));
-        form->addRow(QStringLiteral("Dot scale"),
-                     sliderRow(0.25, 2, 2, pval(l.params, "dotScale", 1), 1,
-                               set("dotScale")));
-        form->addRow(QStringLiteral("Min radius (px)"),
-                     sliderRow(0, 4, 2, pval(l.params, "minRadius", 0.5), 0.5,
-                               set("minRadius")));
-        form->addRow(QStringLiteral("Jitter"),
-                     sliderRow(0, 1, 2, pval(l.params, "jitter", 1), 1,
-                               set("jitter")));
-        form->addRow(QStringLiteral("Tone gamma"),
-                     sliderRow(0.25, 4, 2, pval(l.params, "gamma", 1), 1,
-                               set("gamma")));
+            addNumeric(QStringLiteral("Hysteresis"), "voronoiStipple", "hysteresis");
+        addNumeric(QStringLiteral("Max radius (px)"), "voronoiStipple", "maxRadius");
+        addNumeric(QStringLiteral("Relax iterations"), "voronoiStipple", "iterations");
+        addNumeric(QStringLiteral("Samples / site"), "voronoiStipple", "samples");
+        addNumeric(QStringLiteral("Dot scale"), "voronoiStipple", "dotScale");
+        addNumeric(QStringLiteral("Min radius (px)"), "voronoiStipple", "minRadius");
+        addNumeric(QStringLiteral("Jitter"), "voronoiStipple", "jitter");
+        addNumeric(QStringLiteral("Tone gamma"), "voronoiStipple", "gamma");
         auto* invT = new QCheckBox;
         invT->setChecked(l.params.value("invertTone", false));
         invT->setToolTip(QStringLiteral(
@@ -2153,15 +2137,9 @@ void MainWindow::rebuildEditor() {
         });
         form->addRow(QStringLiteral("Dots over photo"), overV);
     } else if (l.type == "saltPepper") {
-        form->addRow(QStringLiteral("Amount"),
-                     sliderRow(0, 0.25, 3, pval(l.params, "amount", 0.03),
-                               0.03, set("amount")));
-        form->addRow(QStringLiteral("Salt / pepper balance"),
-                     sliderRow(0, 1, 2, pval(l.params, "balance", 0.5), 0.5,
-                               set("balance")));
-        form->addRow(QStringLiteral("Speck size (px)"),
-                     sliderRow(1, 4, 0, pval(l.params, "size", 1), 1,
-                               set("size")));
+        addNumeric(QStringLiteral("Amount"), "saltPepper", "amount");
+        addNumeric(QStringLiteral("Salt / pepper balance"), "saltPepper", "balance");
+        addNumeric(QStringLiteral("Speck size (px)"), "saltPepper", "size");
         auto* colorful = new QCheckBox;
         colorful->setChecked(l.params.value("colorful", false));
         colorful->setToolTip(QStringLiteral(
@@ -2200,56 +2178,63 @@ void MainWindow::rebuildEditor() {
                                : bm == QStringLiteral("zoom")
                                      ? QStringLiteral("Reach (%)")
                                      : QStringLiteral("Radius (px)");
-        form->addRow(radLabel,
-                     sliderRow(0.5, 64, 1, pval(l.params, "radius", 6), 6,
-                               set("radius")));
+        // The radius means (and is bounded) differently per algorithm, so the
+        // descriptor VARIANT is the mode; ranges, precision and the integer
+        // Kuwahara window all come from it. An unknown stored mode (which the
+        // engine rejects anyway) falls back to the gaussian descriptor.
+        std::string mode = bm.toStdString();
+        if (!findParameterSpec("blur", "radius", mode)) mode = "gaussian";
+        // Surface and Kuwahara cap the radius at 16 (Kuwahara also rounds it up
+        // to an integer window). A stored value the engine would not use as-is
+        // - e.g. 40 carried over from Gaussian - is SHOWN as the effective
+        // value; an ordinary in-range value stays exactly as stored.
+        std::optional<double> shownRadius;
+        if (mode == "surface" || mode == "kuwahara") {
+            const double stored = pval(l.params, "radius",
+                                       findParameterSpec("blur", "radius", mode)->def);
+            const float effective = effectiveBlurRadius(blurModeFromString(mode),
+                                                        static_cast<float>(stored));
+            if (effective != static_cast<float>(stored)) shownRadius = effective;
+        }
+        addNumeric(radLabel, "blur", "radius", mode.c_str(), std::nullopt,
+                   std::nullopt, shownRadius);
         if (bm == QStringLiteral("motion"))
-            form->addRow(QStringLiteral("Angle (°)"),
-                         sliderRow(0, 180, 0, pval(l.params, "angle", 0), 0,
-                                   set("angle")));
+            addNumeric(QStringLiteral("Angle (°)"), "blur", "angle", "motion");
         if (bm == QStringLiteral("surface"))
-            form->addRow(QStringLiteral("Edge threshold"),
-                         sliderRow(0.01, 1, 2, pval(l.params, "threshold", 0.15),
-                                   0.15, set("threshold")));
+            addNumeric(QStringLiteral("Edge threshold"), "blur", "threshold", "surface");
         if (bm == QStringLiteral("bokeh"))
-            form->addRow(QStringLiteral("Highlight boost"),
-                         sliderRow(1, 3, 2, pval(l.params, "highlightBoost", 1),
-                                   1, set("highlightBoost")));
+            addNumeric(QStringLiteral("Highlight boost"), "blur", "highlightBoost", "bokeh");
     } else if (l.type == "blackWhite") {
         // Photoshop-style per-hue tonal remapping of everything below this
         // layer. 3 washes a hue to white; -2 crushes it to black.
-        static const struct { const char* key; const char* name; double def; }
-            kBw[] = {{"reds", "Reds", 0.40},       {"yellows", "Yellows", 0.60},
-                     {"greens", "Greens", 0.40},   {"cyans", "Cyans", 0.60},
-                     {"blues", "Blues", 0.20},     {"magentas", "Magentas", 0.80}};
-        for (const auto& row : kBw)
-            form->addRow(QString::fromUtf8(row.name),
-                         sliderRow(-2, 3, 2, pval(l.params, row.key, row.def),
-                                   row.def, set(row.key)));
+        addNumeric(QStringLiteral("Reds"), "blackWhite", "reds");
+        addNumeric(QStringLiteral("Yellows"), "blackWhite", "yellows");
+        addNumeric(QStringLiteral("Greens"), "blackWhite", "greens");
+        addNumeric(QStringLiteral("Cyans"), "blackWhite", "cyans");
+        addNumeric(QStringLiteral("Blues"), "blackWhite", "blues");
+        addNumeric(QStringLiteral("Magentas"), "blackWhite", "magentas");
+        addOpacity();
+        editorLayout_->addWidget(box);
+        editorLayout_->addStretch(1);
+        return; // no blend/seed/grain-response rows for adjustments
     } else if (l.type == "highPass") {
-        form->addRow(QStringLiteral("Radius (px)"),
-                     sliderRow(0.5, 60, 1, pval(l.params, "radius", 8), 8,
-                               set("radius")));
-        form->addRow(QStringLiteral("Amount"),
-                     sliderRow(0, 4, 2, pval(l.params, "amount", 1), 1,
-                               set("amount")));
+        addNumeric(QStringLiteral("Radius (px)"), "highPass", "radius");
+        addNumeric(QStringLiteral("Amount"), "highPass", "amount");
     } else if (l.type == "invert") {
-        form->addRow(QStringLiteral("Amount"),
-                     sliderRow(0, 1, 2, pval(l.params, "amount", 1), 1,
-                               set("amount")));
+        addNumeric(QStringLiteral("Amount"), "invert", "amount");
+        addOpacity();
+        editorLayout_->addWidget(box);
+        editorLayout_->addStretch(1);
+        return; // adjustments: no blend/seed/grain-response rows
     } else if (l.type == "hueSat") {
-        form->addRow(QStringLiteral("Hue"),
-                     sliderRow(-180, 180, 0, pval(l.params, "hue", 0), 0,
-                               set("hue")));
-        form->addRow(QStringLiteral("Saturation"),
-                     sliderRow(-1, 1, 2, pval(l.params, "saturation", 0), 0,
-                               set("saturation")));
-        form->addRow(QStringLiteral("Vibrancy"),
-                     sliderRow(-1, 1, 2, pval(l.params, "vibrancy", 0), 0,
-                               set("vibrancy")));
-        form->addRow(QStringLiteral("Lightness"),
-                     sliderRow(-1, 1, 2, pval(l.params, "lightness", 0), 0,
-                               set("lightness")));
+        addNumeric(QStringLiteral("Hue"), "hueSat", "hue");
+        addNumeric(QStringLiteral("Saturation"), "hueSat", "saturation");
+        addNumeric(QStringLiteral("Vibrancy"), "hueSat", "vibrancy");
+        addNumeric(QStringLiteral("Lightness"), "hueSat", "lightness");
+        addOpacity();
+        editorLayout_->addWidget(box);
+        editorLayout_->addStretch(1);
+        return;
     } else if (l.type == "gradientMap") {
         // Luma -> 3-stop gradient: the general form of duotone/toning that
         // used to hide inside the stipple layers' ink/paper colors.
@@ -2283,185 +2268,132 @@ void MainWindow::rebuildEditor() {
                     });
             form->addRow(label, btn);
         };
-        colorRow("shadowColor", 0.05, 0.02, 0.10, QStringLiteral("Shadows"));
-        colorRow("midColor", 0.55, 0.30, 0.25, QStringLiteral("Midtones"));
-        colorRow("highColor", 0.98, 0.94, 0.85, QStringLiteral("Highlights"));
-        form->addRow(QStringLiteral("Mid position"),
-                     sliderRow(0.05, 0.95, 2, pval(l.params, "midPos", 0.5),
-                               0.5, set("midPos")));
+        // Fallbacks match GradientMapParams' engine defaults (black/mid-gray/
+        // white, grain/adjust_layers.h) exactly: a layer with these keys
+        // absent renders black/gray/white, so the swatch shown before the
+        // user ever picks a color must match, not a stylistic warm default.
+        colorRow("shadowColor", 0.0, 0.0, 0.0, QStringLiteral("Shadows"));
+        colorRow("midColor", 0.5, 0.5, 0.5, QStringLiteral("Midtones"));
+        colorRow("highColor", 1.0, 1.0, 1.0, QStringLiteral("Highlights"));
+        addNumeric(QStringLiteral("Mid position"), "gradientMap", "midPos");
+        addOpacity();
+        editorLayout_->addWidget(box);
+        editorLayout_->addStretch(1);
+        return;
     } else if (l.type == "halation") {
-        form->addRow(QStringLiteral("Threshold"),
-                     sliderRow(0, 0.99, 2, pval(l.params, "threshold", 0.65), 0.65,
-                               set("threshold")));
-        form->addRow(QStringLiteral("Radius (µm)"),
-                     sliderRow(20, 2000, 0, pval(l.params, "radius", 600), 600,
-                               set("radius")));
-        form->addRow(QStringLiteral("Strength"),
-                     sliderRow(0, 2, 2, pval(l.params, "strength", 0.6), 0.6,
-                               set("strength")));
-        // tint stored as [r,g,b]; expose as three sliders
-        auto tint = [&l](int i, double def) {
+        addNumeric(QStringLiteral("Threshold"), "halation", "threshold");
+        addNumeric(QStringLiteral("Radius (µm)"), "halation", "radius");
+        addNumeric(QStringLiteral("Strength"), "halation", "strength");
+        // tint stored as [r,g,b]; expose as three controls. A missing component
+        // falls back to its descriptor default.
+        static const char* const kTintKeys[3] = {"tint.r", "tint.g", "tint.b"};
+        auto tintDefault = [](int i) {
+            const ParameterSpec* s = findParameterSpec("halation", kTintKeys[i]);
+            return s ? s->def : 0.0;
+        };
+        auto tint = [&l, tintDefault](int i) {
             if (l.params.contains("tint") && l.params["tint"].is_array() &&
                 l.params["tint"].size() == 3 && l.params["tint"][i].is_number())
                 return l.params["tint"][i].get<double>();
-            return def;
+            return tintDefault(i);
         };
-        auto setTint = [this, &l, tint](int i) {
-            return [this, &l, tint, i](double v) {
-                json t = json::array(
-                    {tint(0, 1.0), tint(1, 0.30), tint(2, 0.12)});
+        auto setTint = [&l, tint](int i) {
+            return [&l, tint, i](double v) {
+                json t = json::array({tint(0), tint(1), tint(2)});
                 t[i] = v;
                 l.params["tint"] = t;
-                rebuildStack();
             };
         };
-        form->addRow(QStringLiteral("Tint red"),
-                     sliderRow(0, 1, 2, tint(0, 1.0), 1.0, setTint(0)));
-        form->addRow(QStringLiteral("Tint green"),
-                     sliderRow(0, 1, 2, tint(1, 0.30), 0.30, setTint(1)));
-        form->addRow(QStringLiteral("Tint blue"),
-                     sliderRow(0, 1, 2, tint(2, 0.12), 0.12, setTint(2)));
+        auto addTint = [&tint, &setTint, &addNumericField](const QString& label,
+                                                          const char* key) {
+            const char suffix = key[std::strlen("tint.")];
+            const int i = suffix == 'r' ? 0 : suffix == 'g' ? 1 : 2;
+            addNumericField(label, "halation", key, tint(i), setTint(i));
+        };
+        addTint(QStringLiteral("Tint red"), "tint.r");
+        addTint(QStringLiteral("Tint green"), "tint.g");
+        addTint(QStringLiteral("Tint blue"), "tint.b");
     }
 
-    // ---- MODEL ------------------------------------------------------
-    // The layer's own controls, headerless: the panel title above already
-    // names the layer, so the rows you came for sit at the top of the body.
-    editorLayout_->addWidget(box);
-
-    // ---- BLENDING ---------------------------------------------------
-    // How this layer joins the chain. Opacity and blend mode also live on
-    // the node itself, so nothing here is out of reach when collapsed.
-    {
-        auto* body = addEditorSection(editorLayout_, QStringLiteral("BLENDING"),
-                                      QStringLiteral("blend"), true);
-        auto* bf = new QFormLayout(body);
-        bf->setContentsMargins(0, 2, 0, 6);
-        bf->setLabelAlignment(Qt::AlignRight);
-
-        if (hasInput) {
-            // Signal routing: what this layer's image context is.
-            auto* inputCombo = new QComboBox;
-            inputCombo->addItem(QStringLiteral("original image"));
-            inputCombo->addItem(QStringLiteral("composite below"));
-            inputCombo->setCurrentIndex(l.input == "composite" ? 1 : 0);
-            inputCombo->setToolTip(QStringLiteral(
-                "original image: parallel tap — this layer renders from the "
-                "source photo and its result sums into the chain.\ncomposite "
-                "below: serial — everything beneath is rendered first and "
-                "becomes this layer's input (stipple the stipple)."));
-            connect(inputCombo, &QComboBox::currentIndexChanged, this,
-                    [this, &l](int idx) {
-                        l.input = idx == 1 ? "composite" : "original";
-                        rebuildStack();
-                        // Deferred: rebuilding the editor deletes the emitting
-                        // combo; doing that inside its own signal is UB.
-                        QTimer::singleShot(0, this, [this] {
-                            refreshLayerList(selectedLayer_);
-                        });
-                    });
-            bf->addRow(QStringLiteral("Input"), inputCombo);
-        }
-
-        bf->addRow(QStringLiteral("Opacity"),
-                   sliderRow(0, 1, 2, l.opacity, 1.0, [this, &l](double v) {
-                       l.opacity = v;
-                       rebuildStack();
-                   }));
-
-        if (hasBlendMode) {
-            auto* blendCombo = new QComboBox;
-            for (const char* b : kBlendNames)
-                blendCombo->addItem(QString::fromUtf8(b));
-            blendCombo->setCurrentText(QString::fromStdString(l.blendMode));
-            connect(blendCombo, &QComboBox::currentTextChanged, this,
-                    [this, &l](const QString& s) {
-                        l.blendMode = s.toStdString();
-                        rebuildStack();
-                    });
-            bf->addRow(QStringLiteral("Blend mode"), blendCombo);
-        }
-    }
-
-    // ---- RESPONSE ---------------------------------------------------
-    // Where this layer is allowed to show. Grain response and Blend If are
-    // multiplied into the SAME per-pixel weight by the engine, so they
-    // belong in one group rather than ten rows apart.
-    {
-        auto* body = addEditorSection(editorLayout_, QStringLiteral("RESPONSE"),
-                                      QStringLiteral("response"), true);
-        auto* rf = new QFormLayout(body);
-        rf->setContentsMargins(0, 2, 0, 6);
-        rf->setLabelAlignment(Qt::AlignRight);
-
-        if (hasResponse) {
-            rf->addRow(QStringLiteral("Shadow grain"),
-                       sliderRow(0, 2, 2, l.shadows, 1.0, [this, &l](double v) {
-                           l.shadows = v;
-                           rebuildStack();
-                       }));
-            rf->addRow(QStringLiteral("Highlight grain"),
-                       sliderRow(0, 2, 2, l.highlights, 1.0,
-                                 [this, &l](double v) {
-                                     l.highlights = v;
-                                     rebuildStack();
-                                 }));
-            static const char* chName[3] = {"Red grain", "Green grain",
-                                            "Blue grain"};
-            for (int c = 0; c < 3; ++c)
-                rf->addRow(QString::fromUtf8(chName[c]),
-                           sliderRow(0, 2, 2, l.chGain[c], 1.0,
-                                     [this, &l, c](double v) {
-                                         l.chGain[c] = v;
-                                         rebuildStack();
-                                     }));
-        }
-
-        // Blend If is universal — the engine gates adjustment layers too.
-        auto addBar = [&](const QString& label, double* vals) {
-            auto* bar = new BlendIfBar;
-            bar->setToolTip(QStringLiteral("Double-click a handle to reset"));
-            bar->setValues({static_cast<float>(vals[0]),
-                            static_cast<float>(vals[1]),
-                            static_cast<float>(vals[2]),
-                            static_cast<float>(vals[3])});
-            connect(bar, &BlendIfBar::valuesChanged, this, [this, bar, vals] {
-                auto v = bar->values();
-                for (int i = 0; i < 4; ++i) vals[i] = v[static_cast<size_t>(i)];
+    // common controls (commit-only wiring: nothing below rebuilds the
+    // stack from a live/drag signal; see GestureCommit/valuesCommitted)
+    addOpacity();
+    auto* blendCombo = new QComboBox;
+    for (const char* b : kBlendNames) blendCombo->addItem(QString::fromUtf8(b));
+    blendCombo->setCurrentText(QString::fromStdString(l.blendMode));
+    connect(blendCombo, &QComboBox::currentTextChanged, this,
+            [this, &l](const QString& s) {
+                l.blendMode = s.toStdString();
                 rebuildStack();
             });
-            rf->addRow(label, bar);
-        };
-        addBar(QStringLiteral("Blend if · this layer"), l.blendIfThis);
-        addBar(QStringLiteral("Blend if · underlying"), l.blendIfUnder);
-    }
+    form->addRow(QStringLiteral("Blend mode"), blendCombo);
 
-    // ---- SEED -------------------------------------------------------
-    if (hasSeed) {
-        auto* body = addEditorSection(editorLayout_, QStringLiteral("SEED"),
-                                      QStringLiteral("seed"), true);
-        auto* sf = new QFormLayout(body);
-        sf->setContentsMargins(0, 2, 0, 6);
-        sf->setLabelAlignment(Qt::AlignRight);
-        auto* seedHost = new QWidget;
-        auto* seedLay = new QHBoxLayout(seedHost);
-        seedLay->setContentsMargins(0, 0, 0, 0);
-        auto* seedSpin = new QSpinBox;
-        seedSpin->setRange(0, 2147483647);
-        seedSpin->setValue(static_cast<int>(pval(l.params, "seed", 1)));
-        connect(seedSpin, &QSpinBox::valueChanged, this, [this, &l](int v) {
-            l.params["seed"] = v;
+    // Signal routing: what this layer's image context is.
+    auto* inputCombo = new QComboBox;
+    inputCombo->addItem(QStringLiteral("original image"));
+    inputCombo->addItem(QStringLiteral("composite below"));
+    inputCombo->setCurrentIndex(l.input == "composite" ? 1 : 0);
+    inputCombo->setToolTip(QStringLiteral(
+        "original image: parallel tap — this layer renders from the source "
+        "photo and its result sums into the chain.\ncomposite below: serial "
+        "— everything beneath is rendered first and becomes this layer's "
+        "input (stipple the stipple)."));
+    connect(inputCombo, &QComboBox::currentIndexChanged, this,
+            [this, &l](int idx) {
+                l.input = idx == 1 ? "composite" : "original";
+                rebuildStack();
+                // Deferred: rebuilding the editor deletes the emitting
+                // combo; doing that inside its own signal is UB.
+                QTimer::singleShot(0, this,
+                                   [this] { refreshLayerList(selectedLayer_); });
+            });
+    form->addRow(QStringLiteral("Input"), inputCombo);
+
+    // Blend If: tonal gating of this layer's contribution (committed
+    // gestures only — live drags never rebuild).
+    auto* bifBox = new QGroupBox(QStringLiteral("BLEND IF"));
+    bifBox->setToolTip(QStringLiteral("Double-click a handle to reset"));
+    auto* bifForm = new QFormLayout(bifBox);
+    auto addBar = [&](const QString& label, double* vals) {
+        auto* bar = new BlendIfBar;
+        bar->setValues({static_cast<float>(vals[0]), static_cast<float>(vals[1]),
+                        static_cast<float>(vals[2]), static_cast<float>(vals[3])});
+        connect(bar, &BlendIfBar::valuesCommitted, this, [this, bar, vals] {
+            auto v = bar->values();
+            for (int i = 0; i < 4; ++i) vals[i] = v[static_cast<size_t>(i)];
             rebuildStack();
         });
-        auto* dice = new QPushButton(QStringLiteral("Randomize"));
-        connect(dice, &QPushButton::clicked, seedSpin, [seedSpin] {
-            seedSpin->setValue(
-                QRandomGenerator::global()->bounded(1, 2147483647));
-        });
-        seedLay->addWidget(seedSpin, 1);
-        seedLay->addWidget(dice);
-        sf->addRow(QStringLiteral("Seed"), seedHost);
+        bifForm->addRow(label, bar);
+    };
+    addBar(QStringLiteral("This layer"), l.blendIfThis);
+    addBar(QStringLiteral("Underlying"), l.blendIfUnder);
+    form->addRow(bifBox);
+
+    // Grain response: how strongly this layer's grain shows in shadows vs
+    // highlights, and per-channel weighting. Only meaningful for additive
+    // grain layers — replacement-style stipples would just ghost.
+    // (uses the function-scope replacementStyle above)
+    if (!replacementStyle) {
+    addNumericField(QStringLiteral("Shadow grain"), "layer", "shadows", l.shadows,
+                    [&l](double v) { l.shadows = v; });
+    addNumericField(QStringLiteral("Highlight grain"), "layer", "highlights",
+                    l.highlights, [&l](double v) { l.highlights = v; });
+    addChannelGain(QStringLiteral("Red grain"), "channelGain.r");
+    addChannelGain(QStringLiteral("Green grain"), "channelGain.g");
+    addChannelGain(QStringLiteral("Blue grain"), "channelGain.b");
     }
 
+    // Only models that actually consume a seed get one (highPass and the
+    // deterministic layers do not). The editor reads and writes the full
+    // uint64 exactly — no double/int narrowing.
+    if (layerTypeUsesSeed(l.type))
+        form->addRow(QStringLiteral("Seed"),
+                     seedEditRow(paramsSeed(l.params), [this, &l](uint64_t v) {
+                         l.params["seed"] = v;
+                         rebuildStack();
+                     }));
+
+    editorLayout_->addWidget(box);
     editorLayout_->addStretch(1);
     // One exit: every layer type finally gets the elide treatment.
     relaxColumnWidth(editorHost_);
@@ -2503,24 +2435,56 @@ void MainWindow::rebuildBaseEditor() {
         return leftStack_;
     };
 
-    // Helpers reading/writing nested keys of baseJson_.
-    auto get = [this](std::initializer_list<const char*> path, double def) {
+    // Helpers reading/writing nested keys of baseJson_ by dotted path
+    // ("clarity.amount" is baseJson_["clarity"]["amount"]); the descriptor key
+    // IS that path.
+    auto splitPath = [](const std::string& dotted) {
+        std::vector<std::string> keys;
+        size_t start = 0;
+        for (;;) {
+            size_t dot = dotted.find('.', start);
+            keys.push_back(dotted.substr(start, dot == std::string::npos
+                                                    ? std::string::npos
+                                                    : dot - start));
+            if (dot == std::string::npos) break;
+            start = dot + 1;
+        }
+        return keys;
+    };
+    auto get = [this, splitPath](const std::string& dotted, double def) {
         const json* j = &baseJson_;
-        for (const char* k : path) {
+        for (const std::string& k : splitPath(dotted)) {
             if (!j->is_object() || !j->contains(k)) return def;
             j = &(*j)[k];
         }
         return j->is_number() ? j->get<double>() : def;
     };
-    auto setp = [this](std::initializer_list<const char*> path) {
-        std::vector<std::string> keys(path.begin(), path.end());
+    auto setp = [this, splitPath](const std::string& dotted) {
+        std::vector<std::string> keys = splitPath(dotted);
         return [this, keys](double v) {
             json* j = &baseJson_;
             for (size_t i = 0; i + 1 < keys.size(); ++i)
                 j = &(*j)[keys[i]];
             (*j)[keys.back()] = v;
-            rebuildStack();
         };
+    };
+    // Descriptor-driven base row: shows the stored value (the descriptor
+    // default when absent, never pre-rounded) and writes on commit only.
+    auto addBase = [this, &get, &setp](QFormLayout* f, const QString& label,
+                                       const char* key) {
+        const ParameterSpec* spec = findParameterSpec("base", key);
+        if (!spec) {
+            qWarning("no ParameterSpec for base.%s", key);
+            return;
+        }
+        auto* control = new NumericControl(*spec, get(key, spec->def));
+        auto commit = setp(key);
+        connect(control, &NumericControl::valueCommitted, this,
+                [this, commit](double v) {
+                    commit(v);
+                    rebuildStack(); // the one rebuild for this committed edit
+                });
+        f->addRow(label, control);
     };
 
     // Each movable module is added to its home column (drag a header to
@@ -2558,49 +2522,38 @@ void MainWindow::rebuildBaseEditor() {
             "Recover clipped highlights during RAW development. Blend "
             "reconstructs them from the unclipped channels; Rebuild is more "
             "aggressive. Changing this re-develops the file."));
-        connect(hl, &QComboBox::currentIndexChanged, this, [this](int i) {
-            int m = i == 0 ? 0 : i == 1 ? 2 : 3;
-            QSettings().setValue(QStringLiteral("rawHighlight"), m);
-            QString rp = doc_ ? doc_->path() : QString();
-            if (!rp.isEmpty())
-                QTimer::singleShot(0, this, [this, rp] { openImagePath(rp); });
+        QPointer<QComboBox> rawCombo(hl);
+        connect(hl, &QComboBox::currentIndexChanged, this, [this, rawCombo](int i) {
+            const int m = i == 0 ? 0 : i == 1 ? 2 : 3;
+            // Deferred: a long decode or a modal error box must not run
+            // inside the combo's own signal.
+            QTimer::singleShot(0, this, [this, rawCombo, m] {
+                if (redevelopRaw(m) || !rawCombo) return;
+                // Failed: show the mode the document really has.
+                const int had = rawDevelopOptions().highlightMode;
+                QSignalBlocker block(rawCombo);
+                rawCombo->setCurrentIndex(had == 0 ? 0 : had == 2 ? 1 : 2);
+            });
         });
         rrf->addRow(QStringLiteral("Highlights"), hl);
     }
     auto* toneBody = addPanel(QStringLiteral("tone"), QStringLiteral("TONE"));
     auto* tf = new QFormLayout(toneBody);
-    tf->addRow(QStringLiteral("Gamma"),
-               sliderRow(0.2, 3, 2, get({"gamma"}, 1.0), 1.0, setp({"gamma"})));
-    tf->addRow(QStringLiteral("Brightness"),
-               sliderRow(-1, 1, 2, get({"brightness"}, 0.0), 0.0, setp({"brightness"})));
-    tf->addRow(QStringLiteral("Contrast"),
-               sliderRow(-1, 1, 2, get({"contrast"}, 0.0), 0.0, setp({"contrast"})));
-    tf->addRow(QStringLiteral("Highlights"),
-               sliderRow(-1, 1, 2, get({"highlights"}, 0.0), 0.0,
-                         setp({"highlights"})));
-    tf->addRow(QStringLiteral("Shadows"),
-               sliderRow(-1, 1, 2, get({"shadows"}, 0.0), 0.0,
-                         setp({"shadows"})));
-    tf->addRow(QStringLiteral("Clarity"),
-               sliderRow(-1, 1, 2, get({"clarity", "amount"}, 0.0), 0.0,
-                         setp({"clarity", "amount"})));
+    addBase(tf, QStringLiteral("Gamma"), "gamma");
+    addBase(tf, QStringLiteral("Brightness"), "brightness");
+    addBase(tf, QStringLiteral("Contrast"), "contrast");
+    addBase(tf, QStringLiteral("Highlights"), "highlights");
+    addBase(tf, QStringLiteral("Shadows"), "shadows");
+    addBase(tf, QStringLiteral("Clarity"), "clarity.amount");
 
     // Capture One-style HDR toning: strong highlight recovery / shadow lift
     // plus white and black point shaping, distinct from the fine TONE bells.
     auto* hdrBody = addPanel(QStringLiteral("hdr"), QStringLiteral("HDR"));
     auto* hf = new QFormLayout(hdrBody);
-    hf->addRow(QStringLiteral("Highlight"),
-               sliderRow(0, 1, 2, get({"hdr", "highlight"}, 0.0), 0.0,
-                         setp({"hdr", "highlight"})));
-    hf->addRow(QStringLiteral("Shadow"),
-               sliderRow(0, 1, 2, get({"hdr", "shadow"}, 0.0), 0.0,
-                         setp({"hdr", "shadow"})));
-    hf->addRow(QStringLiteral("White"),
-               sliderRow(-1, 1, 2, get({"hdr", "white"}, 0.0), 0.0,
-                         setp({"hdr", "white"})));
-    hf->addRow(QStringLiteral("Black"),
-               sliderRow(-1, 1, 2, get({"hdr", "black"}, 0.0), 0.0,
-                         setp({"hdr", "black"})));
+    addBase(hf, QStringLiteral("Highlight"), "hdr.highlight");
+    addBase(hf, QStringLiteral("Shadow"), "hdr.shadow");
+    addBase(hf, QStringLiteral("White"), "hdr.white");
+    addBase(hf, QStringLiteral("Black"), "hdr.black");
 
     // Histogram-backed Levels editor (RGB + per-channel tabs).
     auto* levelsBody =
@@ -2628,7 +2581,7 @@ void MainWindow::rebuildBaseEditor() {
                     levelsW_->setValues(c + 1, readLevels(lv[chKeys[c]]));
         }
     }
-    connect(levelsW_, &LevelsWidget::valuesChanged, this, [this] {
+    connect(levelsW_, &LevelsWidget::valuesCommitted, this, [this] {
         auto writeLevels = [](json& lv, const LevelsWidget::Values& v) {
             lv["inBlack"] = v.inBlack;
             lv["inWhite"] = v.inWhite;
@@ -2668,13 +2621,17 @@ void MainWindow::rebuildBaseEditor() {
                                            "curveGreen", "curveBlue"};
         for (int ch = 0; ch < 5; ++ch) {
             if (!baseJson_.contains(curveKeys[ch])) continue;
+            // Use the same canonical parser the engine uses (core/stack.h)
+            // so the editor accepts the object {x, y} form exactly like
+            // the pair [x, y] form, instead of indexing the JSON value as
+            // a raw array (which throws on the object form).
             std::vector<QPointF> pts;
-            for (const auto& pt : baseJson_[curveKeys[ch]])
-                pts.emplace_back(pt[0].get<double>(), pt[1].get<double>());
+            for (const CurvePoint& p : curveFromJson(baseJson_[curveKeys[ch]]).points())
+                pts.emplace_back(p.x, p.y);
             curveW_->setPoints(ch, pts);
         }
     }
-    connect(curveW_, &CurveWidget::pointsChanged, this, [this] {
+    connect(curveW_, &CurveWidget::pointsCommitted, this, [this] {
         static const char* curveKeys[5] = {"curve", "curveLuma", "curveRed",
                                            "curveGreen", "curveBlue"};
         for (int ch = 0; ch < 5; ++ch) {
@@ -2694,16 +2651,10 @@ void MainWindow::rebuildBaseEditor() {
 
     auto* colorBody = addPanel(QStringLiteral("color"), QStringLiteral("COLOR"));
     auto* of = new QFormLayout(colorBody);
-    of->addRow(QStringLiteral("Temperature"),
-               sliderRow(-1, 1, 2, get({"whiteBalance", "temp"}, 0.0), 0.0,
-                         setp({"whiteBalance", "temp"})));
-    of->addRow(QStringLiteral("Tint"),
-               sliderRow(-1, 1, 2, get({"whiteBalance", "tint"}, 0.0), 0.0,
-                         setp({"whiteBalance", "tint"})));
-    of->addRow(QStringLiteral("Saturation"),
-               sliderRow(-1, 1, 2, get({"saturation"}, 0.0), 0.0, setp({"saturation"})));
-    of->addRow(QStringLiteral("Vibrancy"),
-               sliderRow(-1, 1, 2, get({"vibrancy"}, 0.0), 0.0, setp({"vibrancy"})));
+    addBase(of, QStringLiteral("Temperature"), "whiteBalance.temp");
+    addBase(of, QStringLiteral("Tint"), "whiteBalance.tint");
+    addBase(of, QStringLiteral("Saturation"), "saturation");
+    addBase(of, QStringLiteral("Vibrancy"), "vibrancy");
 
     leftStack_->applySavedState(); // restore saved order + collapsed flags
     rightStack_->applySavedState();

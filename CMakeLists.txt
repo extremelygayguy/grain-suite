@@ -44,6 +44,10 @@ add_library(graincore STATIC
   src/core/base_adjust.cpp
   src/core/stack.cpp
   src/core/preset_validation.cpp
+  src/core/parameter_spec.cpp
+  src/core/numeric_edit.cpp
+  src/core/numeric_control.cpp
+  src/core/source_document.cpp
   src/core/pipeline.cpp
   src/core/working_pixels.cpp
   src/core/render_plan.cpp
@@ -167,6 +171,10 @@ if(Qt6_FOUND)
     src/gui/flow_diagram.h
     src/gui/blendif_bar.cpp
     src/gui/blendif_bar.h
+    src/gui/seed_edit.cpp
+    src/gui/seed_edit.h
+    src/gui/numeric_control.cpp
+    src/gui/numeric_control.h
     src/gui/image_document.cpp
     src/gui/color_picker.cpp
     src/gui/color_picker.h
@@ -248,6 +256,10 @@ endif()
 enable_testing()
 add_executable(grain_tests tests/grain_tests.cpp)
 target_link_libraries(grain_tests PRIVATE graincore)
+# The source-assertion tests read a few GUI sources (e.g. to check every
+# migrated control is descriptor-driven).
+target_compile_definitions(grain_tests PRIVATE
+  GRAIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME grain_tests COMMAND grain_tests)
 
 add_executable(tile_tests tests/tile_tests.cpp)

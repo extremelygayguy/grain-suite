@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cmath>
 
+#include "core/blendif_order.h"
+
 namespace grain {
 
 namespace {
@@ -21,7 +23,7 @@ BlendIfBar::BlendIfBar(QWidget* parent) : QWidget(parent) {
 }
 
 void BlendIfBar::setValues(const std::array<float, 4>& v) {
-    v_ = v;
+    v_ = sanitizeBlendIf(v);
     update();
 }
 
@@ -85,6 +87,10 @@ int BlendIfBar::handleAt(const QPointF& pt) const {
 
 void BlendIfBar::mousePressEvent(QMouseEvent* e) {
     drag_ = handleAt(e->position());
+    if (drag_ >= 0)
+        gesture_.begin(v_);
+    else
+        gesture_.cancel();
 }
 
 void BlendIfBar::mouseMoveEvent(QMouseEvent* e) {
@@ -93,25 +99,26 @@ void BlendIfBar::mouseMoveEvent(QMouseEvent* e) {
     float f = std::clamp(
         static_cast<float>((e->position().x() - r.left()) / r.width()), 0.0f,
         1.0f);
-    v_[static_cast<size_t>(drag_)] = f;
-    // keep blackLo <= blackHi <= whiteLo <= whiteHi
-    for (int i = 0; i < 3; ++i)
-        if (v_[static_cast<size_t>(i)] > v_[static_cast<size_t>(i) + 1]) {
-            if (i < drag_)
-                v_[static_cast<size_t>(i)] = v_[static_cast<size_t>(i) + 1];
-            else
-                v_[static_cast<size_t>(i) + 1] = v_[static_cast<size_t>(i)];
-        }
+    // Push neighbours in both directions so blackLo <= blackHi <= whiteLo
+    // <= whiteHi holds however many handles the drag passes through.
+    v_ = moveBlendIfHandle(v_, drag_, f);
     update();
     emit valuesChanged();
 }
 
-void BlendIfBar::mouseReleaseEvent(QMouseEvent*) { drag_ = -1; }
+void BlendIfBar::mouseReleaseEvent(QMouseEvent*) {
+    const bool commit = gesture_.end(v_);
+    drag_ = -1;
+    if (commit) emit valuesCommitted();
+}
 
 void BlendIfBar::mouseDoubleClickEvent(QMouseEvent*) {
+    gesture_.cancel();
+    const std::array<float, 4> before = v_;
     v_ = {0.0f, 0.0f, 1.0f, 1.0f}; // reset
     update();
     emit valuesChanged();
+    if (v_ != before) emit valuesCommitted();
 }
 
 } // namespace grain

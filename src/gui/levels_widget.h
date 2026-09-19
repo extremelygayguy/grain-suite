@@ -6,6 +6,9 @@
 #include <array>
 #include <vector>
 
+#include "core/gesture_commit.h"
+#include "core/levels_edit.h"
+
 class QTabBar;
 class QSpinBox;
 class QDoubleSpinBox;
@@ -15,17 +18,7 @@ namespace grain {
 class LevelsWidget : public QWidget {
     Q_OBJECT
 public:
-    struct Values {
-        double inBlack = 0.0;
-        double inWhite = 1.0;
-        double gamma = 1.0; // mid handle
-        double outBlack = 0.0;
-        double outWhite = 1.0;
-        bool isIdentity() const {
-            return inBlack == 0.0 && inWhite == 1.0 && gamma == 1.0 &&
-                   outBlack == 0.0 && outWhite == 1.0;
-        }
-    };
+    using Values = LevelsValues;
 
     explicit LevelsWidget(QWidget* parent = nullptr);
 
@@ -40,7 +33,11 @@ public:
     void setMonochrome();
 
 signals:
+    // Live: every pointer move during a drag (and each spin edit).
     void valuesChanged();
+    // Once when an edit is complete and changed a value: drag release, or a
+    // spin edit that changed something. Nothing on a no-op (e.g. at a bound).
+    void valuesCommitted();
 
 protected:
     void paintEvent(QPaintEvent*) override;
@@ -53,7 +50,8 @@ private:
     QRect histRect() const;
     Handle hitTest(const QPointF& p) const;
     void syncSpins();
-    void spinChanged();
+    // Keyed spin edit: updates only `field` of the authoritative values.
+    void spinEdited(LevelsField field, double proposed);
 
     QTabBar* tabs_;
     QSpinBox* outB_;
@@ -65,6 +63,7 @@ private:
     Values vals_[4];
     int channel_ = 0;
     Handle drag_ = Handle::None;
+    GestureCommit<Values> gesture_;
     bool syncing_ = false;
 };
 

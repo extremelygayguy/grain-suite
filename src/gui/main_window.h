@@ -40,6 +40,11 @@ public:
     ~MainWindow() override;
 
     bool openImagePath(const QString& path);
+    // Re-decodes the current RAW document in place after a development option
+    // (highlight recovery) changed: same document, layer stack and view; only
+    // the decoded pixels and what depends on them are refreshed. Returns false
+    // (leaving everything as it was) for non-RAW documents or on failure.
+    bool redevelopRaw(int highlightMode);
     bool loadPresetPath(const QString& path);
     // Called at startup when no file argument was given: opens the standard
     // test chart if the "open target on launch" setting is enabled.
