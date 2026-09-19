@@ -43,7 +43,11 @@ add_library(graincore STATIC
   src/core/curve.cpp
   src/core/base_adjust.cpp
   src/core/stack.cpp
+  src/core/preset_validation.cpp
   src/core/pipeline.cpp
+  src/core/working_pixels.cpp
+  src/core/render_plan.cpp
+  src/core/raster_store.cpp
   src/io/tiff_io.cpp
   src/io/png_io.cpp
   src/io/jpeg_io.cpp
@@ -66,6 +70,8 @@ add_library(graincore STATIC
   src/grain/blur_layer.cpp
   src/grain/salt_pepper.cpp
   src/grain/voronoi_stipple.cpp
+  src/grain/voronoi_solver.cpp
+  src/grain/voronoi_raster.cpp
   src/io/resample_reader.cpp
   src/io/pdf_io.cpp
   src/io/print_cups.cpp

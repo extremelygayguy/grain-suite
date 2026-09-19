@@ -1,27 +1,48 @@
 // Engine correctness tests. The headline test is tile invariance: rendering
 // with different tile sizes must produce bit-identical output, which proves
 // the out-of-core pipeline is seam-free by construction.
+#include <lcms2.h>
+
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <limits>
+#include <memory>
+#include <stop_token>
+#include <map>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include "core/base_adjust.h"
 #include "core/blend.h"
 #include "core/color.h"
 #include "core/curve.h"
+#include "core/parallel.h"
 #include "core/pipeline.h"
+#include "core/preset_validation.h"
+#include "core/raster_store.h"
+#include "core/render_plan.h"
+#include "core/resource_limits.h"
 #include "core/rng.h"
 #include "core/stack.h"
+#include "core/working_pixels.h"
 #include "grain/adjust_layers.h"
+#include "grain/clarity.h"
+#include "grain/halation.h"
 #include "grain/high_pass.h"
+#include "grain/voronoi_raster.h"
+#include "grain/voronoi_solver.h"
 #include "grain/voronoi_stipple.h"
 #include "screen/gray_space.h"
 #include "gpu/voronoi_gpu.h"
+#include "screen/gray_space.h"
 
 using namespace grain;
+using nlohmann::json;
 
 namespace {
 
@@ -34,6 +55,17 @@ int failures = 0;
             ++failures;                                                      \
         }                                                                    \
     } while (0)
+
+// True iff calling fn() throws a std::exception (or subclass).
+template <typename Fn>
+bool throwsException(Fn&& fn) {
+    try {
+        fn();
+    } catch (const std::exception&) {
+        return true;
+    }
+    return false;
+}
 
 const char* kPresetJson = R"({
   "name": "test",
@@ -176,6 +208,2114 @@ std::vector<float> runPipeline(int tileSize, uint64_t seedOffset = 0) {
     return writer.data;
 }
 
+void testResourceLimits() {
+    // Checked arithmetic: 40000 x 40000 x 4 channels x 2 bytes/sample.
+    CHECK(checkedMul(checkedMul(checkedMul(40000ull, 40000ull), 4ull), 2ull) ==
+          12800000000ull);
+    CHECK(checkedAdd(2ull, 3ull) == 5ull);
+    CHECK(throwsException(
+        [] { checkedMul(std::numeric_limits<uint64_t>::max(), 2ull); }));
+    CHECK(throwsException(
+        [] { checkedAdd(std::numeric_limits<uint64_t>::max(), 1ull); }));
+
+    // Strict numeric parsing: must consume the whole token and reject
+    // non-finite results, unlike std::stoi/std::stof.
+    CHECK(parseStrictInt("16", "--x") == 16);
+    CHECK(throwsException([] { parseStrictInt("16junk", "--x"); }));
+    CHECK(throwsException([] { parseStrictInt("", "--x"); }));
+    CHECK(throwsException([] { parseStrictInt64("", "--x"); }));
+    CHECK(throwsException([] { parseStrictInt64("-5junk", "--x"); }));
+    CHECK(parseStrictInt64("-5", "--x") == -5);
+    CHECK(std::abs(parseStrictFloat("1.5", "--x") - 1.5f) < 1e-6f);
+    CHECK(throwsException([] { parseStrictFloat("nan", "--x"); }));
+    CHECK(throwsException([] { parseStrictFloat("inf", "--x"); }));
+    CHECK(throwsException([] { parseStrictFloat("-inf", "--x"); }));
+    CHECK(throwsException([] { parseStrictFloat("1.5junk", "--x"); }));
+    CHECK(throwsException([] { parseStrictFloat("", "--x"); }));
+
+    // Image shape: reject non-positive dimensions and unsupported channel
+    // counts before anything is sized from them.
+    CHECK(throwsException([] { validateImageShape(0, 100, 3); }));
+    CHECK(throwsException([] { validateImageShape(100, -1, 3); }));
+    CHECK(throwsException([] { validateImageShape(100, 100, 2); }));
+    CHECK(!throwsException([] { validateImageShape(100, 100, 3); }));
+
+    // Writer options: bit depth domain (reject 0/1/12/32, accept 8/16).
+    for (int bad : {0, 1, 12, 32}) {
+        WriterOptions wb;
+        wb.bitDepth = bad;
+        CHECK(throwsException([&] { validateWriterOptions(wb); }));
+    }
+    {
+        WriterOptions w8;
+        w8.bitDepth = 8;
+        CHECK(!throwsException([&] { validateWriterOptions(w8); }));
+        WriterOptions w16;
+        w16.bitDepth = 16;
+        CHECK(!throwsException([&] { validateWriterOptions(w16); }));
+    }
+    // Writer options: dpi and compression domain.
+    {
+        WriterOptions w;
+        w.dpi = -1.0f;
+        CHECK(throwsException([&] { validateWriterOptions(w); }));
+    }
+    {
+        WriterOptions w;
+        w.compression = "gzip";
+        CHECK(throwsException([&] { validateWriterOptions(w); }));
+        w.compression = "zip";
+        CHECK(!throwsException([&] { validateWriterOptions(w); }));
+    }
+
+    // Pipeline options: tileSize=2048 must be rejected outright rather than
+    // reaching applyGrainPass's std::clamp(2*growAll, std::max(64,
+    // tileSize), 1024), whose lower bound would then exceed its upper
+    // bound (undefined behavior for std::clamp).
+    {
+        PipelineOptions p2048;
+        p2048.tileSize = 2048;
+        CHECK(throwsException([&] { validatePipelineOptions(p2048); }));
+        PipelineOptions pOk;
+        pOk.tileSize = 512;
+        CHECK(!throwsException([&] { validatePipelineOptions(pOk); }));
+        PipelineOptions pNegThreads;
+        pNegThreads.threads = -1;
+        CHECK(throwsException([&] { validatePipelineOptions(pNegThreads); }));
+    }
+}
+
+void testRunWorkersExceptionSafety() {
+    // Callback failure: one of several workers throws. The caller must
+    // receive the original exception, and every started worker's RAII
+    // scope guard must have run to completion — proving none was
+    // abandoned/detached, only joined-then-rethrown.
+    {
+        const int N = 6;
+        std::atomic<int> started{0};
+        std::atomic<int> guardsRun{0};
+        std::atomic<int> nextIdx{0};
+        bool threw = false;
+        std::string message;
+        try {
+            runWorkers(N, [&](std::stop_token) {
+                started.fetch_add(1);
+                struct Guard {
+                    std::atomic<int>& c;
+                    ~Guard() { c.fetch_add(1); }
+                } guard{guardsRun};
+                int i = nextIdx.fetch_add(1);
+                if (i == 3) throw std::runtime_error("worker-3 failed");
+            });
+        } catch (const std::exception& e) {
+            threw = true;
+            message = e.what();
+        }
+        CHECK(threw);
+        CHECK(message == "worker-3 failed");
+        CHECK(started.load() == N);
+        CHECK(guardsRun.load() == N);
+    }
+
+    // No exception: every worker still runs exactly once.
+    {
+        const int N = 5;
+        std::atomic<int> count{0};
+        runWorkers(N, [&](std::stop_token) { count.fetch_add(1); });
+        CHECK(count.load() == N);
+    }
+
+    // Serial path (requested <= 1): still runs the worker, and still
+    // propagates an exception rather than swallowing it.
+    {
+        bool ran = false;
+        runWorkers(1, [&](std::stop_token) { ran = true; });
+        CHECK(ran);
+
+        bool threw = false;
+        try {
+            runWorkers(1, [&](std::stop_token) {
+                throw std::runtime_error("solo");
+            });
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+
+    // Launch-failure injection seam: simulate the launch step itself
+    // failing (e.g. std::thread construction throwing under real resource
+    // exhaustion) deterministically, without requiring actual OS resource
+    // exhaustion. Workers launched before the injected failure must still
+    // be joined (and thus complete) before the rethrow.
+    {
+        std::atomic<int> completed{0};
+        int callIndex = 0;
+        bool threw = false;
+        try {
+            runWorkersWithLauncher(
+                4, [&](std::stop_token) { completed.fetch_add(1); },
+                [&](std::vector<std::jthread>& pool, std::function<void()> fn) {
+                    int i = callIndex++;
+                    if (i == 2)
+                        throw std::runtime_error("injected launch failure");
+                    pool.emplace_back(std::move(fn));
+                });
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        CHECK(threw);
+        CHECK(completed.load() == 2);
+    }
+}
+
+void testParallelForCoverageAndErrors() {
+    // Every index in [0, n) must be visited exactly once when no exception
+    // occurs, regardless of thread count — the public parallelFor coverage
+    // guarantee must survive the switch from fixed per-thread ranges to a
+    // shared work-stealing counter inside runWorkers.
+    {
+        const int64_t n = 997; // prime: not a clean multiple of any thread count
+        auto hits = std::make_unique<std::atomic<int>[]>(static_cast<size_t>(n));
+        parallelFor(n, 8, [&](int64_t b, int64_t e) {
+            for (int64_t i = b; i < e; ++i)
+                hits[static_cast<size_t>(i)].fetch_add(1);
+        });
+        bool allOnce = true;
+        for (int64_t i = 0; i < n; ++i)
+            if (hits[static_cast<size_t>(i)].load() != 1) allOnce = false;
+        CHECK(allOnce);
+    }
+    // A throwing chunk callback must propagate to the caller instead of
+    // being silently swallowed.
+    {
+        bool threw = false;
+        try {
+            parallelFor(100, 4, [&](int64_t b, int64_t) {
+                if (b == 0) throw std::runtime_error("chunk failed");
+            });
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+}
+
+void testCanonicalPresetValidation() {
+    // gradientMap.shadowColor=[] must be rejected, with the offending
+    // field's path in the error.
+    {
+        bool threw = false;
+        std::string path;
+        try {
+            canonicalizePreset(json::parse(
+                R"({"grainLayers":[{"type":"gradientMap",
+                    "parameters":{"shadowColor":[]}}]})"));
+        } catch (const PresetValidationError& e) {
+            threw = true;
+            path = e.path;
+        }
+        CHECK(threw);
+        CHECK(path.find("shadowColor") != std::string::npos);
+    }
+
+    // {x, y} curve points canonicalize to [x, y] pairs.
+    {
+        json root = json::parse(R"({
+          "base": {"curve": [{"x":0.0,"y":0.0}, {"x":0.25,"y":0.6}]},
+          "grainLayers": []
+        })");
+        CanonicalPreset c = canonicalizePreset(root);
+        const json& pts = c.json["base"]["curve"];
+        CHECK(pts.is_array());
+        CHECK(pts.size() == 2);
+        CHECK(pts[1].is_array() && pts[1].size() == 2);
+        CHECK(std::abs(pts[1][0].get<float>() - 0.25f) < 1e-6f);
+        CHECK(std::abs(pts[1][1].get<float>() - 0.6f) < 1e-6f);
+    }
+
+    // seed = -1 and seed = 1.5 are both rejected.
+    {
+        bool threw = false;
+        try {
+            canonicalizePreset(json::parse(
+                R"({"grainLayers":[{"type":"filmGrain",
+                    "parameters":{"seed":-1}}]})"));
+        } catch (const PresetValidationError&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+    {
+        bool threw = false;
+        try {
+            canonicalizePreset(json::parse(
+                R"({"grainLayers":[{"type":"filmGrain",
+                    "parameters":{"seed":1.5}}]})"));
+        } catch (const PresetValidationError&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+    // UINT64_MAX is retained exactly, not rounded through a double.
+    {
+        json root = json::parse(
+            R"({"grainLayers":[{"type":"filmGrain",
+                "parameters":{"seed":18446744073709551615}}]})");
+        CanonicalPreset c = canonicalizePreset(root);
+        uint64_t seed =
+            c.json["grainLayers"][0]["parameters"]["seed"].get<uint64_t>();
+        CHECK(seed == std::numeric_limits<uint64_t>::max());
+    }
+
+    // Unknown blendMode / input strings are rejected outright, not
+    // silently substituted with a default (the pre-existing
+    // blendModeFromString defaults unrecognized strings to Add).
+    {
+        bool threw = false;
+        try {
+            canonicalizePreset(json::parse(
+                R"({"grainLayers":[{"type":"filmGrain",
+                    "blendMode":"normal"}]})"));
+        } catch (const PresetValidationError&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+    {
+        bool threw = false;
+        try {
+            canonicalizePreset(json::parse(
+                R"({"grainLayers":[{"type":"filmGrain",
+                    "input":"sideways"}]})"));
+        } catch (const PresetValidationError&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+
+    // A highPass layer with no explicit blendMode gets the engine's
+    // overlay default, not the generic "add" every other model defaults
+    // to.
+    {
+        json root = json::parse(
+            R"({"grainLayers":[{"type":"highPass","parameters":{}}]})");
+        CanonicalPreset c = canonicalizePreset(root);
+        CHECK(c.json["grainLayers"][0]["blendMode"].get<std::string>() ==
+              "overlay");
+    }
+
+    // Unknown layer types are rejected.
+    {
+        bool threw = false;
+        try {
+            canonicalizePreset(
+                json::parse(R"({"grainLayers":[{"type":"nope"}]})"));
+        } catch (const PresetValidationError&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+
+    // Existing explicit valid values survive canonicalization unchanged.
+    {
+        json root = json::parse(kPresetJson);
+        CanonicalPreset c = canonicalizePreset(root);
+        CHECK(std::abs(c.json["grainLayers"][0]["opacity"].get<float>() -
+                      0.8f) < 1e-6f);
+        CHECK(c.json["grainLayers"][0]["parameters"]["seed"].get<uint64_t>() ==
+              42ull);
+        CHECK(c.json["grainLayers"][1]["blendMode"].get<std::string>() ==
+              "softLight");
+    }
+}
+
+// Builds a one-layer preset JSON for `type` with the given raw parameters
+// object already embedded (as a JSON *string* of the parameters body, so
+// callers can inline literals concisely).
+json onePresetLayer(const std::string& type, const json& parameters) {
+    json root;
+    root["grainLayers"] = json::array();
+    json layer;
+    layer["type"] = type;
+    layer["parameters"] = parameters;
+    root["grainLayers"].push_back(layer);
+    return root;
+}
+
+void testTask5PairedBoundsAndDomains() {
+    // ---- stochastic: discSizeMin floor, discSizeMax >= discSizeMin ----
+    CHECK(!throwsException([] {
+        canonicalizePreset(onePresetLayer("stochastic", {{"discSizeMin", 0.5}}));
+    })); // valid edge: exactly the floor
+    CHECK(throwsException([] {
+        canonicalizePreset(onePresetLayer("stochastic", {{"discSizeMin", 0.49}}));
+    })); // out-of-range: just under the floor
+    CHECK(!throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "stochastic", {{"discSizeMin", 2.0}, {"discSizeMax", 2.0}}));
+    })); // boundary equality: min == max is valid
+    CHECK(throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "stochastic", {{"discSizeMin", 2.0}, {"discSizeMax", 1.0}}));
+    })); // reversed bounds
+
+    // ---- pointillist: size/spacing/length/warp pairs ----
+    CHECK(!throwsException([] {
+        canonicalizePreset(
+            onePresetLayer("pointillist", {{"sizeMin", 2.0}, {"sizeMax", 2.0}}));
+    }));
+    CHECK(throwsException([] {
+        canonicalizePreset(
+            onePresetLayer("pointillist", {{"sizeMin", 2.0}, {"sizeMax", 1.0}}));
+    }));
+    CHECK(!throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "pointillist", {{"spacingMin", 5.0}, {"spacingMax", 5.0}}));
+    }));
+    CHECK(throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "pointillist", {{"spacingMin", 5.0}, {"spacingMax", 4.0}}));
+    }));
+    CHECK(!throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "pointillist", {{"lengthMin", 10.0}, {"lengthMax", 10.0}}));
+    }));
+    CHECK(throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "pointillist", {{"lengthMin", 10.0}, {"lengthMax", 9.0}}));
+    }));
+    CHECK(!throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "pointillist", {{"warpMin", 0.3}, {"warpMax", 0.3}}));
+    }));
+    CHECK(throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "pointillist", {{"warpMin", 0.3}, {"warpMax", 0.2}}));
+    }));
+
+    // ---- spectral: freqLow/freqHigh domain [0, 0.5] + 0.005 min band ----
+    CHECK(!throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "spectral", {{"freqLow", 0.1}, {"freqHigh", 0.105}}));
+    })); // boundary equality: band exactly 0.005
+    CHECK(throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "spectral", {{"freqLow", 0.1}, {"freqHigh", 0.104}}));
+    })); // band just under the minimum
+    CHECK(!throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "spectral", {{"freqLow", 0.0}, {"freqHigh", 0.5}}));
+    })); // valid edge: freqHigh at the displayed max
+    CHECK(throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "spectral", {{"freqLow", 0.0}, {"freqHigh", 0.51}}));
+    })); // out-of-range: beyond the displayed 0.5 max, previously silently
+         // permitted up to 0.71 by the constructor's own clamp
+    CHECK(throwsException([] {
+        canonicalizePreset(
+            onePresetLayer("spectral", {{"freqLow", -0.01}}));
+    })); // out-of-range: negative freqLow
+
+    // ---- voronoiStipple: minRadius vs. resolved Auto/explicit maxRadius,
+    // for both placements (Acceptance fixtures, verbatim). ----
+    CHECK(throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "voronoiStipple", {{"placement", "adaptive"},
+                               {"spacing", 16.0},
+                               {"minRadius", 4.0},
+                               {"maxRadius", 0.01}}));
+    })); // reject: adaptive, minRadius(4) > resolved max(0.01, explicit)
+    CHECK(!throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "voronoiStipple", {{"spacing", 16.0},
+                               {"minRadius", 0.5},
+                               {"maxRadius", 0.0}}));
+    })); // accept: relax (default), Auto resolves to spacing=16, 0.5<=16
+    // Boundary equality at the resolved Auto max, for both placements.
+    CHECK(!throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "voronoiStipple", {{"placement", "relax"},
+                               {"spacing", 16.0},
+                               {"minRadius", 16.0},
+                               {"maxRadius", 0.0}}));
+    })); // relax: autoMax == spacing == 16; minRadius == resolvedMax
+    CHECK(!throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "voronoiStipple", {{"placement", "adaptive"},
+                               {"spacing", 16.0},
+                               {"minRadius", 4.0},
+                               {"maxRadius", 0.0}}));
+    })); // adaptive: autoMax == spacing*0.25 == 4; minRadius == resolvedMax
+    CHECK(throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "voronoiStipple", {{"placement", "adaptive"},
+                               {"spacing", 16.0},
+                               {"minRadius", 4.01},
+                               {"maxRadius", 0.0}}));
+    })); // adaptive: just over the resolved Auto max
+    CHECK(throwsException([] {
+        canonicalizePreset(onePresetLayer(
+            "voronoiStipple", {{"maxRadius", -1.0}}));
+    })); // negative maxRadius is not a documented sentinel
+
+    // Defensive constructor guard: a direct C++ caller (bypassing
+    // canonicalizePreset entirely) with an inconsistent explicit pair must
+    // not hit undefined behavior in the constructor's derived std::clamp
+    // calls. minRadius is silently clamped down to the resolved max as a
+    // last-resort safety net, not as a substitute for the rejection above.
+    {
+        VoronoiStippleParams raw;
+        raw.placement = VoronoiPlacement::Adaptive;
+        raw.spacing = 16.0f;
+        raw.minRadius = 4.0f;
+        raw.maxRadius = 0.01f; // explicit, resolved max stays 0.01
+        VoronoiStipple direct(raw); // must not crash / must not be UB
+        (void)direct;
+    }
+}
+
+void testTask6InkStippleNoiseAmount() {
+    // noiseAmount is a plain 0..2 gain, not a pct() field: a value above 1
+    // must survive canonicalization exactly, never divided by 100.
+    auto resolvedNoiseAmount = [](double v) -> float {
+        json root = onePresetLayer("inkStipple", {{"noiseAmount", v}});
+        CanonicalPreset c = canonicalizePreset(root);
+        return c.json["grainLayers"][0]["parameters"]["noiseAmount"]
+            .get<float>();
+    };
+    CHECK(std::abs(resolvedNoiseAmount(0.0) - 0.0f) < 1e-6f);
+    CHECK(std::abs(resolvedNoiseAmount(0.99) - 0.99f) < 1e-6f);
+    CHECK(std::abs(resolvedNoiseAmount(1.0) - 1.0f) < 1e-6f);
+    CHECK(std::abs(resolvedNoiseAmount(1.01) - 1.01f) < 1e-6f);
+    CHECK(std::abs(resolvedNoiseAmount(1.5) - 1.5f) < 1e-6f);
+    CHECK(std::abs(resolvedNoiseAmount(2.0) - 2.0f) < 1e-6f);
+
+    // > 2 is rejected, with "noiseAmount" in the error path — not silently
+    // divided by 100 the way pct() would have.
+    {
+        bool threw = false;
+        std::string path;
+        try {
+            canonicalizePreset(
+                onePresetLayer("inkStipple", {{"noiseAmount", 2.01}}));
+        } catch (const PresetValidationError& e) {
+            threw = true;
+            path = e.path;
+        }
+        CHECK(threw);
+        CHECK(path.find("noiseAmount") != std::string::npos);
+    }
+    // Negative values are rejected too (domain floor).
+    CHECK(throwsException([] {
+        canonicalizePreset(
+            onePresetLayer("inkStipple", {{"noiseAmount", -0.01}}));
+    }));
+
+    // Full adapter path (loadStackFromJson -> canonicalizePreset ->
+    // makeInkStipple): a valid edge value must not throw; an out-of-range
+    // one must.
+    CHECK(!throwsException([] {
+        loadStackFromJson(
+            onePresetLayer("inkStipple", {{"noiseAmount", 1.99}}).dump());
+    }));
+    CHECK(throwsException([] {
+        loadStackFromJson(
+            onePresetLayer("inkStipple", {{"noiseAmount", 2.5}}).dump());
+    }));
+
+    // lift is unaffected: it is still a documented 0-100%-or-0-1 pct()
+    // field, and a value above 1 must still be migrated, not rejected.
+    {
+        json root = onePresetLayer("inkStipple", {{"lift", 60.0}});
+        CanonicalPreset c = canonicalizePreset(root);
+        CHECK(std::abs(c.json["grainLayers"][0]["parameters"]["lift"]
+                          .get<float>() -
+                      0.6f) < 1e-6f);
+    }
+}
+
+// Serializes an owned LCMS profile handle to bytes and closes it, for
+// building synthetic "embedded ICC profile" fixtures.
+std::vector<uint8_t> saveProfileBytes(cmsHPROFILE p) {
+    cmsUInt32Number size = 0;
+    cmsSaveProfileToMem(p, nullptr, &size);
+    std::vector<uint8_t> buf(size);
+    cmsSaveProfileToMem(p, buf.data(), &size);
+    cmsCloseProfile(p);
+    return buf;
+}
+
+std::vector<uint8_t> makeTestRgbIcc() {
+    return saveProfileBytes(cmsCreate_sRGBProfile());
+}
+
+std::vector<uint8_t> makeTestGrayIcc(double gamma) {
+    cmsToneCurve* curve = cmsBuildGamma(nullptr, gamma);
+    cmsHPROFILE p = cmsCreateGrayProfile(cmsD50_xyY(), curve);
+    cmsFreeToneCurve(curve);
+    return saveProfileBytes(p);
+}
+
+void testTask7ExplicitIccInterpretation() {
+    const std::vector<uint8_t> garbage = {0x00, 0x01, 0x02, 0x03, 0x04};
+    const std::vector<uint8_t> rgbIcc = makeTestRgbIcc();
+    const std::vector<uint8_t> grayIcc = makeTestGrayIcc(2.2);
+
+    // ---- ColorManager ----
+
+    // Empty profile: no ICC transform, never throws, for either channel
+    // count — distinguished from nonempty-but-invalid below.
+    {
+        ColorManager cmRgb({}, 3);
+        CHECK(!cmRgb.usingIcc());
+        ColorManager cmGray({}, 1);
+        CHECK(!cmGray.usingIcc());
+    }
+    // Nonempty invalid bytes must throw, for both RGB and gray images —
+    // never silently fall back to the untagged sRGB-curve behavior.
+    CHECK(throwsException([&] { ColorManager cm(garbage, 3); }));
+    CHECK(throwsException([&] { ColorManager cm(garbage, 1); }));
+    // A valid but channel-mismatched profile must throw, not silently
+    // fall back either.
+    CHECK(throwsException([&] { ColorManager cm(rgbIcc, 1); }));  // RGB profile, gray image
+    CHECK(throwsException([&] { ColorManager cm(grayIcc, 3); })); // Gray profile, RGB image
+    // A matched profile must not throw and must engage the ICC path — for
+    // both RGB (already worked before this task) and Gray (the actual
+    // defect: previously bypassed unconditionally for channels < 3).
+    {
+        ColorManager cm(rgbIcc, 3);
+        CHECK(cm.usingIcc());
+    }
+    {
+        ColorManager cm(grayIcc, 1);
+        CHECK(cm.usingIcc());
+        // Round-trip monotone gray values through the generated gray-gamma
+        // profile's transform and its inverse.
+        float levels[] = {0.0f, 0.1f, 0.3f, 0.5f, 0.7f, 0.9f, 1.0f};
+        constexpr int n = 7;
+        float lin[n];
+        for (int i = 0; i < n; ++i) lin[i] = levels[i];
+        cm.toLinear(lin, n);
+        for (int i = 1; i < n; ++i) CHECK(lin[i] >= lin[i - 1]); // monotone
+        float back[n];
+        for (int i = 0; i < n; ++i) back[i] = lin[i];
+        cm.fromLinear(back, n);
+        for (int i = 0; i < n; ++i)
+            CHECK(std::abs(back[i] - levels[i]) < 0.01f); // round-trip
+    }
+    // Alpha bytes are copied unchanged through a matched RGB ICC
+    // transform, never transformed as colour.
+    {
+        ColorManager cm(rgbIcc, 4);
+        CHECK(cm.usingIcc());
+        float px[4] = {0.2f, 0.4f, 0.6f, 0.42f};
+        const float alphaBefore = px[3];
+        cm.toLinear(px, 1);
+        CHECK(px[3] == alphaBefore);
+        cm.fromLinear(px, 1);
+        CHECK(px[3] == alphaBefore);
+    }
+
+    // ---- GrayConverter (src/screen/gray_space.cpp) ----
+    using namespace grain::screen;
+    GraySpace gs;
+    // Nonempty invalid bytes and channel-mismatched profiles must throw,
+    // exactly like ColorManager — not be silently treated as untagged.
+    CHECK(throwsException([&] { GrayConverter conv(garbage, 3, gs); }));
+    CHECK(throwsException([&] { GrayConverter conv(garbage, 1, gs); }));
+    CHECK(throwsException([&] { GrayConverter conv(grayIcc, 3, gs); })); // Gray profile, RGB image
+    CHECK(throwsException([&] { GrayConverter conv(rgbIcc, 1, gs); }));  // RGB profile, gray image
+    // A matched profile must not throw.
+    CHECK(!throwsException([&] { GrayConverter conv(rgbIcc, 3, gs); }));
+    CHECK(!throwsException([&] { GrayConverter conv(grayIcc, 1, gs); }));
+}
+
+// Rec.2020-primaries RGB profile: its saturated colours land outside the
+// sRGB gamut, i.e. negative linear-sRGB components after conversion.
+std::vector<uint8_t> makeWideGamutRgbIcc() {
+    cmsCIExyY d65 = {0.3127, 0.3290, 1.0};
+    cmsCIExyYTRIPLE p2020 = {
+        {0.708, 0.292, 1.0}, {0.170, 0.797, 1.0}, {0.131, 0.046, 1.0}};
+    cmsToneCurve* g = cmsBuildGamma(nullptr, 2.2);
+    cmsToneCurve* curves[3] = {g, g, g};
+    cmsHPROFILE p = cmsCreateRGBProfile(&d65, &p2020, curves);
+    cmsFreeToneCurve(g);
+    return saveProfileBytes(p);
+}
+
+// Reader over explicit UNORM16 samples (k/65535) with a chosen embedded
+// profile, so exact-sample identity can be asserted.
+class SamplesReader final : public ImageReader {
+public:
+    SamplesReader(int64_t w, int64_t h, int ch, std::vector<uint8_t> icc) {
+        info_.width = w;
+        info_.height = h;
+        info_.channels = ch;
+        info_.bitDepth = 16;
+        info_.icc = std::move(icc);
+        raw_.resize(static_cast<size_t>(w) * h * ch);
+        for (int64_t y = 0; y < h; ++y)
+            for (int64_t x = 0; x < w; ++x)
+                for (int c = 0; c < ch; ++c) {
+                    const uint32_t v = static_cast<uint32_t>(
+                        x * 977 + y * 4099 + c * 20011 + x * y * 31);
+                    raw_[(static_cast<size_t>(y) * w + x) * ch + c] =
+                        static_cast<uint16_t>(v & 0xFFFF);
+                }
+        // Saturated primaries first, so wide-gamut sources hit the
+        // out-of-sRGB region; alpha (4th channel) is left as generated.
+        if (ch >= 3) {
+            const uint16_t sat[5][3] = {{65535, 0, 0},
+                                        {0, 65535, 0},
+                                        {0, 0, 65535},
+                                        {0, 65535, 65535},
+                                        {65535, 65535, 0}};
+            for (int i = 0; i < 5; ++i)
+                for (int c = 0; c < 3; ++c)
+                    raw_[static_cast<size_t>(i) * ch + c] = sat[i][c];
+        } else {
+            raw_[0] = 0;
+            raw_[1] = 65535;
+        }
+        data_.resize(raw_.size());
+        for (size_t i = 0; i < raw_.size(); ++i)
+            data_[i] = static_cast<float>(raw_[i]) / 65535.0f;
+    }
+    const ImageInfo& info() const override { return info_; }
+    void readRows(int count, float* dst) override {
+        const size_t n = static_cast<size_t>(count) * info_.width * info_.channels;
+        std::memcpy(dst, data_.data() + pos_, n * sizeof(float));
+        pos_ += n;
+    }
+    const std::vector<uint16_t>& raw() const { return raw_; }
+    const std::vector<float>& floats() const { return data_; }
+
+private:
+    ImageInfo info_;
+    std::vector<uint16_t> raw_;
+    std::vector<float> data_;
+    size_t pos_ = 0;
+};
+
+// Counts ICC transform invocations while still delegating to the real ones.
+class CountingColorManager final : public ColorManager {
+public:
+    using ColorManager::ColorManager;
+    void toLinear(float* row, int n) const override {
+        ++toCalls;
+        toPixels += n;
+        ColorManager::toLinear(row, n);
+    }
+    void fromLinear(float* row, int n) const override {
+        ++fromCalls;
+        fromPixels += n;
+        ColorManager::fromLinear(row, n);
+    }
+    mutable int toCalls = 0;
+    mutable int fromCalls = 0;
+    mutable int64_t toPixels = 0;   // pixels converted at the input boundary
+    mutable int64_t fromPixels = 0; // ...and at the output boundary
+};
+
+// Quantizes to UNORM8 with the TIFF writer's exact formula, so depth
+// conversion being the *writer's* job can be asserted through the shortcut.
+class Unorm8Writer final : public ImageWriter {
+public:
+    std::vector<uint8_t> data;
+    int writeCalls = 0;
+    void writeRows(int count, const float* src) override {
+        ++writeCalls;
+        const size_t n = static_cast<size_t>(count) * rowVals;
+        for (size_t i = 0; i < n; ++i)
+            data.push_back(static_cast<uint8_t>(
+                std::clamp(src[i], 0.0f, 1.0f) * 255.0f + 0.5f));
+    }
+    void finish() override {}
+    size_t rowVals = 0;
+};
+
+uint16_t toUnorm16(float v) {
+    return static_cast<uint16_t>(std::clamp(v, 0.0f, 1.0f) * 65535.0f + 0.5f);
+}
+
+void testTask8IdentityBypass() {
+    // ---- isEffectiveIdentity predicate ----
+    {
+        GrainStack empty;
+        CHECK(isEffectiveIdentity(empty));
+        // Disabled and zero-opacity layers are no-ops...
+        CHECK(isEffectiveIdentity(loadStackFromJson(R"({"grainLayers":[
+            {"type":"filmGrain","enabled":false,"opacity":0.8},
+            {"type":"invert","opacity":0.0}]})")));
+        // ...but any enabled, positive-opacity layer is not identity, even
+        // at a tiny opacity (conservative by design).
+        CHECK(!isEffectiveIdentity(loadStackFromJson(R"({"grainLayers":[
+            {"type":"filmGrain","opacity":0.01}]})")));
+        CHECK(!isEffectiveIdentity(loadStackFromJson(R"({"grainLayers":[
+            {"type":"invert"}]})")));
+        // A non-identity base point op is never identity.
+        CHECK(!isEffectiveIdentity(
+            loadStackFromJson(R"({"base":{"gamma":1.2},"grainLayers":[]})")));
+        CHECK(!isEffectiveIdentity(loadStackFromJson(
+            R"({"base":{"levels":{"inBlack":0.1}},"grainLayers":[]})")));
+        CHECK(!isEffectiveIdentity(loadStackFromJson(
+            R"({"base":{"curve":[[0,0],[0.5,0.6],[1,1]]},"grainLayers":[]})")));
+        // A base clarity becomes an enabled hidden layer -> not identity.
+        CHECK(!isEffectiveIdentity(loadStackFromJson(
+            R"({"base":{"clarity":0.4},"grainLayers":[]})")));
+    }
+
+    const std::vector<uint8_t> wideIcc = makeWideGamutRgbIcc();
+    const std::vector<uint8_t> grayIcc = makeTestGrayIcc(2.2);
+
+    // Fixture sanity: a saturated wide-gamut green really does convert to a
+    // component outside [0,1] linear sRGB — the region the old round trip
+    // clamped away even for an unedited image.
+    {
+        ColorManager cm(wideIcc, 3);
+        float px[3] = {0.0f, 1.0f, 0.0f};
+        cm.toLinear(px, 1);
+        CHECK(px[0] < -1e-4f || px[0] > 1.0f + 1e-4f ||
+              px[2] < -1e-4f || px[2] > 1.0f + 1e-4f);
+    }
+
+    struct Case {
+        const char* name;
+        int channels;
+        std::vector<uint8_t> icc;
+    };
+    const std::vector<Case> cases = {
+        {"gray+ICC", 1, grayIcc},
+        {"RGB wide-gamut ICC", 3, wideIcc},
+        {"RGBA wide-gamut ICC", 4, wideIcc},
+        {"RGB untagged", 3, {}},
+    };
+    const int64_t W = 64, H = 150; // 3 bands at tileSize 64
+    for (const Case& c : cases) {
+        const int failuresBefore = failures;
+        // Empty stack and a stack of only disabled/zero-opacity layers.
+        for (const char* stackJson :
+             {R"({"grainLayers":[]})",
+              R"({"grainLayers":[{"type":"filmGrain","enabled":false},
+                                 {"type":"invert","opacity":0}]})"}) {
+            GrainStack stack = loadStackFromJson(stackJson);
+            SamplesReader reader(W, H, c.channels, c.icc);
+            CountingColorManager cm(c.icc, c.channels);
+            MemWriter writer;
+            writer.rowVals = static_cast<size_t>(W) * c.channels;
+            PipelineOptions opt;
+            opt.tileSize = 64;
+            int64_t lastDone = -1, lastTotal = -1;
+            opt.progress = [&](int64_t d, int64_t t) {
+                lastDone = d;
+                lastTotal = t;
+            };
+            applyGrain(reader, writer, stack, cm, opt);
+
+            // No processing transform ran at all...
+            CHECK(cm.toCalls == 0 && cm.fromCalls == 0);
+            // ...and every sample is bit-identical, hence UNORM16-identical.
+            CHECK(writer.data.size() == reader.floats().size());
+            CHECK(writer.data == reader.floats());
+            bool unormSame = writer.data.size() == reader.raw().size();
+            for (size_t i = 0; unormSame && i < writer.data.size(); ++i)
+                unormSame = toUnorm16(writer.data[i]) == reader.raw()[i];
+            CHECK(unormSame);
+            CHECK(lastDone == H && lastTotal == H); // progress still reported
+        }
+        if (failures != failuresBefore)
+            std::printf("  ^ in identity-bypass case: %s\n", c.name);
+    }
+
+    // The writer still owns depth conversion through the shortcut: an 8-bit
+    // quantizing writer receives exactly quantize8(source).
+    {
+        GrainStack stack = loadStackFromJson(R"({"grainLayers":[]})");
+        SamplesReader reader(W, H, 3, wideIcc);
+        CountingColorManager cm(wideIcc, 3);
+        Unorm8Writer writer;
+        writer.rowVals = static_cast<size_t>(W) * 3;
+        PipelineOptions opt;
+        opt.tileSize = 64;
+        applyGrain(reader, writer, stack, cm, opt);
+        CHECK(writer.writeCalls == 3); // 64 + 64 + 22 rows
+        bool same = writer.data.size() == reader.floats().size();
+        for (size_t i = 0; same && i < writer.data.size(); ++i)
+            same = writer.data[i] ==
+                   static_cast<uint8_t>(reader.floats()[i] * 255.0f + 0.5f);
+        CHECK(same);
+        CHECK(cm.toCalls == 0);
+    }
+
+    // Non-identity stacks must NOT take the shortcut: the ICC transforms
+    // run, and (for an edit that changes samples) the output differs.
+    {
+        for (const char* stackJson :
+             {R"({"base":{"gamma":1.2},"grainLayers":[]})",
+              R"({"grainLayers":[{"type":"invert"}]})"}) {
+            GrainStack stack = loadStackFromJson(stackJson);
+            SamplesReader reader(W, H, 3, wideIcc);
+            CountingColorManager cm(wideIcc, 3);
+            MemWriter writer;
+            writer.rowVals = static_cast<size_t>(W) * 3;
+            PipelineOptions opt;
+            opt.tileSize = 64;
+            applyGrain(reader, writer, stack, cm, opt);
+            CHECK(cm.toCalls > 0 && cm.fromCalls > 0);
+            CHECK(writer.data != reader.floats());
+        }
+    }
+}
+
+// The two pre-extraction formulas, transcribed literally, as the reference.
+float cropCheckpointReference(float v) { // renderStackOnCrop's rule
+    return std::floor(std::clamp(v, 0.0f, 1.0f) * 65535.0f + 0.5f) *
+           (1.0f / 65535.0f);
+}
+float memStoreReference(float v) { // MemStoreWriter -> MemStoreReader
+    const uint16_t q = static_cast<uint16_t>(
+        std::clamp(v, 0.0f, 1.0f) * 65535.0f + 0.5f);
+    return q * (1.0f / 65535.0f);
+}
+bool sameBits(float a, float b) { return std::memcmp(&a, &b, sizeof a) == 0; }
+
+void testTask9WorkingCheckpoint() {
+    // ---- helper vs. the two existing formulas: 0, 1, out-of-range, and
+    // both sides of every half-UNORM16 rounding threshold ----
+    std::vector<float> samples = {0.0f, 1.0f, -0.25f, 1.75f, 0.5f};
+    for (int k : {0, 1, 2, 100, 32766, 32767, 32768, 65533, 65534}) {
+        const float t = (static_cast<float>(k) + 0.5f) / 65535.0f;
+        samples.push_back(std::nextafter(t, 0.0f));
+        samples.push_back(t);
+        samples.push_back(std::nextafter(t, 1.0f));
+    }
+    for (int i = 0; i <= 20000; ++i) // dense sweep past both ends
+        samples.push_back(-0.01f + 1.02f * static_cast<float>(i) / 20000.0f);
+
+    std::vector<float> viaHelper = samples;
+    legacyWorkingCheckpoint(viaHelper);
+    bool allMatch = true;
+    for (size_t i = 0; i < samples.size(); ++i)
+        allMatch = allMatch && sameBits(viaHelper[i], cropCheckpointReference(samples[i])) &&
+                   sameBits(viaHelper[i], memStoreReference(samples[i]));
+    CHECK(allMatch);
+
+    // The quantize half agrees with the MemStore byte formula too.
+    bool bytesMatch = true;
+    for (float v : samples)
+        bytesMatch = bytesMatch &&
+                     quantizeWorkingSample(v) ==
+                         static_cast<uint16_t>(std::clamp(v, 0.0f, 1.0f) * 65535.0f + 0.5f);
+    CHECK(bytesMatch);
+
+    // ---- NaN -> 0 (the one deliberate deviation), and non-finite ends ----
+    const float kNaN = std::nanf("");
+    const float kNegNaN = -std::nanf("");
+    const float kInf = std::numeric_limits<float>::infinity();
+    CHECK(quantizeWorkingSample(kNaN) == 0);
+    CHECK(quantizeWorkingSample(kNegNaN) == 0);
+    CHECK(quantizeWorkingSample(kInf) == 65535);
+    CHECK(quantizeWorkingSample(-kInf) == 0);
+    {
+        std::vector<float> nan3 = {kNaN, kNegNaN, 0.5f};
+        legacyWorkingCheckpoint(nan3);
+        CHECK(sameBits(nan3[0], 0.0f) && sameBits(nan3[1], 0.0f));
+        CHECK(sameBits(nan3[2], cropCheckpointReference(0.5f)));
+        uint16_t q[2];
+        const float in[2] = {kNaN, 1.0f};
+        quantizeWorkingRow(in, q, 2);
+        CHECK(q[0] == 0 && q[1] == 65535);
+    }
+
+    // ---- dequantize is exactly q * (1.0f / 65535.0f) for every q ----
+    {
+        bool same = true;
+        for (uint32_t q = 0; q <= 65535; ++q)
+            same = same && sameBits(dequantizeWorkingSample(static_cast<uint16_t>(q)),
+                                    static_cast<float>(q) * (1.0f / 65535.0f));
+        CHECK(same);
+    }
+
+    // ---- row helpers == the per-sample helpers, element by element ----
+    {
+        std::vector<uint16_t> rowQ(samples.size());
+        quantizeWorkingRow(samples.data(), rowQ.data(), samples.size());
+        bool qSame = true;
+        for (size_t i = 0; i < samples.size(); ++i)
+            qSame = qSame && rowQ[i] == quantizeWorkingSample(samples[i]);
+        CHECK(qSame);
+
+        std::vector<uint16_t> allQ(65536);
+        for (uint32_t q = 0; q <= 65535; ++q) allQ[q] = static_cast<uint16_t>(q);
+        std::vector<float> rowF(allQ.size());
+        dequantizeWorkingRow(allQ.data(), rowF.data(), allQ.size());
+        bool dSame = true;
+        for (size_t i = 0; i < allQ.size(); ++i)
+            dSame = dSame && sameBits(rowF[i], dequantizeWorkingSample(allQ[i]));
+        CHECK(dSame);
+
+        // n == 0 touches nothing.
+        uint16_t sentinel = 1234;
+        quantizeWorkingRow(samples.data(), &sentinel, 0);
+        CHECK(sentinel == 1234);
+    }
+
+    // ---- alpha follows the same rule (RGBA, alpha at every threshold) ----
+    std::vector<float> rgba;
+    for (size_t i = 0; i + 3 < samples.size() && rgba.size() < 4 * 40; i += 4) {
+        rgba.push_back(samples[i]);
+        rgba.push_back(samples[i + 1]);
+        rgba.push_back(samples[i + 2]);
+        rgba.push_back(samples[i + 3]); // alpha
+    }
+    std::vector<float> rgbaOut = rgba;
+    legacyWorkingCheckpoint(rgbaOut);
+    bool alphaSame = true;
+    for (size_t i = 0; i < rgba.size(); ++i)
+        alphaSame = alphaSame && sameBits(rgbaOut[i], cropCheckpointReference(rgba[i]));
+    CHECK(alphaSame);
+
+    // ---- boundary helpers are exact no-ops under an identity ColorManager
+    // (what every intermediate pass boundary uses), for 1/3/4 channels ----
+    for (int ch : {1, 3, 4}) {
+        CountingColorManager identity({}, ch);
+        CHECK(!identity.usingIcc());
+        std::vector<float> px(static_cast<size_t>(ch) * 8);
+        for (size_t i = 0; i < px.size(); ++i)
+            px[i] = 0.03f + 0.11f * static_cast<float>(i % 9); // includes >1
+        std::vector<float> before = px;
+        toWorkingEncoded(identity, px.data(), 8, ch);
+        CHECK(px == before);
+        fromWorkingEncoded(identity, px.data(), 8, ch);
+        CHECK(px == before);
+        CHECK(identity.toCalls == 0 && identity.fromCalls == 0);
+    }
+    // With an active profile, alpha is never profile-transformed: it is
+    // bit-identical after the input and again after the output boundary.
+    {
+        const std::vector<uint8_t> wide = makeWideGamutRgbIcc();
+        CountingColorManager cm(wide, 4);
+        CHECK(cm.usingIcc());
+        std::vector<float> px = {0.0f, 1.0f, 0.0f, 0.37f,  0.5f, 0.2f, 0.9f, 0.0f,
+                                 0.1f, 0.1f, 0.1f, 1.0f,   0.7f, 0.6f, 0.5f, 0.6180339f};
+        std::vector<float> alphaBefore;
+        for (size_t i = 3; i < px.size(); i += 4) alphaBefore.push_back(px[i]);
+        toWorkingEncoded(cm, px.data(), 4, 4);
+        bool alphaSame = true;
+        for (size_t i = 0; i < 4; ++i) alphaSame = alphaSame && sameBits(px[i * 4 + 3], alphaBefore[i]);
+        CHECK(alphaSame);
+        fromWorkingEncoded(cm, px.data(), 4, 4);
+        for (size_t i = 0; i < 4; ++i) alphaSame = alphaSame && sameBits(px[i * 4 + 3], alphaBefore[i]);
+        CHECK(alphaSame);
+        CHECK(cm.toCalls == 1 && cm.fromCalls == 1); // one call per boundary
+    }
+
+    // ---- boundary transform counts through a real multi-pass export ----
+    // Two- and three-pass stacks (input:composite layers split passes) with
+    // an active ICC profile: exactly one input-boundary conversion and one
+    // output-boundary conversion, none at any intermediate checkpoint.
+    const std::vector<uint8_t> icc = makeWideGamutRgbIcc();
+    for (const char* stackJson :
+         {R"({"grainLayers":[
+              {"type":"filmGrain","parameters":{"seed":1},"opacity":0.5},
+              {"type":"stochastic","parameters":{"seed":2},"opacity":0.5,
+               "input":"composite"}]})",
+          R"({"grainLayers":[
+              {"type":"filmGrain","parameters":{"seed":1},"opacity":0.5},
+              {"type":"stochastic","parameters":{"seed":2},"opacity":0.5,
+               "input":"composite"},
+              {"type":"spectral","parameters":{"seed":3},"opacity":0.5,
+               "input":"composite"}]})"}) {
+        GrainStack stack = loadStackFromJson(stackJson);
+        const size_t passes = splitIntoPasses(stack).size();
+        CHECK(passes >= 2);
+        SamplesReader reader(64, 64, 3, icc);
+        CountingColorManager cm(icc, 3);
+        MemWriter writer;
+        writer.rowVals = 64 * 3;
+        PipelineOptions opt;
+        opt.tileSize = 64; // one band per pass
+        applyGrain(reader, writer, stack, cm, opt);
+        CHECK(cm.toCalls == 1);
+        CHECK(cm.fromCalls == 1);
+        CHECK(writer.data.size() == 64u * 64u * 3u);
+    }
+}
+
+// Mock model: counts *every* call made into it so a test can prove planning
+// never touches a model. lumaMargin 0 makes it a zero-margin luma-aware
+// generator, the case the old processBand routed by margin, not by input.
+struct PlanMockModel final : GrainModel {
+    explicit PlanMockModel(int margin = 0) : margin_(margin) {}
+    int lumaMarginFor(int64_t) const override { ++calls; return margin_; }
+    bool wantsColorContext() const override { ++calls; return false; }
+    void render(const RenderRegion&, const float*, float*) const override { ++calls; }
+    mutable int calls = 0;
+private:
+    int margin_;
+};
+struct PlanMockAdjust final : PixelAdjustment {
+    void apply(float*) const override { ++calls; }
+    mutable int calls = 0;
+};
+
+enum class PK { Model, Adjust, Inert };
+GrainLayer planLayer(PK kind, bool fromComposite, bool enabled = true,
+                     float opacity = 1.0f,
+                     std::shared_ptr<PlanMockModel> model = nullptr) {
+    GrainLayer l;
+    l.enabled = enabled;
+    l.opacity = opacity;
+    l.fromComposite = fromComposite;
+    if (kind == PK::Model)
+        l.model = model ? model : std::make_shared<PlanMockModel>();
+    else if (kind == PK::Adjust)
+        l.adjustment = std::make_shared<PlanMockAdjust>();
+    return l;
+}
+GrainStack planStack(std::initializer_list<GrainLayer> layers) {
+    GrainStack s;
+    s.layers = layers;
+    return s;
+}
+PlanImageId pid(uint32_t v) { return PlanImageId{v}; }
+
+void testTask10RenderPlan() {
+    // ---- original input only: no checkpoint, every context is the source
+    {
+        RenderPlan p = makeRenderPlan(planStack(
+            {planLayer(PK::Model, false), planLayer(PK::Model, false),
+             planLayer(PK::Model, false)}));
+        CHECK(p.stages.size() == 3 && p.passes.size() == 1);
+        CHECK(p.checkpointCount() == 0);
+        for (size_t i = 0; i < 3; ++i) {
+            CHECK(p.stages[i].modelContextId == kPostBaseSource);
+            CHECK(p.stages[i].sourceId == kPostBaseSource);
+            CHECK(!p.stages[i].legacyCheckpointBefore);
+            CHECK(p.stages[i].runningCompositeId == pid(static_cast<uint32_t>(i)));
+            CHECK(p.stages[i].outputId == pid(static_cast<uint32_t>(i) + 1));
+        }
+        CHECK(p.finalId == pid(3));
+        CHECK(p.requiresIndependentSource); // B, C read the source after A
+    }
+    // ---- composite input only: every later stage reads what is below it,
+    // and each one checkpoints; the first has nothing to checkpoint
+    {
+        RenderPlan p = makeRenderPlan(planStack(
+            {planLayer(PK::Model, true), planLayer(PK::Model, true),
+             planLayer(PK::Model, true)}));
+        CHECK(p.passes.size() == 3 && p.checkpointCount() == 2);
+        CHECK(!p.stages[0].legacyCheckpointBefore);
+        CHECK(p.stages[1].legacyCheckpointBefore && p.stages[2].legacyCheckpointBefore);
+        for (size_t i = 0; i < 3; ++i)
+            CHECK(p.stages[i].modelContextId == p.stages[i].runningCompositeId);
+        CHECK(!p.requiresIndependentSource);
+        CHECK(p.stages[2].pass == 2);
+    }
+    // ---- mixed A(original) B(composite) C(original): the audit fixture.
+    // C must read the post-base source, NOT B's output.
+    {
+        RenderPlan p = makeRenderPlan(planStack(
+            {planLayer(PK::Model, false), planLayer(PK::Model, true),
+             planLayer(PK::Model, false)}));
+        CHECK(p.stages.size() == 3);
+        const RenderPlanStage &A = p.stages[0], &B = p.stages[1], &C = p.stages[2];
+        CHECK(A.modelContextId == kPostBaseSource);
+        CHECK(B.modelContextId == A.outputId && B.legacyCheckpointBefore);
+        CHECK(C.modelContextId == kPostBaseSource);
+        CHECK(C.modelContextId != B.outputId);
+        CHECK(C.runningCompositeId == B.outputId); // still blends into B's result
+        CHECK(!C.legacyCheckpointBefore);
+        CHECK(p.passes.size() == 2 && p.passes[0].stageCount == 1 &&
+              p.passes[1].stageCount == 2);
+        CHECK(p.requiresIndependentSource);
+        // Blend destinations are always the immediate predecessor.
+        for (size_t i = 1; i < p.stages.size(); ++i)
+            CHECK(p.stages[i].runningCompositeId == p.stages[i - 1].outputId);
+        CHECK(p.stages[0].runningCompositeId == kPostBaseSource);
+    }
+    // ---- 2-pass and 3-pass plans, several checkpoint boundaries
+    {
+        RenderPlan two = makeRenderPlan(planStack(
+            {planLayer(PK::Model, false), planLayer(PK::Model, true)}));
+        CHECK(two.passes.size() == 2 && two.checkpointCount() == 1);
+        RenderPlan five = makeRenderPlan(planStack(
+            {planLayer(PK::Model, false), planLayer(PK::Model, true),
+             planLayer(PK::Model, false), planLayer(PK::Model, true),
+             planLayer(PK::Model, true)}));
+        CHECK(five.passes.size() == 4 && five.checkpointCount() == 3);
+        const uint32_t counts[] = {1, 2, 1, 1};
+        for (size_t i = 0; i < 4; ++i) CHECK(five.passes[i].stageCount == counts[i]);
+        size_t flags = 0;
+        for (const auto& st : five.stages) flags += st.legacyCheckpointBefore;
+        CHECK(flags == five.checkpointCount());
+        // The second composite stage after C reads C's composite, not the source.
+        CHECK(five.stages[3].modelContextId == five.stages[3].runningCompositeId);
+    }
+    // ---- inactive layers are skipped before checkpoints are decided
+    {
+        // Disabled composite B between A and C: no checkpoint, indices kept.
+        RenderPlan p = makeRenderPlan(planStack(
+            {planLayer(PK::Model, false), planLayer(PK::Model, true, /*enabled=*/false),
+             planLayer(PK::Model, false)}));
+        CHECK(p.stages.size() == 2 && p.checkpointCount() == 0);
+        CHECK(p.stages[0].layerIndex == 0 && p.stages[1].layerIndex == 2);
+        // Zero-opacity composite B: same.
+        RenderPlan q = makeRenderPlan(planStack(
+            {planLayer(PK::Model, false),
+             planLayer(PK::Model, true, true, /*opacity=*/0.0f)}));
+        CHECK(q.stages.size() == 1 && q.checkpointCount() == 0);
+        // A disabled layer earlier is not "something below" to checkpoint.
+        RenderPlan r = makeRenderPlan(planStack(
+            {planLayer(PK::Model, false, false), planLayer(PK::Model, true)}));
+        CHECK(r.stages.size() == 1 && r.checkpointCount() == 0);
+        CHECK(r.stages[0].modelContextId == kPostBaseSource);
+        CHECK(!r.stages[0].legacyCheckpointBefore && r.stages[0].pass == 0);
+    }
+    // ---- adjustments read the running composite and ignore `input`
+    {
+        RenderPlan p = makeRenderPlan(planStack(
+            {planLayer(PK::Model, false), planLayer(PK::Adjust, /*composite=*/true),
+             planLayer(PK::Model, false)}));
+        CHECK(p.stages[1].kind == PlanStageKind::Adjustment);
+        CHECK(!p.stages[1].legacyCheckpointBefore);
+        CHECK(p.stages[1].modelContextId == p.stages[1].runningCompositeId);
+        CHECK(p.checkpointCount() == 0);
+        CHECK(p.stages[2].modelContextId == kPostBaseSource);
+        RenderPlan inert = makeRenderPlan(planStack(
+            {planLayer(PK::Model, false), planLayer(PK::Inert, true)}));
+        CHECK(inert.stages[1].kind == PlanStageKind::Inert && inert.checkpointCount() == 0);
+    }
+    // ---- a zero-margin luma-aware mock still names the selected context
+    {
+        auto zero = std::make_shared<PlanMockModel>(0);
+        RenderPlan p = makeRenderPlan(planStack(
+            {planLayer(PK::Model, false), planLayer(PK::Model, false, true, 1.0f, zero),
+             planLayer(PK::Model, true, true, 1.0f, zero)}));
+        CHECK(p.stages[1].modelContextId == kPostBaseSource);      // original
+        CHECK(p.stages[2].modelContextId == p.stages[2].runningCompositeId); // composite
+        CHECK(zero->calls == 0);
+    }
+    // ---- passthrough, hidden base layers, base point ops
+    {
+        RenderPlan empty = makeRenderPlan(GrainStack{});
+        CHECK(empty.isPassthrough() && empty.passes.empty() && empty.checkpointCount() == 0);
+        CHECK(empty.finalId == kPostBaseSource && !empty.hasBasePointOps);
+        CHECK(makeRenderPlan(planStack({planLayer(PK::Model, false, false)})).isPassthrough());
+
+        GrainStack s = loadStackFromJson(R"({"base":{"gamma":1.2,"clarity":0.4},
+            "grainLayers":[{"type":"filmGrain","parameters":{"seed":3}}]})");
+        RenderPlan p = makeRenderPlan(s);
+        CHECK(p.hasBasePointOps);
+        CHECK(p.stages.size() == 2 && p.stages[0].layerIndex == 0);   // hidden clarity, in order
+        CHECK(p.stages[0].sourceId == kPostBaseSource && p.stages[1].sourceId == kPostBaseSource);
+        CHECK(p.stages[1].modelContextId == kPostBaseSource);         // source not redefined
+    }
+
+    // ---- determinism and independence from seeds / parameters
+    {
+        auto build = [](int seed, double amp) {
+            json a = json::parse(R"({"grainLayers":[
+              {"type":"filmGrain","parameters":{"seed":1}},
+              {"type":"stochastic","parameters":{"seed":2},"input":"composite"},
+              {"type":"spectral","parameters":{"seed":3}}]})");
+            a["grainLayers"][0]["parameters"]["seed"] = seed;
+            a["grainLayers"][1]["parameters"]["amplitude"] = amp;
+            return loadStackFromJson(a.dump());
+        };
+        RenderPlan p1 = makeRenderPlan(build(1, 1.0)), p2 = makeRenderPlan(build(1, 1.0));
+        RenderPlan p3 = makeRenderPlan(build(999, 2.5));
+        CHECK(p1 == p2);
+        CHECK(p1 == p3); // no seed / parameter appears anywhere in a plan
+        CHECK(p1.stages.size() == 3 && p1.passes.size() == 2);
+        // Legacy grouping is preserved for all-active stacks: same pass
+        // count and layers per pass as splitIntoPasses.
+        GrainStack ks = loadStackFromJson(kPresetJson);
+        RenderPlan kp = makeRenderPlan(ks);
+        std::vector<GrainStack> legacy = splitIntoPasses(ks);
+        bool same = kp.passes.size() == legacy.size();
+        for (size_t i = 0; same && i < legacy.size(); ++i)
+            same = kp.passes[i].stageCount == legacy[i].layers.size();
+        CHECK(same);
+    }
+
+    // ---- purity: no model call, no ColorManager, no dangling references
+    {
+        auto m = std::make_shared<PlanMockModel>(7);
+        auto adj = std::make_shared<PlanMockAdjust>();
+        GrainStack s = planStack({planLayer(PK::Model, false, true, 1.0f, m),
+                                  planLayer(PK::Model, true, true, 1.0f, m)});
+        s.layers.push_back(planLayer(PK::Adjust, false));
+        s.layers.back().adjustment = adj;
+        RenderPlan kept;
+        {
+            GrainStack tmp = s;
+            kept = makeRenderPlan(tmp);
+        } // stack destroyed; the plan must not refer into it
+        RenderPlan again = makeRenderPlan(s);
+        CHECK(kept == again);
+        CHECK(m->calls == 0 && adj->calls == 0);
+        static_assert(!std::is_invocable_v<decltype(&makeRenderPlan), const GrainStack&,
+                                           const ColorManager&>,
+                      "planning must not take a ColorManager");
+        static_assert(std::is_trivially_copyable_v<RenderPlanStage> &&
+                          std::is_trivially_copyable_v<RenderPlanPass>,
+                      "stages hold ids and flags only");
+    }
+}
+
+void testRasterStore() {
+    // Basic shape/metadata invariants and rejection of bad construction args.
+    CHECK(throwsException([] {
+        RasterStore(0, 10, 3, SampleFormat::UNorm16,
+                    std::make_unique<FakeMemoryBackend>());
+    }));
+    CHECK(throwsException([] {
+        RasterStore(10, 10, 2, SampleFormat::UNorm16,
+                    std::make_unique<FakeMemoryBackend>());
+    }));
+    CHECK(sampleBytes(SampleFormat::UNorm16) == 2);
+    CHECK(sampleBytes(SampleFormat::Float32) == 4);
+
+    // Checked arithmetic: a shape whose byte size overflows uint64_t must
+    // throw at construction, before any allocation is attempted.
+    CHECK(throwsException([] {
+        RasterStore(3000000000ll, 3000000000ll, 4, SampleFormat::Float32,
+                    std::make_unique<FakeMemoryBackend>());
+    }));
+
+    // Round-trip correctness across page boundaries, negative padding, and
+    // the bottom/right edges, using a small store (pageRows=3 so a 10x8
+    // store spans pages [0-2][3-5][6-7]).
+    {
+        const int64_t W = 10, H = 8;
+        RasterStore store(W, H, 1, SampleFormat::UNorm16,
+                          std::make_unique<FakeMemoryBackend>(), /*pageRows=*/3,
+                          /*cacheBudgetBytes=*/1 << 20);
+        CHECK(store.predictedScratchBytes() ==
+              static_cast<uint64_t>(W) * H * 1 * 2);
+        // Row y, column x carries value (y*100 + x) so a mismatched
+        // row/column read is caught, not just a mismatched magnitude.
+        for (int64_t y = 0; y < H; ++y) {
+            std::vector<uint16_t> row(static_cast<size_t>(W));
+            for (int64_t x = 0; x < W; ++x)
+                row[static_cast<size_t>(x)] = static_cast<uint16_t>(y * 100 + x);
+            store.writeRows(1, row.data());
+        }
+        // readRect before the store is fully written must be rejected, not
+        // silently return partial/garbage data — checked separately below
+        // with a second, freshly-constructed, partially-written store.
+
+        // A rect overhanging every edge by 2: negative x/y, and x+w/y+h
+        // beyond width/height.
+        Rect64 rect{-2, -2, W + 4, H + 4};
+        std::vector<uint16_t> out(static_cast<size_t>(rect.width * rect.height));
+        store.readRect(rect, EdgePolicy::Clamp, out.data());
+        auto at = [&](int64_t dx, int64_t dy) {
+            return out[static_cast<size_t>(dy * rect.width + dx)];
+        };
+        // Interior (offset by 2,2) must match the source exactly.
+        CHECK(at(2, 2) == 0);                  // (x=0,y=0)
+        CHECK(at(2 + 5, 2 + 4) == 4 * 100 + 5); // (x=5,y=4)
+        // Negative padding clamps to the top-left corner's value.
+        CHECK(at(0, 0) == 0);
+        CHECK(at(1, 2) == 0); // x=-1 clamps to x=0, y=0 unclamped
+        // Bottom/right padding clamps to the last row/column's value.
+        uint16_t lastPixel = static_cast<uint16_t>((H - 1) * 100 + (W - 1));
+        CHECK(at(rect.width - 1, rect.height - 1) == lastPixel);
+        CHECK(at(2 + W, 2 + H - 1) == static_cast<uint16_t>((H - 1) * 100 + (W - 1)));
+    }
+
+    // readRect before all rows are written must throw, not return whatever
+    // happens to be in an unwritten page.
+    {
+        RasterStore partial(4, 4, 1, SampleFormat::UNorm16,
+                            std::make_unique<FakeMemoryBackend>());
+        std::vector<uint16_t> row(4, 0);
+        partial.writeRows(2, row.data()); // only half the declared height
+        uint16_t out[16];
+        CHECK(throwsException([&] {
+            partial.readRect(Rect64{0, 0, 4, 4}, EdgePolicy::Clamp, out);
+        }));
+    }
+
+    // writeRows past the declared height must throw rather than silently
+    // growing the store or corrupting the next row.
+    {
+        RasterStore store(4, 2, 1, SampleFormat::UNorm16,
+                          std::make_unique<FakeMemoryBackend>());
+        std::vector<uint16_t> row(4, 0);
+        store.writeRows(2, row.data());
+        CHECK(throwsException([&] { store.writeRows(1, row.data()); }));
+    }
+
+    // Offsets above 4 GiB: exercised directly at the backend level (the
+    // same unsigned 64-bit offset arithmetic RasterStore uses internally
+    // for pageIndex*pageRows*rowBytes and writeCursor*rowBytes), at an
+    // offset a 32-bit or `long` computation would silently truncate.
+    // Deliberately does *not* stream a multi-gigabyte logical dataset
+    // through RasterStore's row-sequential writeRows: with a write-once,
+    // fill-the-declared-height contract, reaching a >4 GiB row offset would
+    // mean actually writing several GB of row data first (through either
+    // backend, and through the test's own source buffer) regardless of how
+    // "bounded" the store's resident cache is — impractical for a unit
+    // test and not what this property is about. Both backends below stay
+    // sparse: FakeMemoryBackend materializes only the chunk(s) touched, and
+    // TempFileBackend's resize() leaves a sparse hole rather than writing
+    // real bytes for the whole logical extent.
+    {
+        const uint64_t bigOffset = 5'000'000'000ull; // > 4 GiB (4,294,967,296)
+        FakeMemoryBackend fake;
+        fake.resize(bigOffset + 1024);
+        const uint8_t pattern[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+        fake.writeAt(bigOffset, pattern, sizeof(pattern));
+        uint8_t out[8] = {};
+        fake.readAt(bigOffset, out, sizeof(out));
+        CHECK(std::memcmp(pattern, out, sizeof(pattern)) == 0);
+        // Touching one 8-byte region must not materialize anywhere close
+        // to bigOffset/kChunkBytes chunks.
+        CHECK(fake.residentChunkCount() <= 2);
+    }
+    {
+        const uint64_t bigOffset = 5'000'000'000ull;
+        TempFileBackend real;
+        real.resize(bigOffset + 1024);
+        const uint8_t pattern[8] = {8, 7, 6, 5, 4, 3, 2, 1};
+        real.writeAt(bigOffset, pattern, sizeof(pattern));
+        uint8_t out[8] = {};
+        real.readAt(bigOffset, out, sizeof(out));
+        CHECK(std::memcmp(pattern, out, sizeof(pattern)) == 0);
+    }
+
+    // Bounded LRU cache: touching more distinct pages than the budget holds
+    // must never leave more than (budget + one page) resident.
+    {
+        const int64_t W = 16, H = 100;
+        const int pageRows = 4;
+        RasterStore store(W, H, 1, SampleFormat::UNorm16,
+                          std::make_unique<FakeMemoryBackend>(), pageRows,
+                          /*cacheBudgetBytes=*/0);
+        std::vector<uint16_t> row(static_cast<size_t>(W), 0);
+        for (int64_t y = 0; y < H; ++y) store.writeRows(1, row.data());
+        uint64_t onePageBytes =
+            static_cast<uint64_t>(pageRows) * W * 1 * sizeof(uint16_t);
+        for (int64_t y = 0; y < H; y += pageRows) {
+            uint16_t out[W];
+            store.readRect(Rect64{0, y, W, 1}, EdgePolicy::Clamp, out);
+            CHECK(store.residentCacheBytes() <= store.cacheBudgetBytes() + onePageBytes);
+        }
+    }
+
+    // Temp-file backend: unique ownership, not a shared fixed filename, and
+    // RAII cleanup on destruction.
+    {
+        std::string pathA, pathB;
+        {
+            TempFileBackend a, b;
+            pathA = a.path();
+            pathB = b.path();
+            CHECK(pathA != pathB);
+            a.resize(4);
+            uint8_t v = 0x42;
+            a.writeAt(0, &v, 1);
+            uint8_t got = 0;
+            a.readAt(0, &got, 1);
+            CHECK(got == v);
+        }
+        CHECK(!std::filesystem::exists(pathA));
+        CHECK(!std::filesystem::exists(pathB));
+    }
+}
+
+void testRasterStoreSampleSizes() {
+    // Bytes per sample are part of the store's contract: an intermediate
+    // that silently doubled would double every scratch file.
+    CHECK(sampleBytes(SampleFormat::UNorm16) == 2);
+    CHECK(sampleBytes(SampleFormat::Float32) == 4);
+
+    // predictedScratchBytes() and the backend's declared extent follow it
+    // for a known geometry: 100 x 50 x 3 samples.
+    {
+        auto backend = std::make_unique<FakeMemoryBackend>();
+        FakeMemoryBackend* raw = backend.get();
+        RasterStore u16(100, 50, 3, SampleFormat::UNorm16, std::move(backend));
+        CHECK(u16.predictedScratchBytes() == 100u * 50u * 3u * 2u);
+        CHECK(raw->size() == 100u * 50u * 3u * 2u);
+    }
+    {
+        auto backend = std::make_unique<FakeMemoryBackend>();
+        FakeMemoryBackend* raw = backend.get();
+        RasterStore f32(100, 50, 3, SampleFormat::Float32, std::move(backend));
+        CHECK(f32.predictedScratchBytes() == 100u * 50u * 3u * 4u);
+        CHECK(raw->size() == 100u * 50u * 3u * 4u);
+    }
+    // One written UNorm16 row occupies exactly width*channels*2 bytes of the
+    // backing extent: the next row's first byte is untouched.
+    {
+        auto backend = std::make_unique<FakeMemoryBackend>();
+        FakeMemoryBackend* raw = backend.get();
+        RasterStore s(4, 2, 3, SampleFormat::UNorm16, std::move(backend));
+        std::vector<uint16_t> row(4 * 3, 0xFFFF);
+        s.writeRows(1, row.data());
+        uint8_t last = 0, next = 0xAA;
+        raw->readAt(4 * 3 * 2 - 1, &last, 1);
+        raw->readAt(4 * 3 * 2, &next, 1);
+        CHECK(last == 0xFF && next == 0x00);
+    }
+}
+
+// ---- Task 12: plan executor --------------------------------------------
+
+// A model that adds a constant grain value and never reads context.
+struct ConstGrainModel final : GrainModel {
+    explicit ConstGrainModel(float d) : delta(d) {}
+    void render(const RenderRegion& r, const float*, float* out) const override {
+        for (int i = 0; i < r.width * r.height * 3; ++i) out[i] = delta;
+    }
+    float delta;
+};
+
+float encLuma3(float r, float g, float b) { // == pipeline.cpp's encodedLuma
+    return 0.2126f * r + 0.7152f * g + 0.0722f * b;
+}
+
+// Adds a constant and CHECKS the luma context it is handed against an
+// independently computed expectation, at the centre and (for margin > 0)
+// at the corners and axes of the +-margin halo.
+struct ProbeModel final : GrainModel {
+    ProbeModel(int margin_, float delta_, const std::vector<float>* expect_,
+               int64_t w_, int64_t h_)
+        : margin(margin_), delta(delta_), expect(expect_), W(w_), H(h_) {}
+    int lumaMarginFor(int64_t) const override { return margin; }
+    void render(const RenderRegion& r, const float* luma, float* out) const override {
+        for (int i = 0; i < r.width * r.height * 3; ++i) out[i] = delta;
+        ++renders;
+        for (int y = 0; y < r.height; ++y)
+            for (int x = 0; x < r.width; ++x) {
+                const int64_t gx = r.x0 + x, gy = r.y0 + y;
+                for (int dy : {-margin, 0, margin})
+                    for (int dx : {-margin, 0, margin}) {
+                        const int64_t ex = std::clamp<int64_t>(gx + dx, 0, W - 1);
+                        const int64_t ey = std::clamp<int64_t>(gy + dy, 0, H - 1);
+                        const float want = (*expect)[static_cast<size_t>(ey * W + ex)];
+                        const float got = luma[static_cast<size_t>(y + margin + dy) *
+                                                   r.lumaStride +
+                                               static_cast<size_t>(x + margin + dx)];
+                        ++checked;
+                        if (got != want) ++mismatches;
+                    }
+            }
+    }
+    int margin;
+    float delta;
+    const std::vector<float>* expect;
+    int64_t W, H;
+    mutable std::atomic<int> mismatches{0};
+    mutable std::atomic<long> checked{0};
+    mutable std::atomic<int> renders{0};
+};
+
+GrainLayer execLayer(std::shared_ptr<const GrainModel> m, bool fromComposite) {
+    GrainLayer l;
+    l.model = std::move(m);
+    l.fromComposite = fromComposite;
+    return l;
+}
+
+RenderExecutionOptions fakeStoreOptions(int tile, int pageRows = 64,
+                                        uint64_t budget = 64ull << 20) {
+    RenderExecutionOptions ro;
+    ro.pipeline.tileSize = tile;
+    ro.pipeline.threads = 2;
+    ro.scratchPageRows = pageRows;
+    ro.scratchCacheBudgetBytes = budget;
+    ro.scratchBackend = [] { return std::make_unique<FakeMemoryBackend>(); };
+    return ro;
+}
+
+std::vector<float> runExec(const GrainStack& stack, int64_t W, int64_t H, int ch,
+                           const RenderExecutionOptions& ro,
+                           RenderExecutionStats* stats = nullptr,
+                           const ColorManager* cmIn = nullptr,
+                           std::vector<uint8_t> icc = {}) {
+    SamplesReader reader(W, H, ch, std::move(icc));
+    MemWriter writer;
+    writer.rowVals = static_cast<size_t>(W) * ch;
+    ColorManager plain({}, ch);
+    executeRenderPlan(makeRenderPlan(stack), stack, reader, writer,
+                      cmIn ? *cmIn : plain, ro, stats);
+    return writer.data;
+}
+
+std::vector<float> lumaOf(const std::vector<float>& px, size_t n, int ch) {
+    std::vector<float> l(n);
+    for (size_t i = 0; i < n; ++i)
+        l[i] = ch >= 3 ? encLuma3(px[i * ch], px[i * ch + 1], px[i * ch + 2])
+                       : px[i];
+    return l;
+}
+
+void testTask12PlanExecutor() {
+    const int64_t W = 100, H = 70;
+
+    // ---- context probes: A(original) B(composite) C(original) -----------
+    // Zero-margin and neighborhood models, at three tile sizes. C must be
+    // handed the post-base ORIGINAL — not B's output — and B the
+    // checkpointed running composite, including for margin 0.
+    {
+        SamplesReader src(W, H, 3, {});
+        const std::vector<float> srcLuma = lumaOf(src.floats(), W * H, 3);
+        // Expected context of B: A alone, taken through the UNorm16 checkpoint.
+        GrainStack aOnly;
+        aOnly.layers.push_back(execLayer(std::make_shared<ConstGrainModel>(0.15f), false));
+        std::vector<float> aOut = runExec(aOnly, W, H, 3, fakeStoreOptions(64));
+        legacyWorkingCheckpoint(aOut);
+        const std::vector<float> bCtxLuma = lumaOf(aOut, W * H, 3);
+        CHECK(bCtxLuma != srcLuma); // the composite really diverged from the source
+
+        for (int margin : {0, 8}) {
+            for (int tile : {64, 127, 512}) {
+                auto a = std::make_shared<ProbeModel>(margin, 0.15f, &srcLuma, W, H);
+                auto b = std::make_shared<ProbeModel>(margin, 0.10f, &bCtxLuma, W, H);
+                auto c = std::make_shared<ProbeModel>(margin, 0.05f, &srcLuma, W, H);
+                GrainStack stack;
+                stack.layers = {execLayer(a, false), execLayer(b, true), execLayer(c, false)};
+                RenderExecutionStats st;
+                runExec(stack, W, H, 3, fakeStoreOptions(tile), &st);
+                const int failsBefore = failures;
+                CHECK(a->checked > 0 && b->checked > 0 && c->checked > 0);
+                CHECK(a->mismatches == 0); // original context
+                CHECK(b->mismatches == 0); // checkpointed running composite
+                CHECK(c->mismatches == 0); // original again, NOT B's output
+                CHECK(st.passesExecuted == 2 && st.checkpointsApplied == 1);
+                CHECK(st.sourceMaterialised); // C reads the original after the checkpoint
+                if (failures != failsBefore)
+                    std::printf("  ^ probe case margin=%d tile=%d\n", margin, tile);
+            }
+        }
+    }
+
+    // ---- a zero-margin model obeys its input flag in a single pass -------
+    {
+        SamplesReader src(W, H, 3, {});
+        const std::vector<float> srcLuma = lumaOf(src.floats(), W * H, 3);
+        auto probe = std::make_shared<ProbeModel>(0, 0.05f, &srcLuma, W, H);
+        GrainStack stack;
+        stack.layers = {execLayer(std::make_shared<ConstGrainModel>(0.2f), false),
+                        execLayer(probe, false)};
+        RenderExecutionStats st;
+        runExec(stack, W, H, 3, fakeStoreOptions(64), &st);
+        CHECK(st.passesExecuted == 1 && st.checkpointsApplied == 0);
+        CHECK(probe->checked > 0 && probe->mismatches == 0); // source luma, not the composite
+        CHECK(!st.sourceMaterialised); // pass 0 keeps the original in its own window
+    }
+
+    // ---- final samples are tile- and storage-invariant -------------------
+    {
+        const char* mixed = R"({"base":{"gamma":1.1},"grainLayers":[
+          {"type":"filmGrain","parameters":{"seed":1},"opacity":0.7},
+          {"type":"stochastic","parameters":{"seed":2},"opacity":0.5,"input":"composite"},
+          {"type":"spectral","parameters":{"seed":3},"opacity":0.4},
+          {"type":"halation","parameters":{"radiusPx":9},"opacity":0.6,"input":"original"},
+          {"type":"pointillist","parameters":{"seed":4,"markType":"dot"},"opacity":0.5,"input":"composite"},
+          {"type":"blackWhite","opacity":0.3}]})";
+        GrainStack stack = loadStackFromJson(mixed);
+        RenderPlan plan = makeRenderPlan(stack);
+        CHECK(plan.passes.size() >= 3);
+        std::vector<float> ref;
+        for (int tile : {64, 127, 512}) {
+            std::vector<float> out = runExec(stack, W, H, 3, fakeStoreOptions(tile));
+            if (ref.empty()) ref = out;
+            CHECK(out == ref); // identical final samples, bit for bit
+        }
+        // Checkpoints do not depend on the storage layout either: page
+        // sizes and cache budgets from tiny to generous, and the real
+        // temp-file backend.
+        for (int pageRows : {1, 7, 64})
+            for (uint64_t budget : {uint64_t{1}, uint64_t{40000}, uint64_t{64} << 20})
+                CHECK(runExec(stack, W, H, 3, fakeStoreOptions(64, pageRows, budget)) == ref);
+        RenderExecutionOptions disk;
+        disk.pipeline.tileSize = 64;
+        disk.pipeline.threads = 2;
+        CHECK(runExec(stack, W, H, 3, disk) == ref);
+        // ...and applyGrain (the adapter) produces the same samples.
+        {
+            SamplesReader reader(W, H, 3, {});
+            MemWriter writer;
+            writer.rowVals = W * 3;
+            ColorManager cm({}, 3);
+            PipelineOptions o;
+            o.tileSize = 127;
+            applyGrain(reader, writer, stack, cm, o);
+            CHECK(writer.data == ref);
+        }
+    }
+
+    // ---- bounded storage: no full-frame ping-pong, intermediates released
+    {
+        // 3 passes, with an original-context stage in the last one.
+        GrainStack stack;
+        auto g = [](float d) { return std::make_shared<ConstGrainModel>(d); };
+        stack.layers = {execLayer(g(0.1f), false), execLayer(g(0.1f), true),
+                        execLayer(g(0.1f), true), execLayer(g(0.1f), false)};
+        RenderExecutionStats st;
+        const uint64_t budget = 30000;
+        runExec(stack, 256, 256, 3, fakeStoreOptions(64, 8, budget), &st);
+        CHECK(st.passesExecuted == 3 && st.checkpointsApplied == 2);
+        CHECK(st.sourceMaterialised);
+        CHECK(st.storesCreated == 3);  // source (Float32) + two checkpoints
+        CHECK(st.peakLiveStores == 3); // never more than input + output + source
+        const uint64_t pageBytes = 8ull * 256 * 3 * 4;
+        CHECK(st.peakResidentCacheBytes <= budget + pageBytes);
+
+        // Without a later original-context stage the source is never kept.
+        GrainStack chain;
+        chain.layers = {execLayer(g(0.1f), false), execLayer(g(0.1f), true),
+                        execLayer(g(0.1f), true), execLayer(g(0.1f), true)};
+        RenderExecutionStats st2;
+        runExec(chain, 128, 128, 3, fakeStoreOptions(64), &st2);
+        CHECK(st2.passesExecuted == 4);
+        CHECK(!st2.sourceMaterialised);
+        // Each checkpoint store is dropped once the next pass has consumed
+        // it: three were created over the run, never more than two alive.
+        CHECK(st2.storesCreated == 3 && st2.peakLiveStores == 2);
+
+        // A single pass needs no store at all.
+        GrainStack one;
+        one.layers = {execLayer(g(0.1f), false), execLayer(g(0.1f), false)};
+        RenderExecutionStats st3;
+        runExec(one, 128, 128, 3, fakeStoreOptions(64), &st3);
+        CHECK(st3.storesCreated == 0 && st3.passesExecuted == 1);
+    }
+
+    // ---- colour boundaries: each pixel crosses each exactly once ---------
+    {
+        const std::vector<uint8_t> icc = makeWideGamutRgbIcc();
+        for (int passes : {2, 3}) {
+            GrainStack stack;
+            auto g = [] { return std::make_shared<ConstGrainModel>(0.05f); };
+            stack.layers.push_back(execLayer(g(), false));
+            for (int i = 1; i < passes; ++i) stack.layers.push_back(execLayer(g(), true));
+            CountingColorManager cm(icc, 3);
+            RenderExecutionStats st;
+            runExec(stack, W, H, 3, fakeStoreOptions(64), &st, &cm, icc);
+            CHECK(st.passesExecuted == passes);
+            CHECK(cm.toPixels == W * H);   // input boundary: once per pixel
+            CHECK(cm.fromPixels == W * H); // output boundary: once per pixel
+        }
+    }
+
+    // ---- alpha is checkpointed with colour, never profile-transformed ----
+    {
+        const std::vector<uint8_t> icc = makeWideGamutRgbIcc();
+        auto g = [] { return std::make_shared<ConstGrainModel>(0.05f); };
+        SamplesReader src(W, H, 4, icc);
+        std::vector<float> alphaChk;
+        for (size_t i = 3; i < src.floats().size(); i += 4) alphaChk.push_back(src.floats()[i]);
+        legacyWorkingCheckpoint(alphaChk);
+
+        GrainStack twoPass; // one checkpoint
+        twoPass.layers = {execLayer(g(), false), execLayer(g(), true)};
+        CountingColorManager cm2(icc, 4);
+        std::vector<float> out2 = runExec(twoPass, W, H, 4, fakeStoreOptions(64), nullptr, &cm2, icc);
+        bool alphaCheckpointed = true;
+        for (size_t i = 0; i < alphaChk.size(); ++i)
+            alphaCheckpointed = alphaCheckpointed && sameBits(out2[i * 4 + 3], alphaChk[i]);
+        CHECK(alphaCheckpointed);
+
+        GrainStack onePass; // no checkpoint: alpha is bit-identical to the source
+        onePass.layers = {execLayer(g(), false), execLayer(g(), false)};
+        CountingColorManager cm1(icc, 4);
+        std::vector<float> out1 = runExec(onePass, W, H, 4, fakeStoreOptions(64), nullptr, &cm1, icc);
+        bool alphaUntouched = true;
+        for (size_t i = 0; i < alphaChk.size(); ++i)
+            alphaUntouched = alphaUntouched &&
+                             sameBits(out1[i * 4 + 3], src.floats()[i * 4 + 3]);
+        CHECK(alphaUntouched);
+    }
+
+    // ---- base ops only (no stages) and plan/stack validation -------------
+    {
+        GrainStack baseOnly = loadStackFromJson(R"({"base":{"gamma":1.4},"grainLayers":[]})");
+        RenderPlan p = makeRenderPlan(baseOnly);
+        CHECK(p.isPassthrough() && p.hasBasePointOps);
+        SamplesReader src(W, H, 3, {});
+        std::vector<float> expect = src.floats();
+        baseOnly.pointOps.apply(expect.data(), static_cast<int>(W * H), 3);
+        CHECK(runExec(baseOnly, W, H, 3, fakeStoreOptions(64)) == expect);
+
+        RenderPlan bad = makeRenderPlan(GrainStack{});
+        bad.stages.push_back(RenderPlanStage{});
+        bad.stages.back().layerIndex = 5;
+        bad.stages.back().kind = PlanStageKind::Model;
+        bad.passes.push_back({0, 1});
+        SamplesReader r2(W, H, 3, {});
+        MemWriter w2;
+        w2.rowVals = W * 3;
+        ColorManager cm({}, 3);
+        CHECK(throwsException([&] {
+            executeRenderPlan(bad, GrainStack{}, r2, w2, cm, fakeStoreOptions(64));
+        }));
+    }
+
+    // ---- an oversized context is an explicit error, not a clipped halo ---
+    {
+        GrainStack stack;
+        auto big = std::make_shared<ProbeModel>(600, 0.1f, nullptr, W, H);
+        stack.layers = {execLayer(std::make_shared<ConstGrainModel>(0.1f), false),
+                        execLayer(big, false)};
+        RenderExecutionOptions ro = fakeStoreOptions(64);
+        ro.maxContextBytes = 1 << 20; // 1 MiB: far below margin 600's planes
+        bool threw = false;
+        std::string msg;
+        try {
+            runExec(stack, W, H, 3, ro);
+        } catch (const std::exception& e) {
+            threw = true;
+            msg = e.what();
+        }
+        CHECK(threw);
+        CHECK(msg.find("context") != std::string::npos && msg.find("600") != std::string::npos);
+        CHECK(big->renders == 0); // failed before rendering anything
+    }
+}
+
+// ---- Task 13: no silent halo clipping ---------------------------------------
+
+// Reader/writer that count how much of the pipeline actually ran.
+class CountingReader final : public ImageReader {
+public:
+    CountingReader(int64_t w, int64_t h, int ch) : inner(w, h, ch, {}) {}
+    const ImageInfo& info() const override { return inner.info(); }
+    void readRows(int count, float* dst) override { ++reads; inner.readRows(count, dst); }
+    SamplesReader inner;
+    int reads = 0;
+};
+struct CountingWriter final : ImageWriter {
+    void writeRows(int count, const float* src) override {
+        ++writes;
+        data.insert(data.end(), src, src + static_cast<size_t>(count) * rowVals);
+    }
+    void finish() override {}
+    std::vector<float> data;
+    size_t rowVals = 0;
+    int writes = 0;
+};
+
+// Samples the context at +-margin (and the centre) and turns it into grain:
+// any halo that is clipped, shifted or mis-clamped changes the output.
+struct TapModel final : GrainModel {
+    TapModel(int margin_, const std::vector<float>* luma_, int64_t w_, int64_t h_)
+        : margin(margin_), luma(luma_), W(w_), H(h_) {}
+    int lumaMarginFor(int64_t) const override { return margin; }
+    static float grain(const std::vector<float>& L, int64_t W, int64_t H,
+                       int64_t x, int64_t y, int m) {
+        float sum = 0.0f;
+        for (int dy : {-m, 0, m})
+            for (int dx : {-m, 0, m}) {
+                const int64_t ex = std::clamp<int64_t>(x + dx, 0, W - 1);
+                const int64_t ey = std::clamp<int64_t>(y + dy, 0, H - 1);
+                sum += L[static_cast<size_t>(ey * W + ex)];
+            }
+        return 0.1f * (sum / 9.0f - 0.5f);
+    }
+    void render(const RenderRegion& r, const float* ctx, float* out) const override {
+        seenMargin = r.lumaMargin;
+        for (int y = 0; y < r.height; ++y)
+            for (int x = 0; x < r.width; ++x) {
+                float sum = 0.0f;
+                for (int dy : {-margin, 0, margin})
+                    for (int dx : {-margin, 0, margin})
+                        sum += ctx[static_cast<size_t>(y + r.lumaMargin + dy) * r.lumaStride +
+                                   static_cast<size_t>(x + r.lumaMargin + dx)];
+                const float g = 0.1f * (sum / 9.0f - 0.5f);
+                float* o = out + (static_cast<size_t>(y) * r.width + x) * 3;
+                o[0] = o[1] = o[2] = g;
+            }
+    }
+    int margin;
+    const std::vector<float>* luma;
+    int64_t W, H;
+    mutable std::atomic<int> seenMargin{-1};
+};
+
+// Exactly what blendGrainIntoTile computes for opacity 1, Add, no weighting.
+std::vector<float> tapOracle(const std::vector<float>& src, int64_t W, int64_t H,
+                             const std::vector<float>& L, int m) {
+    std::vector<float> out(src.size());
+    for (int64_t y = 0; y < H; ++y)
+        for (int64_t x = 0; x < W; ++x) {
+            const float g = TapModel::grain(L, W, H, x, y, m);
+            for (int c = 0; c < 3; ++c) {
+                const float px = src[static_cast<size_t>(y * W + x) * 3 + c];
+                const float blended = px + g;
+                out[static_cast<size_t>(y * W + x) * 3 + c] =
+                    std::clamp(px + (blended - px) * 1.0f, 0.0f, 1.0f);
+            }
+        }
+    return out;
+}
+
+// A model that only declares a margin (for the accounting helpers).
+struct MarginOnlyModel final : GrainModel {
+    explicit MarginOnlyModel(int m_) : m(m_) {}
+    int lumaMarginFor(int64_t) const override { return m; }
+    void render(const RenderRegion& r, const float*, float* out) const override {
+        seenMargin = r.lumaMargin;
+        for (int i = 0; i < r.width * r.height * 3; ++i) out[i] = 0.01f;
+    }
+    int m;
+    mutable std::atomic<int> seenMargin{-1};
+};
+
+void testTask13HaloBudget() {
+    const int64_t W = 100, H = 70;
+
+    // ---- checked context arithmetic ------------------------------------------
+    {
+        // Hand-computed for W=100, 3 channels, margin 612, tile 64, 1 worker,
+        // pass 0 of a single-pass plan (streams the source, one context).
+        ContextPlanRequest r;
+        r.width = 100; r.channels = 3; r.margin = 612; r.contexts = 1;
+        r.tile = 64; r.workers = 1; r.streamsSource = true;
+        ContextPlanBytes b = estimateContextBytes(r);
+        CHECK(b.planes == 1324ull * 1288ull * 4ull);   // (W+2m) x (tile+2m) luma
+        CHECK(b.band == 100ull * 64ull * 3ull * 4ull);
+        CHECK(b.window == 100ull * (64ull + 612ull) * 3ull * 4ull);
+        CHECK(b.transfer == 1324ull * 3ull * 4ull);
+        CHECK(b.workers == 64ull * 64ull * 16ull);
+        CHECK(b.total == 7790672ull);
+        r.wantColor = true; // + an RGB plane
+        CHECK(estimateContextBytes(r).planes == 1324ull * 1288ull * 16ull);
+
+        // 40k-edge shapes are arithmetic, not allocation: nothing is rejected
+        // for its long edge, and the totals are exact.
+        for (auto shape : {std::pair<int64_t, int64_t>{40000, 100}, {100, 40000}, {40000, 40000}}) {
+            ContextPlanRequest big;
+            big.width = shape.first; big.channels = 4; big.margin = 0;
+            big.contexts = 1; big.tile = 64; big.workers = 4; big.streamsSource = true;
+            ContextPlanBytes bb = estimateContextBytes(big);
+            CHECK(bb.band == static_cast<uint64_t>(shape.first) * 64ull * 4ull * 4ull);
+            CHECK(bb.total < kDefaultMaxContextBytes);
+            ContextGeometry g = chooseContextGeometry(big, 512, 4, kDefaultMaxContextBytes);
+            CHECK(g.tile == 512 && g.workers == 4);
+        }
+        // Voronoi-class margin on a 40k-wide image is representable: it needs
+        // hundreds of MiB of context, well inside the default budget.
+        {
+            ContextPlanRequest v;
+            v.width = 40000; v.channels = 3; v.margin = 612; v.contexts = 1;
+            v.tile = 1024; v.workers = 1; v.streamsSource = true;
+            CHECK(estimateContextBytes(v).total < kDefaultMaxContextBytes);
+        }
+        // Scratch disk for 40k x 40k x 4 channels: Float32 source 25.6e9 B,
+        // UNorm16 checkpoints 12.8e9 B each; peak is source + in + out.
+        CHECK(estimateScratchDiskBytes(40000, 40000, 4, 3, true, 2) == 51200000000ull);
+        CHECK(estimateScratchDiskBytes(40000, 40000, 4, 3, false, 0) == 25600000000ull);
+        CHECK(estimateScratchDiskBytes(40000, 40000, 4, 1, false, 0) == 0ull);
+
+        // Overflow is an explicit error, never a wrapped size.
+        {
+            ContextPlanRequest o;
+            o.width = 100000; o.channels = 4; o.margin = 100000;
+            o.contexts = INT_MAX; o.tile = 1024; o.workers = 1;
+            CHECK(throwsException([&] { estimateContextBytes(o); }));
+            bool threw = false;
+            try {
+                chooseContextGeometry(o, 1024, 1, kDefaultMaxContextBytes);
+            } catch (const ContextBudgetError& e) {
+                threw = e.requestedBytes == UINT64_MAX;
+            }
+            CHECK(threw);
+            ContextPlanRequest wide; // padded width cannot fit an int
+            wide.width = 1ll << 40; wide.channels = 3; wide.margin = 4;
+            wide.contexts = 1; wide.tile = 64;
+            bool unrep = false;
+            try {
+                estimateContextBytes(wide);
+            } catch (const ContextBudgetError& e) {
+                unrep = e.requestedBytes == UINT64_MAX;
+            }
+            CHECK(unrep);
+        }
+        // Declared margins: zero valid, negative and absurd refused.
+        CHECK(!throwsException([] { validateModelMargin(0, "layer 0"); }));
+        CHECK(!throwsException([] { validateModelMargin(kMaxContextMargin, "layer 0"); }));
+        CHECK(throwsException([] { validateModelMargin(-1, "layer 0"); }));
+        CHECK(throwsException([] { validateModelMargin(kMaxContextMargin + 1, "layer 0"); }));
+    }
+
+    // ---- the accounting helpers no longer clip -------------------------------
+    for (int m : {511, 512, 513, 612, 4000}) {
+        GrainStack stack;
+        stack.layers.push_back(execLayer(std::make_shared<MarginOnlyModel>(m), false));
+        CHECK(stackLumaMargin(stack, W) == m);   // was min(m, 512)
+        CHECK(stackTotalGrow(stack, W) == m);
+    }
+    {
+        GrainStack neg;
+        neg.layers.push_back(execLayer(std::make_shared<MarginOnlyModel>(-5), false));
+        CHECK(throwsException([&] { stackLumaMargin(neg, W); }));
+        CHECK(throwsException([&] { preflightRenderPlan(makeRenderPlan(neg), neg, W, H, 3); }));
+    }
+
+    // ---- the model receives exactly the context it declared -----------------
+    {
+        SamplesReader src(W, H, 3, {});
+        const std::vector<float> srcLuma = lumaOf(src.floats(), W * H, 3);
+        for (int m : {0, 1, 511, 512, 513, 612, 1500}) {
+            const std::vector<float> want = tapOracle(src.floats(), W, H, srcLuma, m);
+            for (int tile : {64, 127, 512}) {
+                auto model = std::make_shared<TapModel>(m, &srcLuma, W, H);
+                GrainStack stack;
+                stack.layers.push_back(execLayer(model, false));
+                RenderPreflight pre = preflightRenderPlan(makeRenderPlan(stack), stack, W, H, 3,
+                                                          fakeStoreOptions(tile));
+                CHECK(pre.passes.size() == 1 && pre.passes[0].margin == m);
+                std::vector<float> got = runExec(stack, W, H, 3, fakeStoreOptions(tile));
+                CHECK(model->seenMargin == m); // 612 reaches the model as 612
+                const bool same = got == want; // halo intact, bit for bit
+                CHECK(same);
+                if (!same) std::printf("  ^ tap margin=%d tile=%d\n", m, tile);
+            }
+        }
+    }
+
+    // ---- an insufficient budget fails explicitly, before anything runs -------
+    {
+        SamplesReader srcRef(W, H, 3, {});
+        const std::vector<float> srcLuma = lumaOf(srcRef.floats(), W * H, 3);
+        const int m = 612;
+        const std::vector<float> want = tapOracle(srcRef.floats(), W, H, srcLuma, m);
+        GrainStack stack;
+        auto model = std::make_shared<TapModel>(m, &srcLuma, W, H);
+        stack.layers.push_back(execLayer(model, false));
+        const uint64_t minReq = 7790672ull; // hand-computed above for tile 64, 1 worker
+
+        // One byte short of the smallest legal band: refused with the
+        // requested bytes in the error; nothing was read or written.
+        {
+            RenderExecutionOptions ro = fakeStoreOptions(64);
+            ro.maxContextBytes = minReq - 1;
+            CountingReader reader(W, H, 3);
+            CountingWriter writer;
+            writer.rowVals = W * 3;
+            ColorManager cm({}, 3);
+            bool threw = false;
+            uint64_t requested = 0;
+            std::string msg;
+            try {
+                executeRenderPlan(makeRenderPlan(stack), stack, reader, writer, cm, ro);
+            } catch (const ContextBudgetError& e) {
+                threw = true;
+                requested = e.requestedBytes;
+                msg = e.what();
+                CHECK(e.margin == m && e.limitBytes == minReq - 1);
+            }
+            CHECK(threw);
+            CHECK(requested == minReq);
+            CHECK(msg.find(std::to_string(minReq)) != std::string::npos);
+            CHECK(reader.reads == 0 && writer.writes == 0);
+            CHECK(model->seenMargin == -1); // the model never rendered a smaller halo
+        }
+        // Exactly the minimum: succeeds with the band shrunk to 64 rows and
+        // the full 612 px halo, identical to the unconstrained render.
+        {
+            RenderExecutionOptions ro = fakeStoreOptions(512);
+            ro.maxContextBytes = minReq;
+            RenderPreflight pre = preflightRenderPlan(makeRenderPlan(stack), stack, W, H, 3, ro);
+            CHECK(pre.passes[0].margin == m && pre.passes[0].tile == 64 && pre.passes[0].workers == 1);
+            CHECK(pre.passes[0].bytes == minReq);
+            std::vector<float> got = runExec(stack, W, H, 3, ro);
+            CHECK(model->seenMargin == m);
+            CHECK(got == want);
+            RenderExecutionOptions roo = fakeStoreOptions(512); // default budget
+            RenderPreflight preFull = preflightRenderPlan(makeRenderPlan(stack), stack, W, H, 3, roo);
+            CHECK(preFull.passes[0].tile > 64 && preFull.passes[0].margin == m);
+            CHECK(runExec(stack, W, H, 3, roo) == got); // tile-invariant with halo > tile
+        }
+        // A 4000 px request under a tiny budget: refused, requested bytes reported.
+        {
+            GrainStack huge;
+            huge.layers.push_back(execLayer(std::make_shared<MarginOnlyModel>(4000), false));
+            RenderExecutionOptions ro = fakeStoreOptions(64);
+            ro.maxContextBytes = 1 << 20;
+            CountingReader reader(W, H, 3);
+            CountingWriter writer;
+            writer.rowVals = W * 3;
+            ColorManager cm({}, 3);
+            bool threw = false;
+            try {
+                executeRenderPlan(makeRenderPlan(huge), huge, reader, writer, cm, ro);
+            } catch (const ContextBudgetError& e) {
+                threw = e.requestedBytes > (1u << 20) && e.margin == 4000 &&
+                        std::string(e.what()).find(std::to_string(e.requestedBytes)) !=
+                            std::string::npos;
+            }
+            CHECK(threw);
+            CHECK(reader.reads == 0 && writer.writes == 0);
+        }
+    }
+
+    // ---- the real Voronoi default asks for 612 and keeps it -----------------
+    {
+        VoronoiStippleParams vp;
+        vp.placement = VoronoiPlacement::Adaptive; // spacing 16, 8 iterations, Auto max
+        auto voronoi = std::make_shared<VoronoiStipple>(vp);
+        CHECK(voronoi->lumaMarginFor(96) == 612);
+        GrainStack stack;
+        stack.layers.push_back(execLayer(voronoi, false));
+        RenderExecutionOptions ro = fakeStoreOptions(64);
+        RenderPreflight pre = preflightRenderPlan(makeRenderPlan(stack), stack, 96, 64, 3, ro);
+        CHECK(pre.passes[0].margin == 612); // not the old 512
+        std::vector<float> out = runExec(stack, 96, 64, 3, ro);
+        CHECK(out.size() == 96u * 64u * 3u);
+        // Under a budget below its smallest band the same stack is refused.
+        RenderExecutionOptions tiny = ro;
+        tiny.maxContextBytes = 1 << 20;
+        CHECK(throwsException([&] { runExec(stack, 96, 64, 3, tiny); }));
+    }
+
+    // ---- the legacy plate and crop paths no longer clip either ---------------
+    {
+        auto probe = std::make_shared<MarginOnlyModel>(612);
+        GrainStack stack;
+        stack.layers.push_back(execLayer(probe, false));
+        CountingWriter plate;
+        plate.rowVals = 64 * 3;
+        PipelineOptions po;
+        po.tileSize = 64;
+        po.threads = 1;
+        renderGrainPlate(64, 64, plate, stack, po);
+        CHECK(probe->seenMargin == 612);
+        CHECK(plate.data.size() == 64u * 64u * 3u);
+
+        auto cropProbe = std::make_shared<MarginOnlyModel>(612);
+        GrainStack cs;
+        cs.layers.push_back(execLayer(cropProbe, false));
+        const int grow = stackTotalGrow(cs, 200);
+        CHECK(grow == 612);
+        RenderRegion core{40, 30, 40, 40, 200, 160};
+        const int bw = core.width + 2 * grow, bh = core.height + 2 * grow;
+        std::vector<float> big(static_cast<size_t>(bw) * bh * 3, 0.5f);
+        renderStackOnCrop(big.data(), core, 3, cs, 64, 1);
+        CHECK(cropProbe->seenMargin == 612);
+    }
+
+    // ---- processBand: never less context than declared -----------------------
+    {
+        auto need8 = std::make_shared<MarginOnlyModel>(8);
+        GrainStack stack;
+        stack.layers.push_back(execLayer(need8, false));
+        std::vector<float> px(32u * 32u * 3u, 0.5f);
+        RenderRegion region{0, 0, 32, 32, 32, 32};
+        CHECK(throwsException([&] {
+            applyGrainToRegion(px.data(), region, 3, stack, 64, 1, nullptr, 0, nullptr);
+        }));
+    }
+}
+
 void testRngDeterminism() {
     CHECK(hashCoords(1, 5, -7, 3) == hashCoords(1, 5, -7, 3));
     CHECK(hashCoords(1, 5, -7, 3) != hashCoords(2, 5, -7, 3));
@@ -269,10 +2409,34 @@ void testDeterminismAndTileInvariance() {
 
 void testRegionMatchesPipeline() {
     // The GUI crop renderer must produce exactly the same pixels as the
-    // streaming export pipeline — including for multi-pass stacks (tap
-    // layers now default to composite routing).
-    GrainStack stack = loadStackFromJson(kPresetJson);
-    std::vector<float> full = runPipeline(64);
+    // streaming export — including multi-pass stacks with neighborhood
+    // layers (halo contexts, checkpoints, blend order).
+    //
+    // Export now runs the render plan, which gives a fromComposite == false
+    // layer the post-base ORIGINAL as context, including zero-margin models;
+    // the crop path (kept until its own adapter task) still hands those
+    // models the running composite. The two therefore agree exactly only
+    // where the routing is unambiguous, so every layer here is routed
+    // "input":"composite" (each opens its own pass and reads the
+    // checkpointed composite under both semantics).
+    //
+    // Adjustment layers keep their default: the plan ignores an adjustment's
+    // `input` field (it always operates on the running composite), whereas
+    // the crop path's splitIntoPasses would still checkpoint before it.
+    json root = json::parse(kPresetJson);
+    for (auto& layer : root["grainLayers"])
+        if (layer["type"] != "blackWhite") layer["input"] = "composite";
+    GrainStack stack = loadStackFromJson(root.dump());
+
+    MemReader reader(200, 160, 3);
+    MemWriter writer;
+    writer.rowVals = 200 * 3;
+    ColorManager cm({}, 3);
+    PipelineOptions opt;
+    opt.tileSize = 64;
+    opt.threads = 2;
+    applyGrain(reader, writer, stack, cm, opt);
+    const std::vector<float>& full = writer.data;
 
     const int64_t x0 = 37, y0 = 11;
     const int w = 90, h = 100;
@@ -1225,6 +3389,345 @@ void testGrainPlateStats() {
     CHECK(std > 0.005 && std < 0.15);
 }
 
+// Task 14: halation, clarity and high pass size their kernels from their own
+// declared support, never from the (larger) shared pass margin.
+void testTask14KernelSupport() {
+    const int W = 40, H = 30;
+    const int64_t imageW = 3000;
+    auto pattern = [](int64_t gx, int64_t gy) {
+        uint32_t v = static_cast<uint32_t>(gx * 73856093u) ^
+                     static_cast<uint32_t>(gy * 19349663u);
+        v ^= v >> 13; v *= 0x5bd1e995u; v ^= v >> 15;
+        return 0.3f + 0.7f * static_cast<float>(v & 1023) / 1023.0f;
+    };
+    // Renders the WxH region at global (200,200) with `m` pixels of context
+    // taken from one fixed infinite pattern.
+    auto renderWith = [&](const GrainModel& model, int m) {
+        const int stride = W + 2 * m, rows = H + 2 * m;
+        std::vector<float> luma(static_cast<size_t>(stride) * rows);
+        std::vector<float> rgb(luma.size() * 3);
+        for (int y = 0; y < rows; ++y)
+            for (int x = 0; x < stride; ++x) {
+                float v = pattern(200 + x - m, 200 + y - m);
+                luma[static_cast<size_t>(y) * stride + x] = v;
+                for (int c = 0; c < 3; ++c)
+                    rgb[(static_cast<size_t>(y) * stride + x) * 3 + c] = v;
+            }
+        RenderRegion rr;
+        rr.x0 = 200; rr.y0 = 200; rr.width = W; rr.height = H;
+        rr.imageWidth = imageW; rr.imageHeight = imageW;
+        rr.lumaMargin = m; rr.lumaStride = stride;
+        rr.colorCtx = rgb.data();
+        std::vector<float> out(static_cast<size_t>(W) * H * 3);
+        model.render(rr, luma.data(), out.data());
+        return out;
+    };
+    auto extraIdentical = [&](const GrainModel& model) {
+        int decl = model.lumaMarginFor(imageW);
+        auto a = renderWith(model, decl);
+        auto b = renderWith(model, decl + 100);
+        return a.size() == b.size() &&
+               std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+    };
+    HalationParams hp; hp.strength = 1.0f; hp.threshold = 0.3f;
+    for (float um : {20.0f, 300.0f, 900.0f, 3000.0f}) {
+        hp.radiusUm = um; // 3000 um at 3000 px => sigma 125 => own cap 375
+        CHECK(extraIdentical(Halation(hp)));
+    }
+    hp.radiusUm = 3000.0f; hp.radiusPx = 300.0f; // beyond the 384 cap
+    CHECK(Halation(hp).lumaMarginFor(imageW) == 384);
+    CHECK(extraIdentical(Halation(hp)));
+    for (float um : {100.0f, 1500.0f, 5000.0f}) {
+        ClarityParams cp; cp.amount = 0.8f; cp.radiusUm = um;
+        CHECK(extraIdentical(Clarity(cp)));
+    }
+    for (float rad : {0.1f, 1.0f, 8.0f, 100.0f, 250.0f}) {
+        HighPassParams hpp; hpp.radius = rad; hpp.amount = 1.0f;
+        CHECK(extraIdentical(HighPassLayer(hpp)));
+    }
+    // Default-radius margins are unchanged.
+    CHECK(HighPassLayer(HighPassParams{}).lumaMarginFor(imageW) == 13);
+    CHECK(HighPassLayer(HighPassParams{250.0f, 1.0f}).lumaMarginFor(imageW) == 256);
+    ClarityParams cd;
+    CHECK(Clarity(cd).lumaMarginFor(imageW) == 188); // ceil(3*62.5)
+    // Insufficient supplied support is refused, not silently shrunk.
+    {
+        HighPassParams hpp; hpp.radius = 100.0f;
+        HighPassLayer hpl(hpp);
+        CHECK(throwsException([&] { renderWith(hpl, hpl.lumaMarginFor(imageW) - 2); }));
+        HalationParams h2; h2.radiusUm = 900.0f; h2.strength = 1.0f;
+        Halation hl(h2);
+        CHECK(throwsException([&] { renderWith(hl, hl.lumaMarginFor(imageW) - 1); }));
+        ClarityParams c2; c2.amount = 0.5f;
+        Clarity cl(c2);
+        CHECK(throwsException([&] { renderWith(cl, cl.lumaMarginFor(imageW) - 1); }));
+    }
+}
+
+// Task 16: the extracted Voronoi cell-state solver reproduces the legacy
+// in-render CPU solve bit-for-bit, and its ordering/stream rules are pinned.
+namespace t16 {
+
+// Mock generation: a few explicit sites, everything else inactive.
+struct MockSites final : SiteAccessor {
+    std::map<std::pair<int64_t, int64_t>, CellState> cells; // key (y, x)
+    bool hasCell(CellId c) const override {
+        return c.x >= -20 && c.x <= 20 && c.y >= -20 && c.y <= 20;
+    }
+    SiteState site(CellId c, int slot) const override {
+        auto it = cells.find({c.y, c.x});
+        return it == cells.end() ? SiteState{} : it->second.slot[slot];
+    }
+    void put(CellId c, int slot, double x, double y) {
+        cells[{c.y, c.x}].slot[slot] = {x, y, true};
+    }
+};
+
+struct MockDensity final : DensityAccessor {
+    double value = 0.5;
+    bool ink = true;
+    mutable std::vector<std::pair<double, double>> calls;
+    double density(double gx, double gy) const override {
+        calls.push_back({gx, gy});
+        return value;
+    }
+    bool cellHasInk(CellId) const override { return ink; }
+};
+
+VoronoiSolverParams mockParams(bool adaptive) {
+    VoronoiSolverParams p;
+    p.seed = 77;
+    p.spacing = 16.0;
+    p.samples = 8;
+    p.dotScale = 1.0f;
+    p.minRadius = 0.5f;
+    p.maxRadius = adaptive ? 4.0f : 16.0f;
+    p.adaptive = adaptive;
+    return p;
+}
+
+// The legacy render's parameter resolution, replayed for the solver.
+VoronoiSolverParams solverParamsFor(const VoronoiStippleParams& in,
+                                    float* maxROut) {
+    VoronoiStippleParams q = in;
+    const bool adaptive = q.placement == VoronoiPlacement::Adaptive;
+    const float autoMax = adaptive ? q.spacing * 0.25f : q.spacing;
+    const float maxR = q.maxRadius > 0 ? q.maxRadius : autoMax;
+    VoronoiSolverParams p;
+    p.seed = q.seed;
+    p.spacing = std::max(3.0, double(q.spacing));
+    p.samples = q.samples;
+    p.dotScale = q.dotScale;
+    p.minRadius = std::clamp(q.minRadius, 0.0f, maxR);
+    p.maxRadius = maxR;
+    p.jitter = q.jitter;
+    p.adaptive = adaptive;
+    p.hysteresis = q.hysteresis;
+    p.hysteresisDelta = q.hysteresisDelta;
+    *maxROut = maxR;
+    return p;
+}
+
+std::vector<float> legacyVsSolver(const VoronoiStippleParams& vp,
+                                  std::vector<float>* legacyOut) {
+    VoronoiStipple model(vp);
+    const int m = model.lumaMarginFor(4000);
+    const int W = 40, H = 36;
+    const int stride = W + 2 * m, rows = H + 2 * m;
+    std::vector<float> luma(static_cast<size_t>(stride) * rows);
+    std::vector<float> rgb(luma.size() * 3);
+    RenderRegion rr;
+    rr.x0 = 100; rr.y0 = 60; rr.width = W; rr.height = H;
+    rr.imageWidth = 4000; rr.imageHeight = 3000;
+    rr.lumaMargin = m; rr.lumaStride = stride;
+    for (int y = 0; y < rows; ++y)
+        for (int x = 0; x < stride; ++x) {
+            const double gx = double(rr.x0 + x - m), gy = double(rr.y0 + y - m);
+            float v = gx > 150 ? 1.0f
+                               : float(0.55 + 0.4 * std::sin(gx * 0.05) *
+                                                  std::cos(gy * 0.037));
+            luma[size_t(y) * stride + x] = v;
+            for (int c = 0; c < 3; ++c)
+                rgb[(size_t(y) * stride + x) * 3 + c] = v * (0.9f + 0.05f * c);
+        }
+    rr.colorCtx = rgb.data();
+    legacyOut->assign(size_t(W) * H * 3, 0.0f);
+    model.render(rr, luma.data(), legacyOut->data());
+
+    // Extracted path: solve + final mass + rasterise.
+    float maxR = 0;
+    const VoronoiSolverParams sp = solverParamsFor(vp, &maxR);
+    const double s = sp.spacing;
+    const int64_t px0 = rr.x0 - m, py0 = rr.y0 - m;
+    const int pw = W + 2 * m, ph = H + 2 * m;
+    WindowGeometry g;
+    g.cx0 = int64_t(std::floor(px0 / s)) - 1;
+    g.cy0 = int64_t(std::floor(py0 / s)) - 1;
+    const int64_t cx1 = int64_t(std::floor((px0 + pw) / s)) + 1;
+    const int64_t cy1 = int64_t(std::floor((py0 + ph) / s)) + 1;
+    g.cw = int(cx1 - g.cx0 + 1);
+    g.ch = int(cy1 - g.cy0 + 1);
+    LumaWindow lw{luma.data(), px0, py0, pw, ph, stride};
+    LumaWindowDensity dens(lw, g, s, vp.gamma, vp.invertTone);
+    const int iters = std::clamp(vp.iterations, 0, 12);
+    WindowSiteField f = solveWindow(sp, g, iters, dens);
+    auto radii = finalWindowRadii(sp, iters, f, dens);
+    VoronoiRasterParams rp;
+    rp.spacing = s; rp.maxRadius = maxR;
+    rp.imageInk = vp.inkMode == VoronoiInk::Image;
+    for (int c = 0; c < 3; ++c) { rp.ink[c] = vp.ink[c]; rp.paper[c] = vp.paper[c]; }
+    rp.overpaint = vp.overpaint;
+    std::vector<float> outNew(size_t(W) * H * 3, 0.0f);
+    rasterizeVoronoi(rp, sp.slots(), f, radii, rr, outNew.data());
+    return outNew;
+}
+
+bool sameBitsV(const std::vector<float>& a, const std::vector<float>& b) {
+    return a.size() == b.size() &&
+           std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+}
+
+} // namespace t16
+
+void testTask16VoronoiSolver() {
+    using namespace t16;
+    // --- parity with the legacy CPU render -------------------------------
+    struct Case { VoronoiPlacement pl; int it; float gamma; bool inv; VoronoiInk ink; };
+    const Case cases[] = {
+        {VoronoiPlacement::Relax, 0, 1.0f, false, VoronoiInk::Fixed},
+        {VoronoiPlacement::Relax, 1, 1.0f, false, VoronoiInk::Fixed},
+        {VoronoiPlacement::Relax, 3, 1.0f, false, VoronoiInk::Image},
+        {VoronoiPlacement::Relax, 2, 2.0f, true, VoronoiInk::Fixed},
+        {VoronoiPlacement::Adaptive, 0, 1.0f, false, VoronoiInk::Fixed},
+        {VoronoiPlacement::Adaptive, 1, 1.0f, false, VoronoiInk::Fixed},
+        {VoronoiPlacement::Adaptive, 3, 0.5f, false, VoronoiInk::Fixed},
+    };
+    for (const Case& cs : cases) {
+        VoronoiStippleParams vp;
+        vp.spacing = 16.0f; vp.iterations = cs.it; vp.samples = 16;
+        vp.placement = cs.pl; vp.gamma = cs.gamma; vp.invertTone = cs.inv;
+        vp.inkMode = cs.ink; vp.seed = 5;
+        std::vector<float> legacy;
+        std::vector<float> extracted = legacyVsSolver(vp, &legacy);
+        CHECK(sameBitsV(legacy, extracted));
+        // Deterministic repeat.
+        std::vector<float> legacy2;
+        CHECK(sameBitsV(extracted, legacyVsSolver(vp, &legacy2)));
+        if (cs.it > 0) { // the ink actually landed, so parity is not vacuous
+            float mx = 0; for (float v : legacy) mx = std::max(mx, std::fabs(v));
+            CHECK(mx > 0.0f);
+        }
+    }
+
+    // --- final-mass stream id: iterations + 1, also for 0 iterations -----
+    // NOTE (integration): these white-box probes recompute
+    // self + rad*cos/sin in this TU while the solver TU computes the same
+    // expression. Both are correctly rounded, but FP contraction (FMA) may
+    // fuse the multiply-add in one TU and not the other, so bitwise
+    // identity is toolchain-sensitive. The stream-wiring intent (same
+    // hash -> same sample) is fully captured by exact-or-1ulp equality;
+    // true bit-exactness of the solver is pinned by the sameBitsV
+    // legacy-vs-solver assertions above, which stay exact.
+    auto probeEqual = [](double a, double b) {
+        if (a == b) return true;
+        return std::nextafter(a, b) == b;
+    };
+    for (int iterations : {0, 3}) {
+        for (int slot : {0, 2}) {
+            VoronoiSolverParams p = mockParams(slot != 0);
+            MockSites sites; MockDensity d;
+            sites.put({0, 0}, slot, 8.0, 8.0);
+            (void)finalMassForCell(p, iterations, {0, 0}, sites, d);
+            CHECK(d.calls.size() == size_t(p.samples)); // lone site wins all
+            const uint64_t stream = uint64_t(iterations) + 1;
+            for (int k = 0; k < p.samples && k < int(d.calls.size()); ++k) {
+                const uint64_t h = hashCoords(p.seed, 0, 0,
+                    (stream * 4 + uint64_t(slot)) * 1024 + uint64_t(k));
+                const double sr = 1.6 * p.spacing;
+                const double rad = sr * std::sqrt(u01(h));
+                const double ang = 2.0 * 3.14159265358979323846 * u01(splitmix64(h));
+                CHECK(probeEqual(d.calls[size_t(k)].first, 8.0 + rad * std::cos(ang)));
+                CHECK(probeEqual(d.calls[size_t(k)].second, 8.0 + rad * std::sin(ang)));
+            }
+        }
+    }
+    // Iteration stream is the 1-based iteration.
+    {
+        VoronoiSolverParams p = mockParams(false);
+        MockSites sites; MockDensity d;
+        sites.put({0, 0}, 0, 8.0, 8.0);
+        (void)solveCell(p, 2, {0, 0}, sites, d);
+        const uint64_t h = hashCoords(p.seed, 0, 0, (2 * 4 + 0) * 1024 + 0);
+        const double rad = 1.6 * p.spacing * std::sqrt(u01(h));
+        const double ang = 2.0 * 3.14159265358979323846 * u01(splitmix64(h));
+        CHECK(!d.calls.empty() && probeEqual(d.calls[0].first, 8.0 + rad * std::cos(ang)));
+    }
+
+    // --- blank cells skip all sampling ---------------------------------
+    {
+        VoronoiSolverParams p = mockParams(false);
+        MockSites sites; MockDensity d; d.ink = false;
+        sites.put({0, 0}, 0, 8.0, 8.0);
+        CellState n = solveCell(p, 1, {0, 0}, sites, d);
+        CHECK(d.calls.empty() && n.slot[0].active && n.slot[0].x == 8.0);
+    }
+
+    // --- nearest-site tie order: lexicographic (y, x, slot) -------------
+    {
+        VoronoiSolverParams p = mockParams(true);
+        MockDensity d;
+        auto hitsOf = [&](MockSites& s, CellId c, int slot) {
+            return evaluateSite(p, c, slot, 1, s, d).area > 0.0;
+        };
+        MockSites a; // same cell: lower slot wins
+        a.put({0, 0}, 1, 8.0, 8.0); a.put({0, 0}, 3, 8.0, 8.0);
+        CHECK(hitsOf(a, {0, 0}, 1));
+        CHECK(!hitsOf(a, {0, 0}, 3));
+        MockSites b; // (x=1,y=0) beats (x=0,y=1): y is the major key
+        b.put({1, 0}, 0, 8.0, 8.0); b.put({0, 1}, 0, 8.0, 8.0);
+        CHECK(hitsOf(b, {1, 0}, 0));
+        CHECK(!hitsOf(b, {0, 1}, 0));
+        MockSites c; // same row: smaller x wins over larger slot-0 site
+        c.put({0, 0}, 3, 8.0, 8.0); c.put({1, 0}, 0, 8.0, 8.0);
+        CHECK(hitsOf(c, {0, 0}, 3));
+        CHECK(!hitsOf(c, {1, 0}, 0));
+    }
+
+    // --- split / free-slot order and starvation --------------------------
+    {
+        VoronoiSolverParams p = mockParams(true);
+        MockDensity d; d.value = 1.0;
+        auto act4 = [](const CellState& s) {
+            return std::string{char('0' + s.slot[0].active), char('0' + s.slot[1].active),
+                               char('0' + s.slot[2].active), char('0' + s.slot[3].active)};
+        };
+        MockSites a; a.put({0, 0}, 0, 8.0, 8.0);
+        CHECK(act4(solveCell(p, 1, {0, 0}, a, d)) == "1100");
+        MockSites b; b.put({0, 0}, 2, 8.0, 8.0);
+        CHECK(act4(solveCell(p, 1, {0, 0}, b, d)) == "1010"); // lowest free = 0
+        MockSites c; c.put({0, 0}, 0, 4.0, 4.0); c.put({0, 0}, 1, 12.0, 4.0);
+        c.put({0, 0}, 2, 8.0, 12.0);
+        CHECK(act4(solveCell(p, 1, {0, 0}, c, d)) == "1111");
+        // Hysteresis band widens with the iteration: mass/capacity = 1.4
+        // splits at iteration 1 (band 0.3) but not at iteration 5 (0.54).
+        MockDensity mid; mid.value = 1.4 / 40.96;
+        CHECK(act4(solveCell(p, 1, {0, 0}, a, mid)) == "1100");
+        CHECK(act4(solveCell(p, 5, {0, 0}, a, mid)) == "1000");
+        MockDensity none; none.value = 0.0; // starved cell is removed
+        CHECK(act4(solveCell(p, 1, {0, 0}, a, none)) == "0000");
+        VoronoiSolverParams pr = mockParams(false); // relax never removes
+        CHECK(act4(solveCell(pr, 1, {0, 0}, a, none)) == "1000");
+    }
+    // Initial state is hashed jitter in slot 0 only.
+    {
+        VoronoiSolverParams p = mockParams(true);
+        CellState st = initialCellState(p, {3, -2});
+        CHECK(st.slot[0].active && !st.slot[1].active);
+        const double jx = (u01(hashCoords(p.seed, 3, -2, 900)) - 0.5) * p.jitter;
+        CHECK(st.slot[0].x == (3.0 + 0.5 + jx) * 16.0);
+    }
+}
+
 void testAdjustAndHighPass() {
     // Invert: amount 1 is the negative; applying twice restores.
     {
@@ -1536,6 +4039,22 @@ void testVoronoiGpuDraft() {
 } // namespace
 
 int main() {
+    testResourceLimits();
+    testRunWorkersExceptionSafety();
+    testParallelForCoverageAndErrors();
+    testCanonicalPresetValidation();
+    testTask5PairedBoundsAndDomains();
+    testTask6InkStippleNoiseAmount();
+    testTask7ExplicitIccInterpretation();
+    testTask8IdentityBypass();
+    testTask9WorkingCheckpoint();
+    testTask10RenderPlan();
+    testRasterStore();
+    testRasterStoreSampleSizes();
+    testTask12PlanExecutor();
+    testTask13HaloBudget();
+    testTask14KernelSupport();
+    testTask16VoronoiSolver();
     testRngDeterminism();
     testColorRoundTrip();
     testCurve();

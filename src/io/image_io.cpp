@@ -5,6 +5,8 @@
 #include <cctype>
 #include <stdexcept>
 
+#include "core/resource_limits.h"
+
 namespace grain {
 
 namespace {
@@ -28,6 +30,11 @@ std::unique_ptr<ImageReader> openReader(const std::string& path) {
 std::unique_ptr<ImageWriter> openWriter(const std::string& path, int64_t width,
                                         int64_t height, int channels,
                                         const WriterOptions& opt) {
+    // Reject invalid shapes/options before any destination file is created
+    // or a size derived from them is used to size a buffer.
+    validateImageShape(width, height, channels);
+    validateWriterOptions(opt);
+
     if (opt.grayscale && channels >= 3) {
         // Open the real file as 1-channel tagged with the gray profile,
         // then wrap it so the RGB pipeline output is reduced to gray.
@@ -39,7 +46,7 @@ std::unique_ptr<ImageWriter> openWriter(const std::string& path, int64_t width,
         gs.gamma = opt.grayGamma;
         return screen::makeGrayWriter(std::move(innerW),
                                       static_cast<int>(width), opt.icc,
-                                      channels, gs);
+                                       channels, gs);
     }
     std::string ext = extensionLower(path);
     if (ext == "tif" || ext == "tiff")

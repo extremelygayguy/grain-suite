@@ -6,6 +6,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "core/preset_validation.h"
 #include "grain/clarity.h"
 #include "grain/crystal.h"
 #include "grain/film_grain.h"
@@ -219,7 +220,9 @@ std::shared_ptr<const GrainModel> makeInkStipple(const json& params) {
         p.noiseType =
             stippleNoiseFromString(params["noiseType"].get<std::string>());
     p.noiseScale = params.value("noiseScale", p.noiseScale);
-    if (params.contains("noiseAmount")) p.noiseAmount = pct(params["noiseAmount"]);
+    // noiseAmount is a plain 0..2 gain, not a percentage — unlike lift
+    // above, it must never go through pct()'s >1-means-percent scaling.
+    p.noiseAmount = params.value("noiseAmount", p.noiseAmount);
     p.minRadius = params.value("minRadius", p.minRadius);
     p.rippleAmount = params.value("rippleAmount", p.rippleAmount);
     p.rippleScale = params.value("rippleScale", p.rippleScale);
@@ -366,14 +369,20 @@ void parseBase(const json& base, GrainStack& stack) {
 
 GrainStack loadStackFromJson(const std::string& jsonText) {
     json root = json::parse(jsonText);
-    GrainStack stack;
-    stack.name = root.value("name", std::string("untitled"));
-    if (!root.contains("grainLayers") || !root["grainLayers"].is_array())
-        throw std::runtime_error("preset is missing \"grainLayers\" array");
-    if (root.contains("base") && root["base"].is_object())
-        parseBase(root["base"], stack);
+    // canonicalizePreset() is the single validation boundary: it rejects
+    // malformed shapes/enums that this construction loop would otherwise
+    // silently ignore or truncate, and fills in every value the engine
+    // structs below default implicitly. It never constructs a GrainModel,
+    // so this remains the only place stacks are actually built.
+    CanonicalPreset canonical = canonicalizePreset(root);
+    const json& croot = canonical.json;
 
-    for (const auto& jl : root["grainLayers"]) {
+    GrainStack stack;
+    stack.name = croot.value("name", std::string("untitled"));
+    if (croot.contains("base") && croot["base"].is_object())
+        parseBase(croot["base"], stack);
+
+    for (const auto& jl : croot["grainLayers"]) {
         GrainLayer layer;
         layer.type = jl.at("type").get<std::string>();
         const json params = jl.value("parameters", json::object());

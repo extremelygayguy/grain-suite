@@ -27,6 +27,7 @@ public:
                 float* out) const override;
 
 private:
+    int ownKernelRadius() const;
     HighPassParams p_;
 };
 

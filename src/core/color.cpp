@@ -2,6 +2,10 @@
 
 #include <lcms2.h>
 
+#include <memory>
+#include <stdexcept>
+#include <string>
+
 namespace grain {
 
 namespace {
@@ -19,6 +23,39 @@ cmsHPROFILE makeLinearSrgbProfile() {
     cmsFreeToneCurve(linear);
     return p;
 }
+
+// The gray counterpart of makeLinearSrgbProfile(): a linear (gamma 1.0)
+// working profile so the ICC transform lands directly in the same linear
+// working space toLinear()/fromLinear() use for RGB, instead of a
+// Photoshop-style encoded gray gamma.
+cmsHPROFILE makeLinearGrayProfile() {
+    cmsCIExyY d65 = {0.3127, 0.3290, 1.0};
+    cmsToneCurve* linear = cmsBuildGamma(nullptr, 1.0);
+    cmsHPROFILE p = cmsCreateGrayProfile(&d65, linear);
+    cmsFreeToneCurve(linear);
+    return p;
+}
+
+// RAII so a thrown validation error can't leak a partially-built profile or
+// transform (the manual close/delete-on-every-branch pattern this replaces
+// gets that wrong the moment a new early-exit is added).
+struct CmsProfileDeleter {
+    void operator()(void* p) const {
+        if (p) cmsCloseProfile(static_cast<cmsHPROFILE>(p));
+    }
+};
+using CmsProfilePtr = std::unique_ptr<void, CmsProfileDeleter>;
+
+struct CmsTransformDeleter {
+    void operator()(void* p) const {
+        if (p) cmsDeleteTransform(static_cast<cmsHTRANSFORM>(p));
+    }
+};
+using CmsTransformPtr = std::unique_ptr<void, CmsTransformDeleter>;
+
+// What an embedded ICC profile (if any) actually is, established once by
+// inspecting it — never inferred from the request or silently assumed.
+enum class ProfileDisposition { Untagged, RGB, Gray };
 
 } // namespace
 
@@ -44,35 +81,56 @@ const float* linearToSrgbLut() {
 
 ColorManager::ColorManager(const std::vector<uint8_t>& iccProfile, int channels)
     : channels_(channels) {
-    // ICC transforms only for color images; gray sources use the sRGB curve,
-    // which matches typical gamma-2.2 gray profiles closely enough for grain.
-    if (iccProfile.empty() || channels < 3) return;
+    // What this image's ICC handling must be, from the request alone —
+    // established before a single byte of `iccProfile` is inspected.
+    // Untagged: no embedded profile; both RGB and gray fall back to the
+    // built-in sRGB transfer curve in toLinear()/fromLinear() (the
+    // documented convention for an unlabeled source in this pipeline).
+    const ProfileDisposition disp = iccProfile.empty() ? ProfileDisposition::Untagged
+                                    : channels < 3      ? ProfileDisposition::Gray
+                                                        : ProfileDisposition::RGB;
+    if (disp == ProfileDisposition::Untagged) return;
 
-    cmsHPROFILE src = cmsOpenProfileFromMem(
-        iccProfile.data(), static_cast<cmsUInt32Number>(iccProfile.size()));
-    if (!src) return;
-    if (cmsGetColorSpace(src) != cmsSigRgbData) {
-        cmsCloseProfile(src);
-        return;
-    }
-    cmsHPROFILE work = makeLinearSrgbProfile();
+    CmsProfilePtr src(cmsOpenProfileFromMem(
+        iccProfile.data(), static_cast<cmsUInt32Number>(iccProfile.size())));
+    if (!src)
+        throw std::runtime_error(
+            "embedded ICC profile is malformed (" +
+            std::to_string(iccProfile.size()) + " byte(s), unreadable by LCMS)");
 
-    // RGBA rows use the *_FLT alpha-preserving layouts.
-    cmsUInt32Number fmt = channels == 4 ? TYPE_RGBA_FLT : TYPE_RGB_FLT;
+    const cmsColorSpaceSignature sig = cmsGetColorSpace(src.get());
+    const cmsColorSpaceSignature wantSig =
+        disp == ProfileDisposition::Gray ? cmsSigGrayData : cmsSigRgbData;
+    if (sig != wantSig)
+        throw std::runtime_error(
+            std::string("embedded ICC profile's color space does not match "
+                        "the image (expected ") +
+            (disp == ProfileDisposition::Gray ? "Gray" : "RGB") + ", " +
+            std::to_string(channels) + " channel(s)) — the source bytes are "
+            "unchanged; pick a different profile before re-importing");
+
+    CmsProfilePtr work(disp == ProfileDisposition::Gray
+                            ? makeLinearGrayProfile()
+                            : makeLinearSrgbProfile());
+
+    // RGBA rows use the *_FLT alpha-preserving layout; gray uses the
+    // correct 1-channel LCMS format instead of RGB format over gray data.
+    cmsUInt32Number fmt = disp == ProfileDisposition::Gray ? TYPE_GRAY_FLT
+                          : channels == 4                  ? TYPE_RGBA_FLT
+                                                            : TYPE_RGB_FLT;
     cmsUInt32Number flags = cmsFLAGS_NOCACHE | cmsFLAGS_HIGHRESPRECALC;
-    if (channels == 4) flags |= cmsFLAGS_COPY_ALPHA;
+    if (channels == 4) flags |= cmsFLAGS_COPY_ALPHA; // alpha is never colour
 
-    fwd_ = cmsCreateTransform(src, fmt, work, fmt,
-                              INTENT_RELATIVE_COLORIMETRIC, flags);
-    inv_ = cmsCreateTransform(work, fmt, src, fmt,
-                              INTENT_RELATIVE_COLORIMETRIC, flags);
-    cmsCloseProfile(src);
-    cmsCloseProfile(work);
-    if (!fwd_ || !inv_) {
-        if (fwd_) cmsDeleteTransform(static_cast<cmsHTRANSFORM>(fwd_));
-        if (inv_) cmsDeleteTransform(static_cast<cmsHTRANSFORM>(inv_));
-        fwd_ = inv_ = nullptr;
-    }
+    CmsTransformPtr fwd(cmsCreateTransform(src.get(), fmt, work.get(), fmt,
+                                           INTENT_RELATIVE_COLORIMETRIC, flags));
+    CmsTransformPtr inv(cmsCreateTransform(work.get(), fmt, src.get(), fmt,
+                                           INTENT_RELATIVE_COLORIMETRIC, flags));
+    if (!fwd || !inv)
+        throw std::runtime_error(
+            "failed to create the ICC transform for the embedded profile");
+
+    fwd_ = fwd.release();
+    inv_ = inv.release();
 }
 
 ColorManager::~ColorManager() {

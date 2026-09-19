@@ -8,8 +8,11 @@
 #pragma once
 #include <cstdint>
 #include <functional>
+#include <memory>
 
 #include "core/color.h"
+#include "core/raster_store.h"
+#include "core/render_plan.h"
 #include "core/stack.h"
 #include "io/image_io.h"
 
@@ -22,7 +25,100 @@ struct PipelineOptions {
     std::function<void(int64_t, int64_t)> progress;
 };
 
+// Default cap on the working memory one pass may need (context planes, band
+// buffers and per-worker tiles; not the RasterStore caches, which have their
+// own soft budget). The one and only context-memory limit: every path that
+// sizes a context window checks against it.
+inline constexpr uint64_t kDefaultMaxContextBytes = 4ull << 30;
+
+// How executeRenderPlan stores what it must keep between passes.
+struct RenderExecutionOptions {
+    PipelineOptions pipeline; // tileSize, threads, progress
+    // Rows per RasterStore cache page, and the soft resident-byte cap of
+    // each store's cache (see raster_store.h).
+    int scratchPageRows = 64;
+    uint64_t scratchCacheBudgetBytes = 64ull << 20;
+    // Upper bound on the working memory one pass may need (see
+    // kDefaultMaxContextBytes). A plan whose declared context cannot fit
+    // even at the smallest legal band fails with ContextBudgetError
+    // (core/resource_limits.h) before anything is read or written; the
+    // context itself is never reduced to fit.
+    uint64_t maxContextBytes = kDefaultMaxContextBytes;
+    // Creates the backend of each scratch store; empty = a TempFileBackend
+    // in the system temp directory. Tests inject FakeMemoryBackend.
+    std::function<std::unique_ptr<RasterStoreBackend>()> scratchBackend;
+};
+
+// What one execution actually did, for tests and diagnostics.
+struct RenderExecutionStats {
+    int storesCreated = 0;
+    int peakLiveStores = 0; // stores alive at once
+    uint64_t peakResidentCacheBytes = 0;
+    int passesExecuted = 0;
+    int checkpointsApplied = 0;   // pass boundaries (UNorm16 round trips)
+    bool sourceMaterialised = false; // post-base source kept for later passes
+};
+
+// What executing a plan will need, decided before any pixel is touched.
+struct PassPreflight {
+    int margin = 0;        // pass-wide per-side context, exactly the largest
+                           // any model in the pass declares
+    bool wantColor = false;
+    int tile = 64;         // band height / tile width chosen within the budget
+    int workers = 1;
+    uint64_t bytes = 0;    // estimated working memory of the chosen geometry
+    std::vector<int> stageMargins; // each stage's own declared margin (0 for
+                                   // non-model stages), in pass order
+};
+struct RenderPreflight {
+    std::vector<PassPreflight> passes;
+    bool needsSourceStore = false;
+    size_t lastSourcePass = 0;
+    uint64_t scratchDiskBytes = 0; // peak RasterStore bytes (estimate only)
+};
+
+// Validates every model's declared margin and sizes every pass with checked
+// 64-bit arithmetic against options.maxContextBytes. May reduce the band
+// height and worker count to fit; never reduces a margin. Throws
+// std::invalid_argument for a negative margin (naming the layer) and
+// ContextBudgetError when the full declared context cannot fit even at the
+// smallest legal band. Allocates nothing proportional to the image.
+RenderPreflight preflightRenderPlan(const RenderPlan& plan, const GrainStack& stack,
+                                    int64_t width, int64_t height, int channels,
+                                    const RenderExecutionOptions& options = {});
+
+// preflightRenderPlan for what applyGrain would run (a no-op for a stack
+// that is effectively identity). Callers that open a destination first
+// should call this before creating it.
+void preflightApplyGrain(const GrainStack& stack, const ImageInfo& info,
+                         const PipelineOptions& options);
+
+// Executes `plan` (from makeRenderPlan(stack)) over `source`, writing the
+// final composite to `dest`. `stack` supplies the layers the plan indexes.
+//
+//  * The source is read once, sequentially: input colour boundary
+//    (toWorkingEncoded with `cm`) then BasePointOps define the post-base
+//    "original". It stays available to every later stage that reads it.
+//  * Stages run in plan order. A stage's model context comes strictly from
+//    modelContextId (the original, or the running composite); it blends
+//    into runningCompositeId. Context is never inferred from a margin.
+//  * A pass boundary is the plan's checkpoint: the composite is quantized to
+//    UNorm16 (quantizeWorkingRow) into a RasterStore and read back
+//    dequantized — no profile transform, alpha included.
+//  * The output colour boundary (fromWorkingEncoded) runs once, on the
+//    final composite. Memory is bounded by tile size and store caches; no
+//    full-frame buffer is allocated. Intermediates are released as soon as
+//    the plan shows they are no longer read.
+// Does not call dest.finish().
+void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
+                       ImageReader& source, ImageWriter& dest,
+                       const ColorManager& cm,
+                       const RenderExecutionOptions& options = {},
+                       RenderExecutionStats* stats = nullptr);
+
 // Streams reader -> linearize -> grain stack -> encode -> writer.
+// An adapter over executeRenderPlan(makeRenderPlan(stack), ...); an
+// effectively-identity stack bypasses the colour round trip entirely.
 // Does not call writer.finish(); the caller owns writer lifetime.
 void applyGrain(ImageReader& reader, ImageWriter& writer,
                 const GrainStack& stack, const ColorManager& cm,
@@ -40,6 +136,15 @@ bool stackWantsColor(const GrainStack& stack);
 // such layer (and everything after, until the next split) sees the
 // materialized composite of all earlier passes as its input image. Base
 // point ops stay on the first pass only.
+//
+// Legacy grouping, still what execution uses. It conflates a layer's
+// context with the pass input: a fromComposite == false layer after a
+// checkpoint sees the previous pass's output instead of the post-base
+// original, and zero-margin models always read the running composite's
+// luma. core/render_plan.h (makeRenderPlan) states the intended routing
+// explicitly — original vs running composite, per stage — and skips
+// disabled / zero-opacity layers before deciding checkpoints; execution
+// has not been moved onto it yet.
 std::vector<GrainStack> splitIntoPasses(const GrainStack& stack);
 
 // Total context growth for rendering the whole (possibly multi-pass) stack
