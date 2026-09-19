@@ -137,6 +137,11 @@ target_link_libraries(make_icon PRIVATE graincore)
 add_executable(make_tile_icon tools/make_tile_icon.cpp)
 target_link_libraries(make_tile_icon PRIVATE graincore)
 
+# Manual performance harness.  Real camera files live in the ignored local
+# corpus described by benchmarks/images/manifest.json.
+add_executable(grain_source_benchmark benchmarks/source_load_benchmark.cpp)
+target_link_libraries(grain_source_benchmark PRIVATE graincore)
+
 # GUI (Grain Studio) — built when Qt 6 is available
 find_package(Qt6 COMPONENTS Widgets QUIET)
 if(Qt6_FOUND)
@@ -290,7 +295,7 @@ if(TARGET GrainStudio)
   set_tests_properties(grain_ui_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()
 
-foreach(t graingen lre make_icon make_tile_icon GrainStudio LaserRasterEngine
+foreach(t graingen lre make_icon make_tile_icon grain_source_benchmark GrainStudio LaserRasterEngine
           grain_tests tile_tests lre_ui_tests grain_ui_tests)
   grain_warnings(${t})
 endforeach()

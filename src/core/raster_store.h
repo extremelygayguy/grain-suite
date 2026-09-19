@@ -60,10 +60,10 @@ public:
 };
 
 // Production backend: one uniquely-named scratch file per instance,
-// unlinked on destruction (RAII; never a shared fixed filename). Never
-// mmap'd — all access is bounded seek+read/write, checked for short
-// reads/writes, so a full disk or truncated file surfaces as an explicit
-// exception rather than a silently-accepted black region.
+// unlinked on destruction (RAII; never a shared fixed filename). POSIX
+// builds map that file so large sequential writes can enter the page cache
+// without blocking the application on stdio flushes; Windows retains bounded
+// seek+read/write access. Shape and offsets are checked on both paths.
 class TempFileBackend final : public RasterStoreBackend {
 public:
     // dir: directory to create the scratch file in; empty means the
@@ -82,7 +82,12 @@ public:
 
 private:
     std::string path_;
+#ifdef _WIN32
     mutable std::fstream file_;
+#else
+    int fd_ = -1;
+    uint8_t* mapping_ = nullptr;
+#endif
     uint64_t sizeBytes_ = 0;
 };
 

@@ -9,6 +9,13 @@
 #include <sstream>
 #include <stdexcept>
 
+#ifndef _WIN32
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 namespace grain {
 
 namespace {
@@ -39,11 +46,13 @@ std::filesystem::path uniqueTempPath(const std::string& dir) {
     return base / name.str();
 }
 
+#ifdef _WIN32
 std::streamoff toStreamOff(uint64_t v) {
     if (v > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max()))
         throw std::overflow_error("RasterStore: offset exceeds streamoff range");
     return static_cast<std::streamoff>(v);
 }
+#endif
 
 } // namespace
 
@@ -59,6 +68,7 @@ int sampleBytes(SampleFormat fmt) {
 
 TempFileBackend::TempFileBackend(const std::string& dir)
     : path_(uniqueTempPath(dir).string()) {
+#ifdef _WIN32
     // Create the file first so it exists uniquely under this instance's
     // name before opening it for random read/write access.
     {
@@ -69,15 +79,27 @@ TempFileBackend::TempFileBackend(const std::string& dir)
     file_.open(path_, std::ios::binary | std::ios::in | std::ios::out);
     if (!file_)
         throw std::runtime_error("RasterStore: cannot open temp file " + path_);
+#else
+    fd_ = ::open(path_.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (fd_ < 0)
+        throw std::runtime_error("RasterStore: cannot create temp file " + path_ +
+                                 ": " + std::strerror(errno));
+#endif
 }
 
 TempFileBackend::~TempFileBackend() {
+#ifdef _WIN32
     if (file_.is_open()) file_.close();
+#else
+    if (mapping_) ::munmap(mapping_, static_cast<size_t>(sizeBytes_));
+    if (fd_ >= 0) ::close(fd_);
+#endif
     std::error_code ec;
     std::filesystem::remove(path_, ec); // RAII cleanup; best-effort, non-fatal
 }
 
 void TempFileBackend::resize(uint64_t newSizeBytes) {
+#ifdef _WIN32
     // std::filesystem::resize_file sets the logical file length (a sparse
     // hole on filesystems that support it) without writing newSizeBytes of
     // real data — this is not a substitute allocation of the whole file.
@@ -91,11 +113,33 @@ void TempFileBackend::resize(uint64_t newSizeBytes) {
     if (!file_)
         throw std::runtime_error("RasterStore: cannot reopen temp file " + path_);
     sizeBytes_ = newSizeBytes;
+#else
+    if (mapping_) {
+        ::munmap(mapping_, static_cast<size_t>(sizeBytes_));
+        mapping_ = nullptr;
+    }
+    if (newSizeBytes > static_cast<uint64_t>(std::numeric_limits<off_t>::max()) ||
+        newSizeBytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
+        throw std::overflow_error("RasterStore: mapped size exceeds platform range");
+    if (::ftruncate(fd_, static_cast<off_t>(newSizeBytes)) != 0)
+        throw std::runtime_error("RasterStore: cannot size temp file " + path_ +
+                                 ": " + std::strerror(errno));
+    if (newSizeBytes != 0) {
+        void* p = ::mmap(nullptr, static_cast<size_t>(newSizeBytes),
+                         PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
+        if (p == MAP_FAILED)
+            throw std::runtime_error("RasterStore: cannot map temp file " + path_ +
+                                     ": " + std::strerror(errno));
+        mapping_ = static_cast<uint8_t*>(p);
+    }
+    sizeBytes_ = newSizeBytes;
+#endif
 }
 
 void TempFileBackend::writeAt(uint64_t offset, const void* data, uint64_t bytes) {
     if (checkedAdd(offset, bytes) > sizeBytes_)
         throw std::out_of_range("RasterStore: writeAt beyond backend size");
+#ifdef _WIN32
     file_.seekp(toStreamOff(offset));
     if (!file_)
         throw std::runtime_error("RasterStore: seek failed at offset " +
@@ -106,11 +150,17 @@ void TempFileBackend::writeAt(uint64_t offset, const void* data, uint64_t bytes)
                                   std::to_string(offset) + " (" +
                                   std::to_string(bytes) + " bytes)");
     file_.flush();
+#else
+    if (bytes != 0)
+        std::memcpy(mapping_ + static_cast<size_t>(offset), data,
+                    static_cast<size_t>(bytes));
+#endif
 }
 
 void TempFileBackend::readAt(uint64_t offset, void* data, uint64_t bytes) const {
     if (checkedAdd(offset, bytes) > sizeBytes_)
         throw std::out_of_range("RasterStore: readAt beyond backend size");
+#ifdef _WIN32
     file_.seekg(toStreamOff(offset));
     if (!file_)
         throw std::runtime_error("RasterStore: seek failed at offset " +
@@ -121,6 +171,11 @@ void TempFileBackend::readAt(uint64_t offset, void* data, uint64_t bytes) const 
                                   std::to_string(offset) + " (" +
                                   std::to_string(bytes) + " requested, got " +
                                   std::to_string(file_.gcount()) + ")");
+#else
+    if (bytes != 0)
+        std::memcpy(data, mapping_ + static_cast<size_t>(offset),
+                    static_cast<size_t>(bytes));
+#endif
 }
 
 // ---- FakeMemoryBackend --------------------------------------------------

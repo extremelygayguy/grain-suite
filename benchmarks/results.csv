@@ -1,0 +1,2 @@
+date,fixture,storage,cache,build,seconds,width,height,input_bytes,notes
+2026-09-19,fuji-gfx-102mp.raf,internal-apfs,warm,Release,2.242,11662,8746,208124544,"mapped RasterStore; source copied from Extreme SSD"

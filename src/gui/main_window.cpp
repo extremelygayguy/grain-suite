@@ -98,6 +98,7 @@ ModalJobResult runModalIoJob(
     const std::function<bool(const DecodeProgress&, QString*)>& task) {
     std::atomic<bool> cancel{false};
     std::atomic<bool> finished{false};
+    std::atomic<bool> hasProgress{false};
     std::atomic<int64_t> doneRows{0};
     std::atomic<int64_t> totalRows{1};
     ModalJobResult result;
@@ -107,6 +108,7 @@ ModalJobResult runModalIoJob(
             doneRows.store(done, std::memory_order_relaxed);
             totalRows.store(std::max<int64_t>(1, total),
                             std::memory_order_relaxed);
+            hasProgress.store(true, std::memory_order_release);
             return !cancel.load(std::memory_order_relaxed);
         };
         try {
@@ -124,6 +126,11 @@ ModalJobResult runModalIoJob(
     dialog.setMinimumDuration(250);
     dialog.setAutoClose(false);
     dialog.setAutoReset(false);
+    // Reader construction (notably LibRaw development) cannot report row
+    // progress.  Show a real busy indicator for that phase rather than a
+    // misleading progress bar frozen at 0%, then switch to determinate rows
+    // as soon as snapshotting begins.
+    dialog.setRange(0, 0);
     QObject::connect(&dialog, &QProgressDialog::canceled, [&] {
         cancel.store(true, std::memory_order_relaxed);
         dialog.setLabelText(QStringLiteral("Cancelling…"));
@@ -132,6 +139,11 @@ ModalJobResult runModalIoJob(
     QEventLoop loop;
     QTimer poll;
     QObject::connect(&poll, &QTimer::timeout, [&] {
+        if (!hasProgress.load(std::memory_order_acquire)) {
+            if (finished.load(std::memory_order_acquire)) loop.quit();
+            return;
+        }
+        if (dialog.maximum() == 0) dialog.setRange(0, 1000);
         const int64_t total = totalRows.load(std::memory_order_relaxed);
         const int64_t done = doneRows.load(std::memory_order_relaxed);
         dialog.setValue(static_cast<int>(std::clamp<int64_t>(

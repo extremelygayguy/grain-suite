@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "images": [
+    {
+      "file": "local/fuji-gfx-102mp.raf",
+      "sourceName": "DSCF0057.RAF",
+      "kind": "Fujifilm RAF",
+      "bytes": 208124544,
+      "width": 11662,
+      "height": 8746,
+      "megapixels": 102.0,
+      "sha256": "dc11f0dbc4d39d40044ce13ffc042b6c82bf833989397929d72d9f3df474c155",
+      "purpose": "Large RAW decode and immutable source-snapshot benchmark"
+    }
+  ]
+}

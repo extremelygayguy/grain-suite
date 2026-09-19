@@ -6,6 +6,8 @@
 #include <cmath>
 #include <stdexcept>
 
+#include "core/working_pixels.h"
+
 namespace grain {
 
 namespace {
@@ -59,11 +61,11 @@ decodeSourceImage(ImageReader& reader, const ReaderOptions& options,
         reader.readRows(n, rows.data());
         // Native UNORM16 with round-half-up: exact for 16-bit sources and
         // exactly value*257 for 8-bit sources (both within 0.002 of an
-        // integer, far from the rounding boundary).
+        // integer, far from the rounding boundary).  Keep this on the
+        // shared float implementation: std::llround promoted every sample
+        // to double and made large RAW snapshots take several minutes.
         size_t vals = static_cast<size_t>(n) * info.width * info.channels;
-        for (size_t i = 0; i < vals; ++i)
-            encoded[i] = static_cast<uint16_t>(
-                std::llround(std::clamp(rows[i], 0.0f, 1.0f) * 65535.0));
+        quantizeWorkingRow(rows.data(), encoded.data(), vals);
         store->writeRows(n, encoded.data());
         if (progress && !progress(y + n, info.height))
             throw std::runtime_error("image load cancelled");
