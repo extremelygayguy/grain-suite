@@ -3183,6 +3183,127 @@ void testRegionMatchesPipeline() {
     CHECK(equal);
 }
 
+void testTask21ExactSnapshotRegion() {
+    class DepthReader final : public ImageReader {
+    public:
+        DepthReader(int64_t w, int64_t h, int ch, int bits,
+                    std::vector<uint8_t> icc) {
+            info_.width = w;
+            info_.height = h;
+            info_.channels = ch;
+            info_.bitDepth = bits;
+            info_.icc = std::move(icc);
+            data_.resize(static_cast<size_t>(w) * h * ch);
+            const uint32_t mask = bits == 8 ? 255u : 65535u;
+            for (int64_t y = 0; y < h; ++y)
+                for (int64_t x = 0; x < w; ++x)
+                    for (int c = 0; c < ch; ++c) {
+                        const uint32_t q =
+                            (static_cast<uint32_t>(x) * 977u +
+                             static_cast<uint32_t>(y) * 4099u +
+                             static_cast<uint32_t>(c) * 20011u) & mask;
+                        data_[(static_cast<size_t>(y) * w + x) * ch + c] =
+                            static_cast<float>(q) / static_cast<float>(mask);
+                    }
+        }
+        const ImageInfo& info() const override { return info_; }
+        void readRows(int count, float* dst) override {
+            const size_t n =
+                static_cast<size_t>(count) * info_.width * info_.channels;
+            std::copy_n(data_.data() + pos_, n, dst);
+            pos_ += n;
+        }
+    private:
+        ImageInfo info_;
+        std::vector<float> data_;
+        size_t pos_ = 0;
+    };
+
+    struct Case {
+        int channels;
+        std::vector<uint8_t> icc;
+    };
+    const std::vector<Case> cases = {
+        {3, {}},
+        {3, makeWideGamutRgbIcc()},
+        {4, makeWideGamutRgbIcc()},
+        {1, makeTestGrayIcc(2.2)},
+    };
+    const StoreBackendFactory stores = [] {
+        return std::unique_ptr<RasterStoreBackend>(new FakeMemoryBackend());
+    };
+    constexpr int64_t W = 40, H = 30;
+    const Rect64 region{7, 5, 19, 13};
+
+    for (int bits : {8, 16}) {
+        for (const Case& c : cases) {
+            DepthReader decoded(W, H, c.channels, bits, c.icc);
+            const auto snapshot = decodeSourceImage(decoded, stores);
+
+            GrainStack stack;
+            stack.pointOps.gamma = 1.2f;
+            stack.layers.push_back(
+                execLayer(std::make_shared<ConstGrainModel>(0.03f), false));
+            stack.layers.push_back(
+                execLayer(std::make_shared<ConstGrainModel>(-0.02f), true));
+            const RenderPlan plan = makeRenderPlan(stack);
+            CHECK(plan.stages.size() == 2 && plan.passes.size() == 2);
+            CHECK(!plan.stages[0].legacyCheckpointBefore);
+            CHECK(plan.stages[1].legacyCheckpointBefore);
+
+            auto reader = openSnapshotReader(snapshot);
+            MemWriter fullWriter;
+            fullWriter.rowVals = static_cast<size_t>(W) * c.channels;
+            CountingColorManager exportCm(c.icc, c.channels);
+            RenderExecutionStats exportStats;
+            const RenderExecutionOptions ro = fakeStoreOptions(64);
+            executeRenderPlan(plan, stack, *reader, fullWriter, exportCm, ro,
+                              &exportStats);
+
+            CountingColorManager regionCm(c.icc, c.channels);
+            RenderExecutionStats regionStats;
+            const std::vector<float> got = renderSnapshotRegion(
+                snapshot, plan, stack, region, ro, &regionStats, &regionCm);
+            std::vector<float> want(got.size());
+            for (int64_t y = 0; y < region.height; ++y) {
+                const float* src = fullWriter.data.data() +
+                    ((region.y + y) * W + region.x) * c.channels;
+                float* dst = want.data() +
+                    static_cast<size_t>(y) * region.width * c.channels;
+                std::copy_n(src,
+                            static_cast<size_t>(region.width) * c.channels,
+                            dst);
+            }
+            CHECK(got == want);
+            CHECK(regionStats.passesExecuted == exportStats.passesExecuted);
+            CHECK(regionStats.checkpointsApplied ==
+                  exportStats.checkpointsApplied);
+            if (c.icc.empty()) {
+                CHECK(regionCm.toCalls == 0 && regionCm.fromCalls == 0);
+            } else {
+                CHECK(regionCm.toCalls > 0 && regionCm.fromCalls > 0);
+                CHECK(regionCm.toPixels == exportCm.toPixels);
+                CHECK(regionCm.fromPixels == exportCm.fromPixels);
+            }
+        }
+    }
+
+    // A true identity retains the export bypass: exact native samples and no
+    // profile transform, even for a tagged source.
+    {
+        const std::vector<uint8_t> icc = makeWideGamutRgbIcc();
+        DepthReader decoded(W, H, 3, 16, icc);
+        const auto snapshot = decodeSourceImage(decoded, stores);
+        GrainStack identity;
+        CountingColorManager cm(icc, 3);
+        const auto got = renderSnapshotRegion(
+            snapshot, makeRenderPlan(identity), identity, region,
+            fakeStoreOptions(64), nullptr, &cm);
+        CHECK(!got.empty());
+        CHECK(cm.toCalls == 0 && cm.fromCalls == 0);
+    }
+}
+
 void testBasePointOps() {
     // Defaults are an exact no-op.
     BasePointOps identity;
@@ -6049,6 +6170,7 @@ int main() {
     testPresetParsing();
     testDeterminismAndTileInvariance();
     testRegionMatchesPipeline();
+    testTask21ExactSnapshotRegion();
     testBasePointOps();
     testHighlightShadowRecovery();
     testHdrToning();

@@ -12,6 +12,7 @@
 
 #include "core/parallel.h"
 #include "core/resource_limits.h"
+#include "core/source_document.h"
 #include "core/working_pixels.h"
 
 namespace grain {
@@ -960,6 +961,77 @@ void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
         if (pass >= lastSourcePass) release(sourceStore);
         if (!last) ++S.checkpointsApplied;
     }
+}
+
+std::vector<float>
+renderSnapshotRegion(std::shared_ptr<const SourceImage> snapshot,
+                     const RenderPlan& plan, const GrainStack& stack,
+                     const Rect64& region, const RenderExecutionOptions& ro,
+                     RenderExecutionStats* stats,
+                     const ColorManager* colorManager) {
+    if (!snapshot || !snapshot->store)
+        throw std::invalid_argument("renderSnapshotRegion: no snapshot");
+    const ImageInfo& info = snapshot->info;
+    if (region.width <= 0 || region.height <= 0 || region.x < 0 ||
+        region.y < 0 || region.x + region.width > info.width ||
+        region.y + region.height > info.height)
+        throw std::invalid_argument(
+            "renderSnapshotRegion: region is outside the snapshot");
+
+    const size_t samples =
+        static_cast<size_t>(region.width) * region.height * info.channels;
+    std::vector<float> result(samples);
+
+    // The export identity contract bypasses both ICC boundaries. Preserve it
+    // here too, including exact native UNORM16 sample values.
+    if (isEffectiveIdentity(stack)) {
+        std::vector<uint16_t> encoded(samples);
+        snapshot->store->readRect(region, EdgePolicy::Clamp, encoded.data());
+        dequantizeWorkingRow(encoded.data(), result.data(), encoded.size());
+        if (stats) *stats = RenderExecutionStats{};
+        return result;
+    }
+
+    class RegionWriter final : public ImageWriter {
+    public:
+        RegionWriter(const ImageInfo& info, Rect64 region,
+                     std::vector<float>& result)
+            : info_(info), region_(region), result_(result) {}
+
+        void writeRows(int count, const float* src) override {
+            const int C = info_.channels;
+            for (int r = 0; r < count; ++r) {
+                const int64_t y = row_ + r;
+                if (y < region_.y || y >= region_.y + region_.height) continue;
+                const float* s =
+                    src + (static_cast<size_t>(r) * info_.width + region_.x) * C;
+                float* d = result_.data() +
+                           static_cast<size_t>(y - region_.y) * region_.width * C;
+                std::copy_n(s, static_cast<size_t>(region_.width) * C, d);
+            }
+            row_ += count;
+        }
+        void finish() override {}
+        int64_t rowsWritten() const { return row_; }
+
+    private:
+        ImageInfo info_;
+        Rect64 region_;
+        std::vector<float>& result_;
+        int64_t row_ = 0;
+    } writer(info, region, result);
+
+    auto reader = openSnapshotReader(std::move(snapshot));
+    std::unique_ptr<ColorManager> owned;
+    if (!colorManager) {
+        owned = std::make_unique<ColorManager>(info.icc, info.channels);
+        colorManager = owned.get();
+    }
+    executeRenderPlan(plan, stack, *reader, writer, *colorManager, ro, stats);
+    if (writer.rowsWritten() != info.height)
+        throw std::logic_error(
+            "renderSnapshotRegion: executor did not write the full image");
+    return result;
 }
 
 void applyGrain(ImageReader& reader, ImageWriter& writer,

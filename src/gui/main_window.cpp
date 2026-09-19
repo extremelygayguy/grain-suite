@@ -10,6 +10,7 @@
 
 #include <QApplication>
 #include <QCheckBox>
+#include <QColorSpace>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -67,6 +68,7 @@
 #include <thread>
 
 #include "core/pipeline.h"
+#include "core/working_pixels.h"
 #include "gui/panel_stack.h"
 #include "gui/style_kit.h"
 #include "grain/film_grain.h"
@@ -171,6 +173,9 @@ QImage toQImage(const std::vector<float>& buf, int w, int h, int ch) {
             dst[i] = static_cast<uchar>(
                 std::clamp(src[i], 0.0f, 1.0f) * 255.0f + 0.5f);
     }
+    // Every caller supplies display-sRGB samples. Attach the tag only after
+    // the source/profile boundary has actually produced those samples.
+    img.setColorSpace(QColorSpace::SRgb);
     return img;
 }
 
@@ -892,8 +897,8 @@ bool MainWindow::redevelopRaw(int highlightMode) {
     // edit state, file association and the current view are untouched.
     discardLock(QStringLiteral("Render lock discarded — RAW development changed"));
     computeHistograms();
-    if (levelsW_) levelsW_->setHistograms(histograms_);
-    if (curveW_) curveW_->setHistograms(histograms_);
+    buildHistProxy();
+    computeStagedHistograms();
     ++stackRev_;             // cached/in-flight previews are now stale
     renderGen_.fetch_add(1); // ...and an in-flight render must not display
     previewCache_.clear();
@@ -992,21 +997,26 @@ void MainWindow::computeHistograms() {
     const int64_t step = std::max<int64_t>(1, total / 500000); // ~500k samples
     // Same flat-stride sample set as before, streamed one row at a time
     // through the store's bounded page cache.
-    std::vector<uint16_t> row(static_cast<size_t>(W) * ch);
+    ColorManager cm(info.icc, ch);
+    std::vector<uint16_t> encoded(static_cast<size_t>(W) * ch);
+    std::vector<float> row(static_cast<size_t>(W) * ch);
     for (int64_t y = 0; y < info.height; ++y) {
         snap->store->readRect(Rect64{0, y, W, 1}, EdgePolicy::Clamp,
-                              row.data());
+                              encoded.data());
+        dequantizeWorkingRow(encoded.data(), row.data(), row.size());
+        toWorkingEncoded(cm, row.data(), static_cast<int>(W), ch);
         for (int64_t x = 0; x < W; ++x) {
             if ((y * W + x) % step != 0) continue;
-            const uint16_t* p = row.data() + x * ch;
+            const float* p = row.data() + x * ch;
             if (ch >= 3) {
-                float yy = (0.2126f * p[0] + 0.7152f * p[1] + 0.0722f * p[2]) / 65535.0f;
+                float yy = 0.2126f * p[0] + 0.7152f * p[1] + 0.0722f * p[2];
                 histograms_[0][std::min<size_t>(127, static_cast<size_t>(yy * 128.0f))] += 1.0f;
                 for (int c = 0; c < 3; ++c)
                     histograms_[static_cast<size_t>(c) + 1][std::min<size_t>(
-                        127, static_cast<size_t>(p[c]) / 512)] += 1.0f;
+                        127, static_cast<size_t>(std::clamp(p[c], 0.0f, 1.0f) * 128.0f))] += 1.0f;
             } else {
-                size_t bin = std::min<size_t>(127, static_cast<size_t>(p[0]) / 512);
+                size_t bin = std::min<size_t>(
+                    127, static_cast<size_t>(std::clamp(p[0], 0.0f, 1.0f) * 128.0f));
                 for (auto& h : histograms_) h[bin] += 1.0f;
             }
         }
@@ -1050,6 +1060,10 @@ void MainWindow::buildHistProxy() {
     }
     histProxyN_ = k;
     histProxyCh_ = ch;
+    // Histogram stages consume the same encoded working-sRGB samples as the
+    // render plan, never native-profile values mislabeled as sRGB.
+    ColorManager cm(info.icc, ch);
+    toWorkingEncoded(cm, histProxy_.data(), static_cast<int>(k), ch);
 }
 
 void MainWindow::binHistograms(const float* px, int64_t n, int ch,
@@ -2884,6 +2898,11 @@ void MainWindow::startRender() {
         doc->crop(v.x0 - static_cast<int64_t>(grow) * v.step,
                   v.y0 - static_cast<int64_t>(grow) * v.step, bw, bh, v.step,
                   big.data());
+        // Draft pixels still cross the real source -> working-sRGB boundary.
+        // Geometry/renderScale remains approximate; colour does not.
+        const ImageInfo draftInfo = doc->info();
+        ColorManager draftCm(draftInfo.icc, ch);
+        toWorkingEncoded(draftCm, big.data(), bw * bh, ch);
         if (enabled) {
             stack->pointOps.apply(big.data(), bw * bh, ch);
             renderStackOnCrop(big.data(), core, ch, *stack,
@@ -2942,35 +2961,33 @@ void MainWindow::startAccurateRender(const Viewport::View& v, uint64_t gen,
     busyThreads_.fetch_add(1);
 
     std::thread([this, doc, stack, v, gen, rev] {
-        const ImageInfo& info = doc->info();
+        const auto snapshot = doc->snapshot();
+        if (!snapshot) {
+            busyThreads_.fetch_sub(1);
+            return;
+        }
+        const ImageInfo info = snapshot->info;
         const int ch = info.channels;
         const int step = v.step;
         const int outW = v.outW, outH = v.outH;
         // Full-resolution extent backing the viewport (clamped at edges).
         const int64_t fw = std::min<int64_t>(static_cast<int64_t>(outW) * step,
                                              info.width - v.x0);
-        const int grow = stackTotalGrow(*stack, info.width);
+        const int64_t fh = std::min<int64_t>(static_cast<int64_t>(outH) * step,
+                                             info.height - v.y0);
 
         std::vector<float> out(static_cast<size_t>(outW) * outH * ch, 0.0f);
-        // Full-res rows per slab: bounded memory, multiple of `step` so box
-        // averaging never straddles slabs.
-        const int outRowsPerSlab = std::max(1, 256 / step);
-        std::vector<float> big, slab;
         bool aborted = false;
-
-        for (int oy0 = 0; oy0 < outH && !aborted; oy0 += outRowsPerSlab) {
-            if (gen != renderGen_.load()) { // stale: a newer view/edit exists
-                aborted = true;
-                break;
-            }
-            int oRows = std::min(outRowsPerSlab, outH - oy0);
-            int64_t ys = v.y0 + static_cast<int64_t>(oy0) * step;
-            int sh = static_cast<int>(std::min<int64_t>(
-                static_cast<int64_t>(oRows) * step, info.height - ys));
-            if (sh <= 0) break;
-            {
+        QString renderError;
+        try {
+            if (fw <= 0 || fh <= 0)
+                throw std::runtime_error("preview region is outside the image");
+            RenderExecutionOptions ro;
+            ro.pipeline.progress = [this, gen](int64_t done, int64_t total) {
+                if (gen != renderGen_.load())
+                    throw std::runtime_error("preview superseded");
                 const int pct = static_cast<int>(
-                    100.0 * std::min(outH, oy0 + outRowsPerSlab) / outH);
+                    100 * done / std::max<int64_t>(1, total));
                 QMetaObject::invokeMethod(
                     this,
                     [this, gen, pct] {
@@ -2978,31 +2995,28 @@ void MainWindow::startAccurateRender(const Viewport::View& v, uint64_t gen,
                             viewport_->setStatusProgress(pct);
                     },
                     Qt::QueuedConnection);
-            }
+            };
+            // The exact path is the export executor itself. This preserves
+            // plan stage IDs/checkpoints and performs whole-image solves once
+            // in native coordinates before the viewport is downsampled.
+            std::vector<float> exact = renderSnapshotRegion(
+                snapshot, makeRenderPlan(*stack), *stack,
+                Rect64{v.x0, v.y0, fw, fh}, ro);
 
-            // Grown crop -> full multi-pass render -> central slab.
-            int bw2 = static_cast<int>(fw) + 2 * grow, bh2 = sh + 2 * grow;
-            big.resize(static_cast<size_t>(bw2) * bh2 * ch);
-            doc->crop(v.x0 - grow, ys - grow, bw2, bh2, 1, big.data());
-            stack->pointOps.apply(big.data(), bw2 * bh2, ch);
-            RenderRegion core{v.x0, ys, static_cast<int>(fw), sh, info.width,
-                              info.height};
-            renderStackOnCrop(big.data(), core, ch, *stack,
-                              std::clamp(2 * grow, 256, 1024), 0);
-            slab.resize(static_cast<size_t>(fw) * sh * ch);
-            for (int y = 0; y < sh; ++y)
-                std::copy_n(big.data() + ((static_cast<size_t>(grow) + y) * bw2 +
-                                          static_cast<size_t>(grow)) * ch,
-                            static_cast<size_t>(fw) * ch,
-                            slab.data() + static_cast<size_t>(y) * fw * ch);
+            // renderSnapshotRegion returns source/output encoding, just like
+            // a decoded export. Convert those samples to display sRGB before
+            // attaching an sRGB QColorSpace in toQImage().
+            ColorManager displayCm(info.icc, ch);
+            toWorkingEncoded(displayCm, exact.data(),
+                             static_cast<int>(fw * fh), ch);
 
             // Box-average each step x step block down to viewport pixels —
             // exactly what the export looks like at this magnification.
-            for (int oy = 0; oy < oRows; ++oy) {
-                int sy0 = oy * step;
-                int syN = std::min(sy0 + step, sh);
-                float* orow = out.data() +
-                              (static_cast<size_t>(oy0 + oy) * outW) * ch;
+            for (int oy = 0; oy < outH; ++oy) {
+                int64_t sy0 = std::min<int64_t>(static_cast<int64_t>(oy) * step,
+                                                fh - 1);
+                int64_t syN = std::min<int64_t>(sy0 + step, fh);
+                float* orow = out.data() + static_cast<size_t>(oy) * outW * ch;
                 for (int ox = 0; ox < outW; ++ox) {
                     int64_t sx0 = static_cast<int64_t>(ox) * step;
                     int64_t sxN = std::min<int64_t>(sx0 + step, fw);
@@ -3014,10 +3028,9 @@ void MainWindow::startAccurateRender(const Viewport::View& v, uint64_t gen,
                                         static_cast<float>(sxN - sx0));
                     for (int c = 0; c < ch; ++c) {
                         float acc = 0.0f;
-                        for (int sy = sy0; sy < syN; ++sy) {
-                            const float* srow =
-                                slab.data() +
-                                (static_cast<size_t>(sy) * fw) * ch + c;
+                        for (int64_t sy = sy0; sy < syN; ++sy) {
+                            const float* srow = exact.data() +
+                                static_cast<size_t>(sy) * fw * ch + c;
                             for (int64_t sx = sx0; sx < sxN; ++sx)
                                 acc += srow[sx * ch];
                         }
@@ -3025,6 +3038,9 @@ void MainWindow::startAccurateRender(const Viewport::View& v, uint64_t gen,
                     }
                 }
             }
+        } catch (const std::exception& e) {
+            aborted = true;
+            renderError = QString::fromUtf8(e.what());
         }
 
         if (!aborted && gen == renderGen_.load()) {
@@ -3045,6 +3061,14 @@ void MainWindow::startAccurateRender(const Viewport::View& v, uint64_t gen,
                             PreviewLight::Green,
                             QStringLiteral("pixel-perfect (full-res)"));
                     }
+                },
+                Qt::QueuedConnection);
+        } else if (!renderError.isEmpty() && gen == renderGen_.load()) {
+            QMetaObject::invokeMethod(
+                this,
+                [this, gen, renderError] {
+                    if (gen == renderGen_.load())
+                        setPreviewLight(PreviewLight::Red, renderError);
                 },
                 Qt::QueuedConnection);
         }

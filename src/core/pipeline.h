@@ -18,6 +18,8 @@
 
 namespace grain {
 
+struct SourceImage;
+
 struct PipelineOptions {
     int tileSize = 512;
     int threads = 0; // 0 = hardware concurrency
@@ -119,6 +121,22 @@ void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
                        const ColorManager& cm,
                        const RenderExecutionOptions& options = {},
                        RenderExecutionStats* stats = nullptr);
+
+// Runs the same source boundary, render plan, checkpoints and output boundary
+// as export, but retains only `region` from the immutable document snapshot.
+// Returned samples are in the source/output encoding (before any display
+// transform), interleaved with snapshot->info.channels values per pixel.
+// The full plan is deliberately executed so whole-image models see the same
+// source and solve state as export; the writer discards rows outside region.
+// Tests may supply a ColorManager to observe boundary calls; otherwise one is
+// constructed from the snapshot's embedded profile.
+std::vector<float>
+renderSnapshotRegion(std::shared_ptr<const SourceImage> snapshot,
+                     const RenderPlan& plan, const GrainStack& stack,
+                     const Rect64& region,
+                     const RenderExecutionOptions& options = {},
+                     RenderExecutionStats* stats = nullptr,
+                     const ColorManager* colorManager = nullptr);
 
 // Streams reader -> linearize -> grain stack -> encode -> writer.
 // An adapter over executeRenderPlan(makeRenderPlan(stack), ...); an
