@@ -86,6 +86,10 @@ int BlendIfBar::handleAt(const QPointF& pt) const {
 
 void BlendIfBar::mousePressEvent(QMouseEvent* e) {
     drag_ = handleAt(e->position());
+    if (drag_ >= 0)
+        gesture_.begin(v_);
+    else
+        gesture_.cancel();
 }
 
 void BlendIfBar::mouseMoveEvent(QMouseEvent* e) {
@@ -101,12 +105,19 @@ void BlendIfBar::mouseMoveEvent(QMouseEvent* e) {
     emit valuesChanged();
 }
 
-void BlendIfBar::mouseReleaseEvent(QMouseEvent*) { drag_ = -1; }
+void BlendIfBar::mouseReleaseEvent(QMouseEvent*) {
+    const bool commit = gesture_.end(v_);
+    drag_ = -1;
+    if (commit) emit valuesCommitted();
+}
 
 void BlendIfBar::mouseDoubleClickEvent(QMouseEvent*) {
+    gesture_.cancel();
+    const std::array<float, 4> before = v_;
     v_ = {0.0f, 0.0f, 1.0f, 1.0f}; // reset
     update();
     emit valuesChanged();
+    if (v_ != before) emit valuesCommitted();
 }
 
 } // namespace grain

@@ -8,6 +8,8 @@
 #include <array>
 #include <vector>
 
+#include "core/gesture_commit.h"
+
 class QTabBar;
 
 namespace grain {
@@ -29,7 +31,12 @@ public:
     void setMonochrome();
 
 signals:
+    // Live: every pointer move during a drag (and each insert/delete).
     void pointsChanged();
+    // Once when an edit is complete and changed the curve: drag release
+    // (including the click that inserted the knot), or a knot delete. Nothing
+    // if the gesture ended where it began.
+    void pointsCommitted();
 
 protected:
     void paintEvent(QPaintEvent*) override;
@@ -49,6 +56,7 @@ private:
     std::vector<QPointF> pts_[5];
     int channel_ = 0;
     int dragIdx_ = -1;
+    GestureCommit<std::vector<QPointF>> gesture_;
 };
 
 } // namespace grain

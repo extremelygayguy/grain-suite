@@ -24,6 +24,7 @@ struct LevelsValues {
         return inBlack == 0.0 && inWhite == 1.0 && gamma == 1.0 &&
                outBlack == 0.0 && outWhite == 1.0;
     }
+    bool operator==(const LevelsValues&) const = default;
 };
 
 enum class LevelsField { InBlack, InWhite, Gamma, OutBlack, OutWhite };

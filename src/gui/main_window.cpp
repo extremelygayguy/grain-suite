@@ -1105,8 +1105,8 @@ void MainWindow::rebuildEditor() {
 
     // Numeric row whose value lives outside l.params (a layer field or a
     // computed component). The control comes from the descriptor; the caller
-    // supplies the current value and the existing commit callback, which
-    // writes the value and rebuilds exactly as the old sliderRow onChange did.
+    // supplies the current value and a writer callback; the helper rebuilds
+    // the stack once after each committed write.
     auto addNumericField = [this, form](const QString& label, const char* model,
                                         const char* key, double value,
                                         std::function<void(double)> onCommit) {
@@ -1116,27 +1116,27 @@ void MainWindow::rebuildEditor() {
             return;
         }
         auto* control = new NumericControl(*spec, value);
+        // Exactly one rebuild per committed edit, here and nowhere else: the
+        // writer callbacks below only WRITE.
         connect(control, &NumericControl::valueCommitted, this,
-                [onCommit](double v) { onCommit(v); });
+                [this, onCommit](double v) {
+                    onCommit(v);
+                    rebuildStack();
+                });
         form->addRow(label, control);
     };
     // The common Opacity row (adjustment layers show it in their own branch).
-    auto addOpacity = [this, &l, &addNumericField]() {
+    auto addOpacity = [&l, &addNumericField]() {
         addNumericField(QStringLiteral("Opacity"), "layer", "opacity", l.opacity,
-                        [this, &l](double v) {
-                            l.opacity = v;
-                            rebuildStack();
-                        });
+                        [&l](double v) { l.opacity = v; });
     };
     // Per-channel grain gain: the descriptor key's last letter picks the channel.
-    auto addChannelGain = [this, &l, &addNumericField](const QString& label,
-                                                        const char* key) {
+    auto addChannelGain = [&l, &addNumericField](const QString& label,
+                                                  const char* key) {
         const char suffix = key[std::strlen("channelGain.")];
         const int c = suffix == 'r' ? 0 : suffix == 'g' ? 1 : 2;
-        addNumericField(label, "layer", key, l.chGain[c], [this, &l, c](double v) {
-            l.chGain[c] = v;
-            rebuildStack();
-        });
+        addNumericField(label, "layer", key, l.chGain[c],
+                        [&l, c](double v) { l.chGain[c] = v; });
     };
 
     if (l.type == "filmGrain") {
@@ -1696,12 +1696,11 @@ void MainWindow::rebuildEditor() {
                 return l.params["tint"][i].get<double>();
             return tintDefault(i);
         };
-        auto setTint = [this, &l, tint](int i) {
-            return [this, &l, tint, i](double v) {
+        auto setTint = [&l, tint](int i) {
+            return [&l, tint, i](double v) {
                 json t = json::array({tint(0), tint(1), tint(2)});
                 t[i] = v;
                 l.params["tint"] = t;
-                rebuildStack();
             };
         };
         auto addTint = [&tint, &setTint, &addNumericField](const QString& label,
@@ -1756,7 +1755,7 @@ void MainWindow::rebuildEditor() {
         auto* bar = new BlendIfBar;
         bar->setValues({static_cast<float>(vals[0]), static_cast<float>(vals[1]),
                         static_cast<float>(vals[2]), static_cast<float>(vals[3])});
-        connect(bar, &BlendIfBar::valuesChanged, this, [this, bar, vals] {
+        connect(bar, &BlendIfBar::valuesCommitted, this, [this, bar, vals] {
             auto v = bar->values();
             for (int i = 0; i < 4; ++i) vals[i] = v[static_cast<size_t>(i)];
             rebuildStack();
@@ -1782,15 +1781,9 @@ void MainWindow::rebuildEditor() {
         l.type == "voronoiStipple";
     if (!replacementStyle) {
     addNumericField(QStringLiteral("Shadow grain"), "layer", "shadows", l.shadows,
-                    [this, &l](double v) {
-                        l.shadows = v;
-                        rebuildStack();
-                    });
-    addNumericField(QStringLiteral("Highlight grain"), "layer", "highlights", l.highlights,
-                    [this, &l](double v) {
-                        l.highlights = v;
-                        rebuildStack();
-                    });
+                    [&l](double v) { l.shadows = v; });
+    addNumericField(QStringLiteral("Highlight grain"), "layer", "highlights",
+                    l.highlights, [&l](double v) { l.highlights = v; });
     addChannelGain(QStringLiteral("Red grain"), "channelGain.r");
     addChannelGain(QStringLiteral("Green grain"), "channelGain.g");
     addChannelGain(QStringLiteral("Blue grain"), "channelGain.b");
@@ -1847,7 +1840,6 @@ void MainWindow::rebuildBaseEditor() {
             for (size_t i = 0; i + 1 < keys.size(); ++i)
                 j = &(*j)[keys[i]];
             (*j)[keys.back()] = v;
-            rebuildStack();
         };
     };
     // Descriptor-driven base row: shows the stored value (the descriptor
@@ -1862,7 +1854,10 @@ void MainWindow::rebuildBaseEditor() {
         auto* control = new NumericControl(*spec, get(key, spec->def));
         auto commit = setp(key);
         connect(control, &NumericControl::valueCommitted, this,
-                [commit](double v) { commit(v); });
+                [this, commit](double v) {
+                    commit(v);
+                    rebuildStack(); // the one rebuild for this committed edit
+                });
         f->addRow(label, control);
     };
 
@@ -1925,7 +1920,7 @@ void MainWindow::rebuildBaseEditor() {
                     levelsW_->setValues(c + 1, readLevels(lv[chKeys[c]]));
         }
     }
-    connect(levelsW_, &LevelsWidget::valuesChanged, this, [this] {
+    connect(levelsW_, &LevelsWidget::valuesCommitted, this, [this] {
         auto writeLevels = [](json& lv, const LevelsWidget::Values& v) {
             lv["inBlack"] = v.inBlack;
             lv["inWhite"] = v.inWhite;
@@ -1974,7 +1969,7 @@ void MainWindow::rebuildBaseEditor() {
             curveW_->setPoints(ch, pts);
         }
     }
-    connect(curveW_, &CurveWidget::pointsChanged, this, [this] {
+    connect(curveW_, &CurveWidget::pointsCommitted, this, [this] {
         static const char* curveKeys[5] = {"curve", "curveLuma", "curveRed",
                                            "curveGreen", "curveBlue"};
         for (int ch = 0; ch < 5; ++ch) {

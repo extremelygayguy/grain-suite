@@ -6,6 +6,8 @@
 #include <QWidget>
 #include <array>
 
+#include "core/gesture_commit.h"
+
 namespace grain {
 
 class BlendIfBar : public QWidget {
@@ -16,7 +18,11 @@ public:
     std::array<float, 4> values() const { return v_; }
 
 signals:
+    // Live: every pointer move during a drag (and each discrete edit).
     void valuesChanged();
+    // Once when an edit is complete and changed the ramp: drag release, or a
+    // double-click reset that changed something. Nothing on a no-op.
+    void valuesCommitted();
 
 protected:
     void paintEvent(QPaintEvent*) override;
@@ -31,6 +37,7 @@ private:
 
     std::array<float, 4> v_ = {0.0f, 0.0f, 1.0f, 1.0f};
     int drag_ = -1;
+    GestureCommit<std::array<float, 4>> gesture_;
 };
 
 } // namespace grain

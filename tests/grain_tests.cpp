@@ -17,6 +17,7 @@
 #include "core/blendif_order.h"
 #include "core/color.h"
 #include "core/curve.h"
+#include "core/gesture_commit.h"
 #include "core/levels_edit.h"
 #include "core/numeric_control.h"
 #include "core/param_json.h"
@@ -1500,6 +1501,100 @@ void testNumericControlMigration() {
     }
 }
 
+void testCommitOnlyRebuild() {
+    // --- the gesture rule: many live updates, at most ONE commit, none if
+    // the value ended where it began ---
+    {
+        GestureCommit<int> g;
+        CHECK(!g.end(5));                       // no gesture in progress
+        g.begin(0);
+        CHECK(g.active());
+        for (int v = 1; v <= 50; ++v) { (void)v; } // live updates commit nothing
+        CHECK(g.end(5));                        // one commit at the end
+        CHECK(!g.active() && !g.end(5));        // ...and only one
+        g.begin(3);
+        CHECK(!g.end(3));                       // press + release, no change
+        g.begin(3);
+        CHECK(!g.end(3));                       // dragged away and back: same value
+        g.begin(1);
+        g.cancel();
+        CHECK(!g.end(9));                       // a cancelled gesture never commits
+        GestureCommit<std::array<float, 4>> ramp;
+        ramp.begin({0.1f, 0.2f, 0.3f, 0.4f});
+        CHECK(ramp.end({0.1f, 0.2f, 0.3f, 0.35f}));
+        ramp.begin({0.1f, 0.2f, 0.3f, 0.4f});
+        CHECK(!ramp.end({0.1f, 0.2f, 0.3f, 0.4f}));
+        GestureCommit<LevelsValues> lv;
+        LevelsValues a;
+        lv.begin(a);
+        LevelsValues b = editLevel(a, LevelsField::OutBlack, 0.25);
+        CHECK(lv.end(b));
+        lv.begin(b);
+        CHECK(!lv.end(editLevel(b, LevelsField::OutBlack, 0.25))); // an edit that changes nothing
+    }
+
+    // --- source assertions: rebuilds happen on COMMIT only ---
+    const std::string src = readSourceFile("src/gui/main_window.cpp");
+    CHECK(!src.empty());
+    auto count = [](const std::string& s, const std::string& needle) {
+        int n = 0;
+        for (size_t p = 0; (p = s.find(needle, p)) != std::string::npos; p += needle.size()) ++n;
+        return n;
+    };
+    // No live signal is connected to a rebuild in Grain Studio.
+    CHECK(src.find("valueLive") == std::string::npos);
+    CHECK(src.find("&BlendIfBar::valuesChanged") == std::string::npos);
+    CHECK(src.find("&LevelsWidget::valuesChanged") == std::string::npos);
+    CHECK(src.find("&CurveWidget::pointsChanged") == std::string::npos);
+    // The drag-driven editors and every numeric control connect to their COMMIT signal.
+    CHECK(count(src, "&BlendIfBar::valuesCommitted") == 1);
+    CHECK(count(src, "&LevelsWidget::valuesCommitted") == 1);
+    CHECK(count(src, "&CurveWidget::pointsCommitted") == 1);
+    CHECK(count(src, "&NumericControl::valueCommitted") == 3); // addNumeric, addNumericField, addBase
+    // Each numeric commit handler performs exactly ONE rebuild.
+    for (size_t p = 0; (p = src.find("&NumericControl::valueCommitted", p)) != std::string::npos; p += 10) {
+        size_t open = src.rfind("connect(", p);
+        CHECK(open != std::string::npos);
+        std::string call = balancedCall(src, open + 7);
+        CHECK(count(call, "rebuildStack()") == 1);
+    }
+    // ...because the writer callbacks only WRITE: none of them rebuild.
+    {
+        size_t a = src.find("auto addNumericField ="), b = src.find("if (l.type == \"filmGrain\") {");
+        CHECK(a != std::string::npos && b != std::string::npos && a < b);
+        CHECK(count(src.substr(a, b - a), "rebuildStack()") == 1); // only addNumericField's own
+        size_t sa = src.find("auto setp ="), sb = src.find("auto addBase =");
+        CHECK(sa != std::string::npos && sb != std::string::npos && sa < sb);
+        CHECK(count(src.substr(sa, sb - sa), "rebuildStack()") == 0);
+        size_t ta = src.find("auto setTint ="), tb = src.find("auto addTint =");
+        CHECK(ta != std::string::npos && tb != std::string::npos && ta < tb);
+        CHECK(count(src.substr(ta, tb - ta), "rebuildStack()") == 0);
+    }
+    // The custom widgets emit their COMMIT signal only at the end of a
+    // gesture (release / discrete edit), never from the per-move handler.
+    auto moveBody = [&](const char* file, const char* from, const char* to) {
+        const std::string w = readSourceFile(file);
+        size_t a = w.find(from), b = w.find(to, a);
+        return (a == std::string::npos || b == std::string::npos) ? std::string() : w.substr(a, b - a);
+    };
+    std::string bm = moveBody("src/gui/blendif_bar.cpp", "void BlendIfBar::mouseMoveEvent", "void BlendIfBar::mouseReleaseEvent");
+    std::string lm = moveBody("src/gui/levels_widget.cpp", "void LevelsWidget::mouseMoveEvent", "void LevelsWidget::mouseReleaseEvent");
+    std::string cm = moveBody("src/gui/curve_widget.cpp", "void CurveWidget::mouseMoveEvent", "void CurveWidget::mouseReleaseEvent");
+    CHECK(!bm.empty() && !lm.empty() && !cm.empty());
+    CHECK(bm.find("Committed") == std::string::npos && bm.find("valuesChanged") != std::string::npos);
+    CHECK(lm.find("Committed") == std::string::npos && lm.find("valuesChanged") != std::string::npos);
+    CHECK(cm.find("Committed") == std::string::npos && cm.find("pointsChanged") != std::string::npos);
+    // Tile Studio keeps its live connections (its own preview relies on them).
+    const std::string tile = readSourceFile("src/tilegui/tile_window.cpp");
+    CHECK(tile.find("&LevelsWidget::valuesChanged") != std::string::npos);
+    CHECK(tile.find("&CurveWidget::pointsChanged") != std::string::npos);
+    // Model reconstruction is not triggered by anything but the paths above:
+    // GUI code constructs a stack from JSON in exactly these four places.
+    CHECK(count(src, "loadStackFromJson(") == 4);
+    // Histograms are computed on image open only, never per edit.
+    CHECK(count(src, "computeHistograms();") == 1);
+}
+
 void testBwMixer() {
     // Pure red at reds weight w -> gray = w exactly (PS decomposition).
     GrainStack stack = loadStackFromJson(R"({"grainLayers": [
@@ -2049,6 +2144,7 @@ int main() {
     testNumericEdit();
     testNumericController();
     testNumericControlMigration();
+    testCommitOnlyRebuild();
     testSaltPepper();
     testBlendIf();
     testChainedRouting();

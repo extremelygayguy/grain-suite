@@ -41,6 +41,7 @@ CurveWidget::CurveWidget(QWidget* parent) : QWidget(parent) {
     for (const char* n : {"RGB", "Luma", "Red", "Green", "Blue"})
         tabs_->addTab(QString::fromUtf8(n));
     connect(tabs_, &QTabBar::currentChanged, this, [this](int i) {
+        gesture_.cancel();
         channel_ = i;
         dragIdx_ = -1;
         update();
@@ -198,6 +199,7 @@ int CurveWidget::hitPoint(const QPointF& pos) const {
 void CurveWidget::mousePressEvent(QMouseEvent* e) {
     if (!curveRect().adjusted(-10, -10, 10, 10).contains(e->position().toPoint()))
         return;
+    gesture_.begin(pts_[channel_]); // snapshot BEFORE any insert/select edit
     dragIdx_ = hitPoint(e->position());
     if (dragIdx_ < 0) {
         // Add a point at the click position, keeping x order. A click at
@@ -245,7 +247,11 @@ void CurveWidget::mouseMoveEvent(QMouseEvent* e) {
     emit pointsChanged();
 }
 
-void CurveWidget::mouseReleaseEvent(QMouseEvent*) { dragIdx_ = -1; }
+void CurveWidget::mouseReleaseEvent(QMouseEvent*) {
+    const bool commit = gesture_.end(pts_[channel_]);
+    dragIdx_ = -1;
+    if (commit) emit pointsCommitted();
+}
 
 void CurveWidget::mouseDoubleClickEvent(QMouseEvent* e) {
     int idx = hitPoint(e->position());
@@ -253,8 +259,10 @@ void CurveWidget::mouseDoubleClickEvent(QMouseEvent* e) {
     if (idx > 0 && idx < static_cast<int>(pts.size()) - 1) {
         pts.erase(pts.begin() + idx);
         dragIdx_ = -1;
+        gesture_.cancel();
         update();
         emit pointsChanged();
+        emit pointsCommitted();
     }
 }
 

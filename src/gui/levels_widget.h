@@ -6,6 +6,7 @@
 #include <array>
 #include <vector>
 
+#include "core/gesture_commit.h"
 #include "core/levels_edit.h"
 
 class QTabBar;
@@ -32,7 +33,11 @@ public:
     void setMonochrome();
 
 signals:
+    // Live: every pointer move during a drag (and each spin edit).
     void valuesChanged();
+    // Once when an edit is complete and changed a value: drag release, or a
+    // spin edit that changed something. Nothing on a no-op (e.g. at a bound).
+    void valuesCommitted();
 
 protected:
     void paintEvent(QPaintEvent*) override;
@@ -58,6 +63,7 @@ private:
     Values vals_[4];
     int channel_ = 0;
     Handle drag_ = Handle::None;
+    GestureCommit<Values> gesture_;
     bool syncing_ = false;
 };
 

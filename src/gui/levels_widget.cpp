@@ -51,6 +51,7 @@ LevelsWidget::LevelsWidget(QWidget* parent) : QWidget(parent) {
     for (const char* n : {"RGB", "Red", "Green", "Blue"})
         tabs_->addTab(QString::fromUtf8(n));
     connect(tabs_, &QTabBar::currentChanged, this, [this](int i) {
+        gesture_.cancel();
         channel_ = i;
         syncSpins();
         update();
@@ -159,10 +160,12 @@ void LevelsWidget::spinEdited(LevelsField field, double proposed) {
     // Only the edited component (plus its paired-bound correction) changes;
     // the other fields keep their full-precision values instead of being
     // re-read from 8-bit-rounded spin displays.
+    const Values before = vals_[channel_];
     vals_[channel_] = editLevel(vals_[channel_], field, proposed);
     syncSpins(); // show a clamped value (e.g. black 255 -> 250) as applied
     update();
     emit valuesChanged();
+    if (!(vals_[channel_] == before)) emit valuesCommitted();
 }
 
 void LevelsWidget::paintEvent(QPaintEvent*) {
@@ -250,6 +253,10 @@ LevelsWidget::Handle LevelsWidget::hitTest(const QPointF& pt) const {
 
 void LevelsWidget::mousePressEvent(QMouseEvent* e) {
     drag_ = hitTest(e->position());
+    if (drag_ != Handle::None)
+        gesture_.begin(vals_[channel_]);
+    else
+        gesture_.cancel();
 }
 
 void LevelsWidget::mouseMoveEvent(QMouseEvent* e) {
@@ -287,6 +294,10 @@ void LevelsWidget::mouseMoveEvent(QMouseEvent* e) {
     emit valuesChanged();
 }
 
-void LevelsWidget::mouseReleaseEvent(QMouseEvent*) { drag_ = Handle::None; }
+void LevelsWidget::mouseReleaseEvent(QMouseEvent*) {
+    const bool commit = gesture_.end(vals_[channel_]);
+    drag_ = Handle::None;
+    if (commit) emit valuesCommitted();
+}
 
 } // namespace grain
