@@ -22,6 +22,7 @@
 #include "core/parameter_spec.h"
 #include "core/pipeline.h"
 #include "core/rng.h"
+#include "core/seed_util.h"
 #include "core/stack.h"
 #include "grain/adjust_layers.h"
 #include "grain/blur_layer.h"
@@ -788,6 +789,46 @@ void testBlurPrecision() {
     CHECK(std::abs(r19 - 0.9f * (spike / 5.0f)) < 1e-4f);
     CHECK(r10 < r11 && r11 < r15 && r15 < r19 && r19 < r20); // monotonic
     CHECK(std::abs(r11 - r19) > 1e-3f); // not both truncated to the same L=2
+}
+
+void testSeedExact() {
+    // Seeds round-trip exactly through the editor text helpers AND through
+    // JSON dump/parse + the engine's unsigned accessor (no double/int hop).
+    const uint64_t seeds[] = {0ull, 2147483648ull, 9007199254740993ull,
+                              18446744073709551615ull};
+    for (uint64_t s : seeds) {
+        auto parsed = parseSeedText(seedToText(s));
+        CHECK(parsed.has_value() && *parsed == s);
+        nlohmann::json params;
+        params["seed"] = s;
+        auto reparsed = nlohmann::json::parse(params.dump());
+        CHECK(paramsSeed(reparsed) == s);
+        // The engine reads it through the same function.
+        std::string preset = std::string(R"({"grainLayers":[{"type":"filmGrain",)") +
+                             R"("parameters":{"seed":)" + seedToText(s) + "}}]}";
+        CHECK(loadStackFromJson(preset).layers.size() >= 1);
+    }
+    CHECK(paramsSeed(nlohmann::json::object()) == 1ull); // default preserved
+    // Invalid text is rejected (caller keeps the old seed).
+    for (const char* bad : {"18446744073709551616", "-1", "1.5", "nan", "inf",
+                            "", "  ", "12x", "+5", "1e3", "0x10"})
+        CHECK(!parseSeedText(bad).has_value());
+    CHECK(parseSeedText(" 42 ").value() == 42ull); // surrounding spaces only
+    // Saturating steps: +/-1 and +/-10, clamped at both ends.
+    CHECK(stepSeed(5, 1) == 6 && stepSeed(5, 10) == 15 && stepSeed(5, -1) == 4);
+    CHECK(stepSeed(3, -10) == 0 && stepSeed(0, -1) == 0);
+    CHECK(stepSeed(18446744073709551615ull, 1) == 18446744073709551615ull);
+    CHECK(stepSeed(18446744073709551610ull, 10) == 18446744073709551615ull);
+    CHECK(stepSeed(9007199254740993ull, 1) == 9007199254740994ull); // > 2^53 exact
+    // Capability: seeded models offer a seed; highPass and deterministic
+    // layers do not.
+    for (const char* t : {"filmGrain", "stochastic", "spectral", "crystal",
+                          "pointillist", "inkStipple", "voronoiStipple",
+                          "saltPepper"})
+        CHECK(layerTypeUsesSeed(t));
+    for (const char* t : {"highPass", "halation", "blur", "blackWhite",
+                          "invert", "hueSat", "gradientMap"})
+        CHECK(!layerTypeUsesSeed(t));
 }
 
 void testParameterSpecTable() {
@@ -1881,6 +1922,7 @@ int main() {
     testPointillistPrimaries();
     testBlurLayer();
     testBlurPrecision();
+    testSeedExact();
     testParameterSpecTable();
     testNumericEdit();
     testNumericController();

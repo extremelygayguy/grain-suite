@@ -1,5 +1,7 @@
 #include "core/stack.h"
 
+#include "core/seed_util.h"
+
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -34,7 +36,7 @@ float pct(const json& v) {
 }
 
 uint64_t seedFromJson(const json& params) {
-    return params.value("seed", 1ull);
+    return paramsSeed(params);
 }
 
 std::shared_ptr<const GrainModel> makeFilmGrain(const json& params) {

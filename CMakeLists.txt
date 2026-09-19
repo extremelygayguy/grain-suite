@@ -138,6 +138,8 @@ if(Qt6_FOUND)
     src/gui/flow_diagram.h
     src/gui/blendif_bar.cpp
     src/gui/blendif_bar.h
+    src/gui/seed_edit.cpp
+    src/gui/seed_edit.h
     src/gui/numeric_control.cpp
     src/gui/numeric_control.h
     src/gui/image_document.cpp

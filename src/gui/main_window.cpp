@@ -3,7 +3,9 @@
 #include "gui/blendif_bar.h"
 #include "grain/blur_layer.h"
 #include "core/param_json.h"
+#include "core/seed_util.h"
 #include "gui/numeric_control.h"
+#include "gui/seed_edit.h"
 
 #include <QApplication>
 #include <QCheckBox>
@@ -938,7 +940,8 @@ void MainWindow::savePreset() {
 void MainWindow::addLayer(const std::string& type) {
     UiLayer l;
     l.type = type;
-    l.params["seed"] = QRandomGenerator::global()->bounded(1, 1000000);
+    if (layerTypeUsesSeed(type))
+        l.params["seed"] = QRandomGenerator::global()->bounded(1, 1000000);
     if (isTapType(type)) l.input = "composite";
     if (type == "highPass") {
         l.params["radius"] = 8;
@@ -1793,23 +1796,15 @@ void MainWindow::rebuildEditor() {
     addChannelGain(QStringLiteral("Blue grain"), "channelGain.b");
     }
 
-    auto* seedHost = new QWidget;
-    auto* seedLay = new QHBoxLayout(seedHost);
-    seedLay->setContentsMargins(0, 0, 0, 0);
-    auto* seedSpin = new QSpinBox;
-    seedSpin->setRange(0, 2147483647);
-    seedSpin->setValue(static_cast<int>(pval(l.params, "seed", 1)));
-    connect(seedSpin, &QSpinBox::valueChanged, this, [this, &l](int v) {
-        l.params["seed"] = v;
-        rebuildStack();
-    });
-    auto* dice = new QPushButton(QStringLiteral("Randomize"));
-    connect(dice, &QPushButton::clicked, seedSpin, [seedSpin] {
-        seedSpin->setValue(QRandomGenerator::global()->bounded(1, 2147483647));
-    });
-    seedLay->addWidget(seedSpin, 1);
-    seedLay->addWidget(dice);
-    form->addRow(QStringLiteral("Seed"), seedHost);
+    // Only models that actually consume a seed get one (highPass and the
+    // deterministic layers do not). The editor reads and writes the full
+    // uint64 exactly — no double/int narrowing.
+    if (layerTypeUsesSeed(l.type))
+        form->addRow(QStringLiteral("Seed"),
+                     seedEditRow(paramsSeed(l.params), [this, &l](uint64_t v) {
+                         l.params["seed"] = v;
+                         rebuildStack();
+                     }));
 
     editorLayout_->addWidget(box);
     editorLayout_->addStretch(1);
