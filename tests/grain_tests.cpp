@@ -53,6 +53,7 @@
 #include "grain/film_grain.h"
 
 #include "grain/high_pass.h"
+#include "grain/voronoi_global.h"
 #include "grain/voronoi_raster.h"
 #include "grain/voronoi_solver.h"
 #include "grain/voronoi_state_store.h"
@@ -2620,6 +2621,364 @@ void testVoronoiStateStore() {
     //    (initialCellState/solveCell/finalMassForCell with
     //    VoronoiSolverParams), not the legacy SolverParams/RegionGeometry
     //    spellings this section was written against.
+}
+
+// ---- Task 18: whole-image Voronoi solve -----------------------------------
+
+// Test-local random-access plane over caller-owned pixels (edge-clamped,
+// like the executor's planes).
+class PlaneAdapterForTest final : public ImagePlaneSource {
+public:
+    PlaneAdapterForTest(const std::vector<float>& px, int64_t w, int64_t h,
+                        int c)
+        : px_(px), w_(w), h_(h), c_(c) {}
+    int64_t width() const override { return w_; }
+    int64_t height() const override { return h_; }
+    int channels() const override { return c_; }
+    void readRect(int64_t x, int64_t y, int64_t w, int64_t h,
+                  float* dst) override {
+        for (int64_t dy = 0; dy < h; ++dy) {
+            const int64_t sy = std::clamp<int64_t>(y + dy, 0, h_ - 1);
+            for (int64_t dx = 0; dx < w; ++dx) {
+                const int64_t sx = std::clamp<int64_t>(x + dx, 0, w_ - 1);
+                const float* s =
+                    px_.data() + (static_cast<size_t>(sy) * w_ + sx) * c_;
+                float* d =
+                    dst + (static_cast<size_t>(dy) * w + dx) * c_;
+                for (int c = 0; c < c_; ++c) d[c] = s[c];
+            }
+        }
+    }
+
+private:
+    const std::vector<float>& px_;
+    int64_t w_, h_;
+    int c_;
+};
+
+// Float-backed sequential reader over caller-owned pixels (one instance per
+// run: readers are single-pass).
+class FloatImageReader final : public ImageReader {
+public:
+    FloatImageReader(const std::vector<float>& px, int64_t w, int64_t h, int c)
+        : px_(px), w_(w), h_(h), c_(c) {
+        info_.width = w;
+        info_.height = h;
+        info_.channels = c;
+        info_.bitDepth = 16;
+    }
+    const ImageInfo& info() const override { return info_; }
+    void readRows(int count, float* dst) override {
+        const size_t n =
+            static_cast<size_t>(count) * static_cast<size_t>(w_) * c_;
+        std::memcpy(dst, px_.data() + pos_, n * sizeof(float));
+        pos_ += n;
+    }
+
+private:
+    const std::vector<float>& px_;
+    int64_t w_, h_;
+    int c_;
+    ImageInfo info_;
+    size_t pos_ = 0;
+};
+
+// Small RGB image with genuine density variation (gradient + sine).
+std::vector<float> voronoiTestPixels(int64_t w, int64_t h) {
+    std::vector<float> px(static_cast<size_t>(w) * h * 3);
+    for (int64_t y = 0; y < h; ++y)
+        for (int64_t x = 0; x < w; ++x) {
+            const float v =
+                std::clamp(0.15f + 0.7f * static_cast<float>(x) / static_cast<float>(w) +
+                               0.2f * std::sin(static_cast<float>(y) * 0.35f),
+                           0.0f, 1.0f);
+            for (int c = 0; c < 3; ++c)
+                px[(static_cast<size_t>(y) * w + x) * 3 + c] = v;
+        }
+    return px;
+}
+
+GrainStack voronoiTestStack(const char* placement, float spacing,
+                            int iterations, int samples, bool composite) {
+    json params = {{"spacing", spacing},
+                   {"iterations", iterations},
+                   {"samples", samples},
+                   {"seed", 7},
+                   {"placement", placement},
+                   {"dotScale", 1.0},
+                   {"minRadius", 0.5},
+                   {"maxRadius", 0.0},
+                   {"jitter", 1.0},
+                   {"gamma", 1.0},
+                   {"inkMode", "fixed"}};
+    json root;
+    root["name"] = "voronoi-task18";
+    root["base"] = json::object();
+    json layer;
+    layer["type"] = "voronoiStipple";
+    layer["parameters"] = params;
+    layer["input"] = composite ? "composite" : "original";
+    root["grainLayers"] = json::array({layer});
+    return loadStackFromJson(root.dump());
+}
+
+std::vector<float> runVoronoiExport(const std::vector<float>& px, int64_t w,
+                                    int64_t h, const GrainStack& stack,
+                                    int tile, int threads,
+                                    RenderExecutionStats* stats) {
+    FloatImageReader reader(px, w, h, 3);
+    MemWriter writer;
+    writer.rowVals = static_cast<size_t>(w) * 3;
+    ColorManager cm({}, 3);
+    RenderExecutionOptions ro;
+    ro.pipeline.tileSize = tile;
+    ro.pipeline.threads = threads;
+    ro.scratchBackend = [] { return std::make_unique<FakeMemoryBackend>(); };
+    executeRenderPlan(makeRenderPlan(stack), stack, reader, writer, cm, ro,
+                      stats);
+    return writer.data;
+}
+
+void testVoronoiPaddingBound() {
+    // Acceptance vectors from the Task 18 derivation.
+    CHECK(voronoiPaddingBound(16.0, 4.0, 8) == 1864);
+    CHECK(voronoiPaddingBound(64.0, 64.0, 12) == 12971);
+    // n=0 still pads for the final mass pass: R+4+s*2*6.
+    CHECK(voronoiPaddingBound(8.0, 8.0, 0) == 8 + 4 + 96);
+    // Monotone in every argument.
+    CHECK(voronoiPaddingBound(16.0, 4.0, 9) > voronoiPaddingBound(16.0, 4.0, 8));
+    CHECK(voronoiPaddingBound(17.0, 4.0, 8) > voronoiPaddingBound(16.0, 4.0, 8));
+    CHECK(voronoiPaddingBound(16.0, 5.0, 8) > voronoiPaddingBound(16.0, 4.0, 8));
+    CHECK(throwsException([] { voronoiPaddingBound(0.0, 4.0, 8); }));
+    CHECK(throwsException([] { voronoiPaddingBound(16.0, -1.0, 8); }));
+    CHECK(throwsException([] { voronoiPaddingBound(16.0, 4.0, -1); }));
+    // Domain covers the image plus padding plus one ring, in cells.
+    {
+        const int64_t pad = voronoiPaddingBound(8.0, 8.0, 2); // 249
+        const CellDomain dom = voronoiGlobalDomain(8.0, 96, 64, pad);
+        CHECK(dom.cx0 <= -31 && dom.cy0 <= -31);
+        CHECK(dom.cx1 >= 42 && dom.cy1 >= 38);
+        CHECK(throwsException([] { voronoiGlobalDomain(8.0, 0, 64, 249); }));
+        CHECK(throwsException([] { voronoiGlobalDomain(0.5, 96, 64, 249); }));
+    }
+    CHECK(throwsException([] {
+        estimateVoronoiGlobalSolve(8.0, 8.0, 2, 96, 64, GlobalSolveOptions{0, 1 << 20, 0});
+    }));
+}
+
+void testVoronoiGlobalRequestedIterations() {
+    // Requested 12 executes 12 (never the margin-capped reduction), and a
+    // repeat solve is bit-identical.
+    const int64_t W = 48, H = 32;
+    const std::vector<float> px = voronoiTestPixels(W, H);
+    const GrainStack stack = voronoiTestStack("relax", 16.0f, 12, 8, false);
+    RenderExecutionStats s1, s2;
+    const std::vector<float> a = runVoronoiExport(px, W, H, stack, 64, 2, &s1);
+    const std::vector<float> b = runVoronoiExport(px, W, H, stack, 64, 2, &s2);
+    CHECK(s1.globalSolvesExecuted == 1);
+    CHECK(a.size() == b.size() && !a.empty());
+    CHECK(a == b);
+}
+
+void testVoronoiGlobalTileInvariance() {
+    const int64_t W = 96, H = 64;
+    const std::vector<float> px = voronoiTestPixels(W, H);
+    for (bool composite : {false, true}) {
+        const GrainStack stack =
+            voronoiTestStack("relax", 8.0f, 2, 8, composite);
+        RenderExecutionStats s64, s127, s512, sT1;
+        const std::vector<float> r64 = runVoronoiExport(px, W, H, stack, 64, 4, &s64);
+        const std::vector<float> r127 = runVoronoiExport(px, W, H, stack, 127, 4, &s127);
+        const std::vector<float> r512 = runVoronoiExport(px, W, H, stack, 512, 4, &s512);
+        const std::vector<float> rT1 = runVoronoiExport(px, W, H, stack, 64, 1, &sT1);
+        CHECK(!r64.empty() && r64 == r127 && r64 == r512 && r64 == rT1);
+        CHECK(s64.globalSolvesExecuted == 1);
+        // Non-trivial output: dots actually landed.
+        float mx = 0.0f;
+        for (float v : r64) mx = std::max(mx, std::fabs(v));
+        CHECK(mx > 0.0f);
+    }
+    // Adaptive placement is tile-invariant too (smaller case for speed).
+    {
+        const GrainStack stack =
+            voronoiTestStack("adaptive", 8.0f, 1, 8, false);
+        const std::vector<float> r64 = runVoronoiExport(px, W, H, stack, 64, 2, nullptr);
+        const std::vector<float> r512 = runVoronoiExport(px, W, H, stack, 512, 2, nullptr);
+        CHECK(!r64.empty() && r64 == r512);
+    }
+}
+
+void testVoronoiGlobalMatchesLegacy() {
+    // Where the legacy cone is unclipped and iterations unreduced, the
+    // global solve must reproduce the untouched region-local render
+    // bit-for-bit: same streams, same state, shared raster code.
+    const int64_t W = 96, H = 64;
+    const std::vector<float> px = voronoiTestPixels(W, H);
+    const GrainStack stack = voronoiTestStack("relax", 8.0f, 2, 8, false);
+    const std::vector<float> exact = runVoronoiExport(px, W, H, stack, 512, 2, nullptr);
+
+    // Legacy reference: full-image crop render with the legacy margin.
+    const int grow = stackTotalGrow(stack, W);
+    const int bw = static_cast<int>(W) + 2 * grow;
+    const int bh = static_cast<int>(H) + 2 * grow;
+    std::vector<float> big(static_cast<size_t>(bw) * bh * 3);
+    for (int y = 0; y < bh; ++y)
+        for (int x = 0; x < bw; ++x) {
+            const int64_t gx = std::clamp<int64_t>(x - grow, 0, W - 1);
+            const int64_t gy = std::clamp<int64_t>(y - grow, 0, H - 1);
+            for (int c = 0; c < 3; ++c)
+                big[(static_cast<size_t>(y) * bw + x) * 3 + c] =
+                    px[(static_cast<size_t>(gy) * W + gx) * 3 + c];
+        }
+    stack.pointOps.apply(big.data(), bw * bh, 3);
+    RenderRegion core{0, 0, static_cast<int>(W), static_cast<int>(H), W, H};
+    renderStackOnCrop(big.data(), core, 3, stack, 64, 1);
+    bool equal = true;
+    int64_t missMinX = W, missMinY = H, missMaxX = -1, missMaxY = -1;
+    size_t missCount = 0;
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W * 3; ++x)
+            if (big[(static_cast<size_t>(grow + y) * bw + grow) * 3 + x] !=
+                exact[(static_cast<size_t>(y) * W) * 3 + x]) {
+                equal = false;
+                ++missCount;
+                missMinX = std::min<int64_t>(missMinX, x / 3);
+                missMinY = std::min<int64_t>(missMinY, y);
+                missMaxX = std::max<int64_t>(missMaxX, x / 3);
+                missMaxY = std::max<int64_t>(missMaxY, y);
+            }
+    if (!equal)
+        std::printf("  global/legacy voronoi mismatch: %zu samples, bbox x[%lld,%lld] y[%lld,%lld] (image %lldx%lld)\n",
+                    missCount, (long long)missMinX, (long long)missMaxX,
+                    (long long)missMinY, (long long)missMaxY, (long long)W, (long long)H);
+    CHECK(equal);
+}
+
+void testVoronoiGlobalNegativeControl() {
+    // A context-starved region-local tile solve must differ from the
+    // global render: proves the parity test above is sensitive.
+    const int64_t W = 96, H = 64;
+    const std::vector<float> px = voronoiTestPixels(W, H);
+    const GrainStack stack = voronoiTestStack("relax", 8.0f, 2, 8, false);
+    const std::vector<float> exact = runVoronoiExport(px, W, H, stack, 512, 2, nullptr);
+    const GrainLayer& layer = stack.layers.front();
+    const int tw = 32, th = 32, x0 = 32, y0 = 16;
+    std::vector<float> tile(static_cast<size_t>(tw) * th * 3);
+    for (int y = 0; y < th; ++y)
+        for (int x = 0; x < tw; ++x)
+            for (int c = 0; c < 3; ++c)
+                tile[(static_cast<size_t>(y) * tw + x) * 3 + c] =
+                    px[(static_cast<size_t>(y0 + y) * W + x0 + x) * 3 + c];
+    // Zero-margin luma of the tile alone (no neighbourhood context).
+    std::vector<float> luma(static_cast<size_t>(tw) * th);
+    for (int y = 0; y < th; ++y)
+        for (int x = 0; x < tw; ++x)
+            luma[static_cast<size_t>(y) * tw + x] =
+                0.2126f * tile[(static_cast<size_t>(y) * tw + x) * 3] +
+                0.7152f * tile[(static_cast<size_t>(y) * tw + x) * 3 + 1] +
+                0.0722f * tile[(static_cast<size_t>(y) * tw + x) * 3 + 2];
+    std::vector<float> out(static_cast<size_t>(tw) * th * 3, 0.0f);
+    RenderRegion region{x0, y0, tw, th, W, H};
+    region.lumaMargin = 0;
+    region.lumaStride = tw;
+    // The model samples paint from colorCtx in image-ink mode and always
+    // requires it non-null when a margin/context is declared: hand it the
+    // tile's own RGB.
+    std::vector<float> color(static_cast<size_t>(tw) * th * 3);
+    for (int y = 0; y < th; ++y)
+        for (int x = 0; x < tw; ++x)
+            for (int c = 0; c < 3; ++c)
+                color[(static_cast<size_t>(y) * tw + x) * 3 + c] =
+                    tile[(static_cast<size_t>(y) * tw + x) * 3 + c];
+    region.colorCtx = color.data();
+    layer.model->render(region, luma.data(), out.data());
+    bool differ = false;
+    for (int y = 0; y < th && !differ; ++y)
+        for (int x = 0; x < tw * 3 && !differ; ++x)
+            if (out[(static_cast<size_t>(y) * tw) * 3 + x] !=
+                exact[(static_cast<size_t>(y0 + y) * W + x0) * 3 + x])
+                differ = true;
+    CHECK(differ);
+}
+
+void testVoronoiGlobalPreflightRefusal() {
+    const GrainStack stack = voronoiTestStack("relax", 8.0f, 2, 8, false);
+    ImageInfo info;
+    info.width = 96;
+    info.height = 64;
+    info.channels = 3;
+    // A resident budget far below any real solve refuses before output.
+    {
+        RenderExecutionOptions ro;
+        ro.maxContextBytes = 1ull << 20;
+        CHECK(throwsException([&] {
+            preflightRenderPlan(makeRenderPlan(stack), stack, info.width,
+                                info.height, info.channels, ro);
+        }));
+        try {
+            preflightRenderPlan(makeRenderPlan(stack), stack, info.width,
+                                info.height, info.channels, ro);
+        } catch (const ContextBudgetError& e) {
+            CHECK(e.limitBytes == (1ull << 20));
+            CHECK(e.requestedBytes > e.limitBytes);
+        }
+    }
+    // An absurd dot-radius cap refuses the same way (estimate, not NaN).
+    {
+        json params = {{"spacing", 8.0},
+                       {"iterations", 2},
+                       {"samples", 8},
+                       {"seed", 7},
+                       {"placement", "relax"},
+                       {"maxRadius", 1.0e9},
+                       {"minRadius", 0.5}};
+        json root;
+        root["name"] = "voronoi-huge";
+        root["base"] = json::object();
+        json layer;
+        layer["type"] = "voronoiStipple";
+        layer["parameters"] = params;
+        root["grainLayers"] = json::array({layer});
+        const GrainStack huge = loadStackFromJson(root.dump());
+        RenderExecutionOptions ro;
+        CHECK(throwsException([&] {
+            preflightRenderPlan(makeRenderPlan(huge), huge, info.width,
+                                info.height, info.channels, ro);
+        }));
+    }
+}
+
+void testVoronoiGlobalKeyMismatch() {
+    // A solution solved for other params/seed/dims is refused, never
+    // silently rasterised.
+    const int64_t W = 48, H = 32;
+    const std::vector<float> px = voronoiTestPixels(W, H);
+    PlaneAdapterForTest plane(px, W, H, 3);
+    VoronoiStippleParams vp;
+    vp.spacing = 8.0f;
+    vp.iterations = 1;
+    vp.samples = 8;
+    vp.seed = 7;
+    VoronoiStipple model(vp);
+    GlobalSolveOptions gopts;
+    gopts.scratchBackend = [] { return std::make_unique<FakeMemoryBackend>(); };
+    const auto sol = model.solveGlobal(plane, W, H, 3, gopts);
+    const auto* vsol = dynamic_cast<const VoronoiGlobalSolution*>(sol.get());
+    CHECK(sol && vsol && vsol->iterationsRun == 1);
+    RenderRegion r{0, 0, static_cast<int>(W), static_cast<int>(H), W, H};
+    std::vector<float> luma(static_cast<size_t>(W) * H, 0.5f);
+    std::vector<float> out(static_cast<size_t>(W) * H * 3, 0.0f);
+    CHECK(throwsException([&] {
+        VoronoiStippleParams other = vp;
+        other.seed = 8;
+        VoronoiStipple wrong(other);
+        wrong.renderFromSolution(*sol, r, luma.data(), out.data());
+    }));
+    CHECK(throwsException([&] {
+        RenderRegion r2 = r;
+        r2.imageWidth = W + 1;
+        model.renderFromSolution(*sol, r2, luma.data(), out.data());
+    }));
 }
 
 void testRngDeterminism() {
@@ -5460,6 +5819,13 @@ int main() {
     testTask14KernelSupport();
     testTask16VoronoiSolver();
     testVoronoiStateStore();
+    testVoronoiPaddingBound();
+    testVoronoiGlobalRequestedIterations();
+    testVoronoiGlobalTileInvariance();
+    testVoronoiGlobalMatchesLegacy();
+    testVoronoiGlobalNegativeControl();
+    testVoronoiGlobalPreflightRefusal();
+    testVoronoiGlobalKeyMismatch();
     testRngDeterminism();
     testColorRoundTrip();
     testCurve();

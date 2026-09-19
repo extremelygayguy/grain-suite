@@ -525,6 +525,27 @@ struct ContextPlanes {
     std::vector<float> luma, color;
 };
 
+// Random-access adapter so whole-image solves can read a PlaneSource
+// through the public ImagePlaneSource interface (edge-clamping included
+// in the plane itself).
+class PlaneAdapter final : public ImagePlaneSource {
+public:
+    PlaneAdapter(PlaneSource* p, int64_t w, int64_t h, int c)
+        : p_(p), w_(w), h_(h), c_(c) {}
+    int64_t width() const override { return w_; }
+    int64_t height() const override { return h_; }
+    int channels() const override { return c_; }
+    void readRect(int64_t x, int64_t y, int64_t w, int64_t h,
+                  float* dst) override {
+        p_->readRect(Rect64{x, y, w, h}, dst);
+    }
+
+private:
+    PlaneSource* p_;
+    int64_t w_, h_;
+    int c_;
+};
+
 void buildContextPlanes(ContextPlanes& cp, int m, bool wantColor, int64_t y0,
                         int bh, int64_t W, int C) {
     const size_t ps = static_cast<size_t>(W) + 2 * static_cast<size_t>(m);
@@ -584,6 +605,17 @@ RenderPreflight preflightRenderPlan(const RenderPlan& plan, const GrainStack& st
             pre.lastSourcePass = std::max<size_t>(pre.lastSourcePass, st.pass);
         }
 
+    // Whole-image solves (Task 18): a pass-0 global stage is solved before
+    // any band from the fully decoded post-base image, so the original
+    // must be materialised even when no later pass reads it. (Source
+    // context in later passes is already covered above; composite context
+    // in later passes reads the complete pass-input store.)
+    for (const RenderPlanStage& st : plan.stages) {
+        if (st.kind != PlanStageKind::Model || st.pass != 0) continue;
+        const GrainLayer& l = stack.layers[st.layerIndex];
+        if (l.model && l.model->needsGlobalSolve()) pre.needsSourceStore = true;
+    }
+
     const int hw = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
     const int desiredWorkers = opt.threads > 0 ? opt.threads : hw;
 
@@ -633,6 +665,27 @@ RenderPreflight preflightRenderPlan(const RenderPlan& plan, const GrainStack& st
     }
     pre.scratchDiskBytes = estimateScratchDiskBytes(width, height, channels, nPasses,
                                                     pre.needsSourceStore, pre.lastSourcePass);
+    // Whole-image solve budgets: estimated per global stage and refused
+    // here — before any pixel is read or written — when the bounded cost
+    // exceeds the execution budget. Margins are never reduced to fit.
+    uint64_t solveScratch = 0;
+    for (const RenderPlanStage& st : plan.stages) {
+        if (st.kind != PlanStageKind::Model) continue;
+        const GrainLayer& l = stack.layers[st.layerIndex];
+        if (!l.model || !l.model->needsGlobalSolve()) continue;
+        const GlobalSolveEstimate ge =
+            l.model->estimateGlobalSolve(width, height, ro.globalSolve);
+        solveScratch = std::max(solveScratch, ge.scratchBytes);
+        if (ge.residentBytes > ro.maxContextBytes)
+            throw ContextBudgetError(
+                "global solve for layer " + std::to_string(st.layerIndex) +
+                    " (" + l.type + ") needs " +
+                    std::to_string(ge.residentBytes) +
+                    " resident bytes, over the execution budget",
+                ge.residentBytes, ro.maxContextBytes,
+                l.model->lumaMarginFor(width));
+    }
+    pre.scratchDiskBytes = std::max(pre.scratchDiskBytes, solveScratch);
     return pre;
 }
 
@@ -722,6 +775,58 @@ void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
                 srcStore = std::make_unique<StorePlane>(*sourceStore);
                 srcPlane = srcStore.get();
             }
+        }
+
+        // Whole-image solves run once per pass, before any band, over the
+        // complete context image. In pass 0 the stream is drained into the
+        // materialised mirror in band-sized chunks (bounded peak), the
+        // window is released, and bands then read from the mirror —
+        // identical pixels, no transient full-frame buffer. Later passes
+        // read the already-complete pass-input store. Preflight forces the
+        // mirror whenever a pass-0 global stage exists.
+        GlobalSolveOptions gopts = ro.globalSolve;
+        gopts.scratchBackend = ro.scratchBackend;
+        if (gopts.threads == 0) gopts.threads = opt.threads;
+        std::vector<std::shared_ptr<GlobalSolution>> globalSols(stageCount);
+        bool passHasGlobal = false;
+        for (uint32_t k = 0; k < stageCount; ++k) {
+            const RenderPlanStage& gst = plan.stages[firstStage + k];
+            if (gst.kind != PlanStageKind::Model) continue;
+            if (stack.layers[gst.layerIndex].model->needsGlobalSolve()) {
+                passHasGlobal = true;
+                break;
+            }
+        }
+        std::unique_ptr<StorePlane> passStore;
+        if (passHasGlobal && pass == 0) {
+            if (!sourceStore)
+                throw std::logic_error(
+                    "executeRenderPlan: pass-0 global solve without a "
+                    "materialised source");
+            for (int64_t y = 0; y < H;) {
+                const int64_t yn = std::min<int64_t>(y + tile, H);
+                stream.extendTo(yn);
+                stream.discardBefore(yn);
+                y = yn;
+            }
+            passStore = std::make_unique<StorePlane>(*sourceStore);
+            inPlane = passStore.get();
+            srcPlane = passStore.get();
+        }
+        for (uint32_t k = 0; k < stageCount; ++k) {
+            const RenderPlanStage& gst = plan.stages[firstStage + k];
+            if (gst.kind != PlanStageKind::Model) continue;
+            const GrainLayer& glayer = stack.layers[gst.layerIndex];
+            if (!glayer.model->needsGlobalSolve()) continue;
+            PlaneSource* gplane =
+                (gst.modelContextId == plan.sourceId) ? srcPlane : inPlane;
+            PlaneAdapter adapter(gplane, W, H, C);
+            globalSols[k] =
+                glayer.model->solveGlobal(adapter, W, H, C, gopts);
+            if (!globalSols[k])
+                throw std::logic_error(
+                    "executeRenderPlan: global solve returned nothing");
+            ++S.globalSolvesExecuted;
         }
         std::unique_ptr<RasterStore> outStore;
         if (!last) outStore = newStore(SampleFormat::UNorm16);
@@ -816,7 +921,15 @@ void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
                     // The adapter contract: never less context than declared.
                     if (mm > 0 && region.lumaMargin < mm)
                         throw std::logic_error("executeRenderPlan: supplied context is smaller than the model declared");
-                    layer.model->render(region, lumaPtr, grainBuf.data());
+                    // Whole-image models rasterise their tile from the
+                    // once-per-pass solution; every other model renders
+                    // from its tile context as before.
+                    const std::shared_ptr<GlobalSolution>& gs = globalSols[k];
+                    if (gs)
+                        layer.model->renderFromSolution(*gs, region, lumaPtr,
+                                                        grainBuf.data());
+                    else
+                        layer.model->render(region, lumaPtr, grainBuf.data());
                     blendGrainIntoTile(layer, band.data(), W, bh, x0, tw, C,
                                        grainBuf.data());
                 });

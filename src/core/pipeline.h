@@ -47,6 +47,9 @@ struct RenderExecutionOptions {
     // Creates the backend of each scratch store; empty = a TempFileBackend
     // in the system temp directory. Tests inject FakeMemoryBackend.
     std::function<std::unique_ptr<RasterStoreBackend>()> scratchBackend;
+    // Bounded-state knobs for whole-image (global) model solves; the
+    // scratch-file factory is shared with the stores above.
+    GlobalSolveOptions globalSolve;
 };
 
 // What one execution actually did, for tests and diagnostics.
@@ -57,6 +60,7 @@ struct RenderExecutionStats {
     int passesExecuted = 0;
     int checkpointsApplied = 0;   // pass boundaries (UNorm16 round trips)
     bool sourceMaterialised = false; // post-base source kept for later passes
+    int globalSolvesExecuted = 0; // whole-image model solves (Task 18)
 };
 
 // What executing a plan will need, decided before any pixel is touched.

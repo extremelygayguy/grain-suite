@@ -61,6 +61,17 @@ public:
     bool wantsColorContext() const override { return true; }
     void render(const RenderRegion& r, const float* lumaEnc,
                 float* out) const override;
+    // Exact whole-image path (Task 18): the plan executor solves once per
+    // execution and rasterises tiles from the solution. Drafts, the crop
+    // preview path and the grain plate keep render().
+    bool needsGlobalSolve() const override { return true; }
+    GlobalSolveEstimate estimateGlobalSolve(int64_t w, int64_t h,
+                                            const GlobalSolveOptions& opt) const override;
+    std::shared_ptr<GlobalSolution> solveGlobal(ImagePlaneSource& plane,
+                                                int64_t w, int64_t h, int c,
+                                                const GlobalSolveOptions& opt) const override;
+    void renderFromSolution(const GlobalSolution& sol, const RenderRegion& r,
+                            const float* lumaEnc, float* out) const override;
 
 private:
     VoronoiStippleParams p_;
