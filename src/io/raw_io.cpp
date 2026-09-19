@@ -11,6 +11,7 @@
 #include <cstring>
 #include <memory>
 #include <stdexcept>
+#include <mutex>
 #include <string>
 
 #include <libraw/libraw.h>
@@ -24,6 +25,9 @@ namespace {
 [[noreturn]] void fail(const std::string& path, const std::string& msg) {
     throw std::runtime_error("RAW " + path + ": " + msg);
 }
+
+RawDevelopOptions g_dev;
+std::mutex g_devMutex;
 
 class RawReader final : public ImageReader {
 public:
@@ -40,6 +44,8 @@ public:
         raw.imgdata.params.gamm[0] = 1.0 / 2.4; // sRGB transfer curve
         raw.imgdata.params.gamm[1] = 12.92;
         raw.imgdata.params.user_qual = 3;      // AHD demosaic
+        // Highlight recovery: 0 clip, 2 blend (recover), 3 rebuild.
+        raw.imgdata.params.highlight = rawDevelopOptions().highlightMode;
 
         int rc = raw.open_file(path.c_str());
         if (rc != LIBRAW_SUCCESS) fail(path, libraw_strerror(rc));
@@ -84,6 +90,16 @@ private:
 };
 
 } // namespace
+
+void setRawDevelopOptions(const RawDevelopOptions& o) {
+    std::lock_guard<std::mutex> lk(g_devMutex);
+    g_dev = o;
+}
+
+RawDevelopOptions rawDevelopOptions() {
+    std::lock_guard<std::mutex> lk(g_devMutex);
+    return g_dev;
+}
 
 std::unique_ptr<ImageReader> openRawReader(const std::string& path) {
     return std::make_unique<RawReader>(path);

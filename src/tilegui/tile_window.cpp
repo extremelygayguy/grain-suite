@@ -3,8 +3,6 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
-#include <QDialog>
-#include <QDialogButtonBox>
 #include <QLineEdit>
 #include <QPushButton>
 #include <QDir>
@@ -51,6 +49,7 @@
 #include "core/parallel.h"
 #include "gui/curve_widget.h"
 #include "gui/levels_widget.h"
+#include "gui/panel_stack.h"
 #include "gui/style_kit.h"
 #include "io/image_io.h"
 #include "io/mem_reader.h"
@@ -174,7 +173,8 @@ public:
 // sliderRow but converting between display units and engine mm.
 QWidget* dimensionRow(Unit u, double minMm, double maxMm, double valueMm,
                       double defMm,
-                      const std::function<void(double)>& onChangeMm) {
+                      const std::function<void(double)>& onChangeMm,
+                      QDoubleSpinBox** outSpin = nullptr) {
     auto* host = new QWidget;
     auto* lay = new QHBoxLayout(host);
     lay->setContentsMargins(0, 0, 0, 0);
@@ -217,6 +217,7 @@ QWidget* dimensionRow(Unit u, double minMm, double maxMm, double valueMm,
     lay->addWidget(slider, 1);
     lay->addWidget(spin);
     lay->addWidget(reset);
+    if (outSpin) *outSpin = spin;
     return host;
 }
 
@@ -528,7 +529,7 @@ void settingsFromJson(const json& j, tile::PosterSpec& spec,
                       screen::ScreenParams& sp, screen::GraySpace& gs,
                       screen::ToneParams& tone, bool& grayMode) {
     if (!j.contains("tileStudioLayout"))
-        throw std::runtime_error("not a Tile Studio layout preset");
+        throw std::runtime_error("not a Laser Raster Engine layout preset");
     const json& sh = j.at("sheet");
     spec.sheet.paperW = sh.value("paperW", 210.0);
     spec.sheet.paperH = sh.value("paperH", 297.0);
@@ -591,7 +592,7 @@ void settingsFromJson(const json& j, tile::PosterSpec& spec,
 } // namespace
 
 TileWindow::TileWindow() {
-    setWindowTitle(QStringLiteral("Tile Studio"));
+    setWindowTitle(QStringLiteral("Laser Raster Engine"));
     resize(1280, 840);
     setAcceptDrops(true);
 
@@ -607,9 +608,11 @@ TileWindow::TileWindow() {
     // Document tabs above the viewport: one job per open image.
     docTabs_ = new QTabBar;
     docTabs_->setDocumentMode(true);
+    docTabs_->setDrawBase(false);
     docTabs_->setExpanding(false);
     docTabs_->setTabsClosable(true);
     docTabs_->setUsesScrollButtons(true);
+    docTabs_->setElideMode(Qt::ElideMiddle);
     docTabs_->setVisible(false);
     connect(docTabs_, &QTabBar::currentChanged, this, [this](int i) {
         if (loadingJob_ || i < 0 || i == cur_ ||
@@ -628,6 +631,7 @@ TileWindow::TileWindow() {
     centerLay->addWidget(docTabs_);
     centerLay->addWidget(viewport_, 1);
 
+    loadPrintSettings(); // OUTPUT panel reads these; do it before buildControls
     controlScroll_ = new QScrollArea;
     controlScroll_->setWidget(buildControls());
     controlScroll_->setWidgetResizable(true);
@@ -701,6 +705,12 @@ TileWindow::TileWindow() {
                         QKeySequence(QStringLiteral("Ctrl+Shift+E")), this,
                         &TileWindow::exportAllPdfs);
 
+    auto* editMenu = menuBar()->addMenu(QStringLiteral("Edit"));
+    editMenu->addAction(QStringLiteral("Undo"), QKeySequence::Undo, this,
+                        &TileWindow::undo);
+    editMenu->addAction(QStringLiteral("Redo"), QKeySequence::Redo, this,
+                        &TileWindow::redo);
+
     auto* batchMenu = menuBar()->addMenu(QStringLiteral("Batch"));
     batchMenu->addAction(
         QStringLiteral("Apply Current Settings to All Images"), this,
@@ -749,7 +759,7 @@ TileWindow::TileWindow() {
     // Guide/border color, default the design-kit amber.
     const QString savedColor =
         QSettings()
-            .value(QStringLiteral("guideColor"), QStringLiteral("#e8a33d"))
+            .value(QStringLiteral("guideColor"), QStringLiteral("#f5811f"))
             .toString();
     viewport_->setGuideColor(QColor(savedColor));
     viewMenu->addAction(QStringLiteral("Guide Color…"), this, [this] {
@@ -782,6 +792,8 @@ TileWindow::TileWindow() {
 
     // --- status bar ---
     statusInfo_ = new QLabel(QStringLiteral("No image loaded"));
+    statusInfo_->setStyleSheet(
+        QStringLiteral("font-family:'DIN Engschrift Std';font-size:13px;"));
     progress_ = new QProgressBar;
     progress_->setMaximumWidth(220);
     progress_->setVisible(false);
@@ -813,6 +825,20 @@ TileWindow::TileWindow() {
         }
         renderPreflight();
     });
+
+    // Undo coalescing: one entry per settled burst of edits.
+    undoTimer_ = new QTimer(this);
+    undoTimer_->setSingleShot(true);
+    undoTimer_->setInterval(350);
+    connect(undoTimer_, &QTimer::timeout, this,
+            &TileWindow::commitUndoState);
+
+    // Margin handles on the poster drive the same setter as the fields.
+    connect(viewport_, &PosterViewport::marginDragged, this,
+            &TileWindow::setMarginMm);
+    connect(viewport_, &PosterViewport::marginDragFinished, this, [this] {
+        if (undoTimer_->isActive()) { undoTimer_->stop(); commitUndoState(); }
+    });
 }
 
 TileWindow::~TileWindow() = default;
@@ -833,8 +859,18 @@ QWidget* TileWindow::buildControls() {
         kUnitCount - 1);
     const Unit u = static_cast<Unit>(unit_);
 
+    // Tool groups live in a reorderable, collapsible instrument stack (drag a
+    // header to reshuffle, click it to collapse). addPanel returns the empty
+    // body widget each group's form attaches to; the panel paints the header.
+    auto* stack = new PanelStack(QStringLiteral("panels/lre"));
+    auto addPanel = [stack](const QString& id, const QString& title) {
+        auto* body = new QWidget;
+        stack->addPanel(id, title, body);
+        return body;
+    };
+
     // --- SHEET ---
-    auto* sheetBox = new QGroupBox(QStringLiteral("SHEET"));
+    auto* sheetBox = addPanel(QStringLiteral("sheet"), QStringLiteral("SHEET"));
     auto* sheetForm = new QFormLayout(sheetBox);
     auto* unitsBox = new QComboBox;
     unitsBox->addItems({QStringLiteral("Millimetres"),
@@ -846,6 +882,7 @@ QWidget* TileWindow::buildControls() {
     connect(unitsBox, &QComboBox::activated, this, [this](int i) {
         QSettings().setValue(QStringLiteral("units"), i);
         unit_ = i;
+        viewport_->setUnit(i);
         QTimer::singleShot(0, this, [this] { rebuildControls(); });
     });
     sheetForm->addRow(QStringLiteral("Units"), unitsBox);
@@ -901,29 +938,49 @@ QWidget* TileWindow::buildControls() {
                                        spec_.sheet.hardwareMargin = mm;
                                        specChanged();
                                    }));
-    lay->addWidget(sheetBox);
 
     // --- MARGINS (per edge, added inside the printer's border) ---
-    auto* marginBox = new QGroupBox(QStringLiteral("MARGINS"));
+    // Editable by field, by slider, or by dragging the handles on the
+    // poster. Link toggles keep pairs matched (both on = all four).
+    auto* marginBox = addPanel(QStringLiteral("margins"), QStringLiteral("MARGINS"));
     auto* marginForm = new QFormLayout(marginBox);
-    const auto marginRow = [this, u](double* field) {
-        return dimensionRow(u, 0, 50, *field, 0, [this, field](double mm) {
-            *field = mm;
-            specChanged();
-        });
+    const auto marginRow = [this, u](int edge) {
+        QDoubleSpinBox* sp = nullptr;
+        const double v[4] = {spec_.marginLeft, spec_.marginRight,
+                             spec_.marginTop, spec_.marginBottom};
+        QWidget* row = dimensionRow(
+            u, 0, 50, v[edge], 0,
+            [this, edge](double mm) { setMarginMm(edge, mm); }, &sp);
+        marginSpin_[edge] = sp;
+        return row;
     };
-    marginForm->addRow(QStringLiteral("Left"),
-                       marginRow(&spec_.marginLeft));
-    marginForm->addRow(QStringLiteral("Right"),
-                       marginRow(&spec_.marginRight));
-    marginForm->addRow(QStringLiteral("Top"),
-                       marginRow(&spec_.marginTop));
-    marginForm->addRow(QStringLiteral("Bottom"),
-                       marginRow(&spec_.marginBottom));
-    lay->addWidget(marginBox);
+    marginForm->addRow(QStringLiteral("Left"), marginRow(0));
+    marginForm->addRow(QStringLiteral("Right"), marginRow(1));
+    marginForm->addRow(QStringLiteral("Top"), marginRow(2));
+    marginForm->addRow(QStringLiteral("Bottom"), marginRow(3));
+    auto* linkLR = new QCheckBox(QStringLiteral("Link left / right"));
+    auto* linkTB = new QCheckBox(QStringLiteral("Link top / bottom"));
+    linkLR->setChecked(linkLR_);
+    linkTB->setChecked(linkTB_);
+    connect(linkLR, &QCheckBox::toggled, this, [this](bool on) {
+        linkLR_ = on;
+        if (on) setMarginMm(0, spec_.marginLeft); // equalize now
+    });
+    connect(linkTB, &QCheckBox::toggled, this, [this](bool on) {
+        linkTB_ = on;
+        if (on) setMarginMm(2, spec_.marginTop);
+    });
+    marginForm->addRow(QStringLiteral(""), linkLR);
+    marginForm->addRow(QStringLiteral(""), linkTB);
+    auto* linkHint = new QLabel(QStringLiteral(
+        "Drag the amber handles on the poster to set margins. Both links "
+        "on keeps all four equal."));
+    linkHint->setWordWrap(true);
+    linkHint->setStyleSheet(QStringLiteral("color:#8a8a8a;font-size:11px;"));
+    marginForm->addRow(linkHint);
 
     // --- POSTER ---
-    auto* posterBox = new QGroupBox(QStringLiteral("POSTER"));
+    auto* posterBox = addPanel(QStringLiteral("poster"), QStringLiteral("POSTER"));
     auto* posterForm = new QFormLayout(posterBox);
     auto* modeBox = new QComboBox;
     modeBox->addItems({QStringLiteral("Sheet grid"),
@@ -1034,7 +1091,6 @@ QWidget* TileWindow::buildControls() {
     posterForm->addRow(QStringLiteral("Marks"), trim);
     posterForm->addRow(QStringLiteral(""), reg);
     posterForm->addRow(QStringLiteral(""), labels);
-    lay->addWidget(posterBox);
 
     // --- COLOR (source -> gray working space) ---
     // Rendering intent + BPC are parked: measured no-ops for matrix-
@@ -1042,7 +1098,7 @@ QWidget* TileWindow::buildControls() {
     // falls back to relative colorimetric and both black points are 0.
     // The engine still takes them (GraySpace) if LUT-profile sources
     // ever matter.
-    auto* colorBox = new QGroupBox(QStringLiteral("COLOR → GRAY"));
+    auto* colorBox = addPanel(QStringLiteral("color"), QStringLiteral("COLOR → GRAY"));
     auto* colorForm = new QFormLayout(colorBox);
     auto* gammaBox = new QComboBox;
     gammaBox->addItems({QStringLiteral("Gray Gamma 1.0 (linear)"),
@@ -1069,10 +1125,9 @@ QWidget* TileWindow::buildControls() {
     colorHint->setStyleSheet(
         QStringLiteral("color: #8a8a8a; font-size: 11px;"));
     colorForm->addRow(colorHint);
-    lay->addWidget(colorBox);
 
     // --- TONE (16-bit adjustments before the 8-bit screen quantize) ---
-    auto* toneBox = new QGroupBox(QStringLiteral("TONE"));
+    auto* toneBox = addPanel(QStringLiteral("tone"), QStringLiteral("TONE"));
     auto* toneLay = new QVBoxLayout(toneBox);
     levels_ = new LevelsWidget;
     levels_->setMonochrome();
@@ -1118,10 +1173,9 @@ QWidget* TileWindow::buildControls() {
         specChanged();
     });
     toneLay->addWidget(curve_);
-    lay->addWidget(toneBox);
 
     // --- SCREEN ---
-    auto* screenBox = new QGroupBox(QStringLiteral("SCREEN"));
+    auto* screenBox = addPanel(QStringLiteral("screen"), QStringLiteral("SCREEN"));
     auto* screenForm = new QFormLayout(screenBox);
     screenForm_ = screenForm;
     auto* typeBox = new QComboBox;
@@ -1245,8 +1299,12 @@ QWidget* TileWindow::buildControls() {
                 syncScreenRows(i);
                 specChanged();
             });
-    lay->addWidget(screenBox);
+    // --- OUTPUT (direct print submission; settings persist app-wide) ---
+    stack->addPanel(QStringLiteral("output"), QStringLiteral("OUTPUT"),
+                    buildOutputGroup());
 
+    stack->applySavedState(); // restore saved order + collapsed flags
+    lay->addWidget(stack);
     lay->addStretch(1);
     return host;
 }
@@ -1254,6 +1312,173 @@ QWidget* TileWindow::buildControls() {
 void TileWindow::rebuildControls() {
     if (QWidget* old = controlScroll_->takeWidget()) old->deleteLater();
     controlScroll_->setWidget(buildControls());
+}
+
+// ------------------------------------------------------ output / print panel
+
+// The OUTPUT module: printer, quality, media, source, copies, sheets, and a
+// Print button — all live in the control column, no print-time popup. Every
+// value is mirrored into a window member and written to QSettings on change,
+// so it survives image switches, tab switches, unit rebuilds, and app
+// restarts. A RIP's whole reason to exist is that you dial the output in
+// once and it stays put.
+QWidget* TileWindow::buildOutputGroup() {
+    auto* box = new QWidget; // header is drawn by the enclosing panel
+    auto* form = new QFormLayout(box);
+
+    printerBox_ = new QComboBox;
+    const std::vector<PrinterInfo> printers = listPrinters();
+    for (const PrinterInfo& p : printers)
+        printerBox_->addItem(
+            QString::fromStdString(
+                p.name + (p.state.empty() ? "" : "  (" + p.state + ")")),
+            QString::fromStdString(p.name));
+    if (printers.empty()) {
+        printerBox_->addItem(QStringLiteral("No CUPS queues found"));
+        printerBox_->setEnabled(false);
+    } else {
+        int idx = printerBox_->findData(printQueue_);
+        if (idx < 0) {
+            idx = 0;
+            printQueue_ = printerBox_->itemData(0).toString();
+        }
+        printerBox_->setCurrentIndex(idx);
+    }
+    form->addRow(QStringLiteral("Printer"), printerBox_);
+
+    qualityBox_ = new QComboBox;
+    mediaBox_ = new QComboBox;
+    sourceBox_ = new QComboBox;
+    form->addRow(QStringLiteral("Quality"), qualityBox_);
+    form->addRow(QStringLiteral("Media type"), mediaBox_);
+    form->addRow(QStringLiteral("Source"), sourceBox_);
+
+    // Query the queue's option set once (first build / after it was cleared);
+    // a printer change below re-queries. Repopulate the three combos.
+    if (printCaps_.options.empty() && !printQueue_.isEmpty()) reloadPrintCaps();
+    refreshOutputChoices();
+
+    connect(printerBox_, &QComboBox::activated, this, [this](int) {
+        printQueue_ = printerBox_->currentData().toString();
+        reloadPrintCaps();
+        refreshOutputChoices();
+        savePrintSettings();
+    });
+    connect(qualityBox_, &QComboBox::activated, this, [this] {
+        printQuality_ = qualityBox_->currentText();
+        savePrintSettings();
+    });
+    connect(mediaBox_, &QComboBox::activated, this, [this] {
+        printMedia_ = mediaBox_->currentText();
+        savePrintSettings();
+    });
+    connect(sourceBox_, &QComboBox::activated, this, [this] {
+        printSource_ = sourceBox_->currentText();
+        savePrintSettings();
+    });
+
+    copiesSpin_ = new QSpinBox;
+    copiesSpin_->setRange(1, 999);
+    copiesSpin_->setValue(printCopies_);
+    connect(copiesSpin_, &QSpinBox::valueChanged, this, [this](int v) {
+        printCopies_ = v;
+        savePrintSettings();
+    });
+    form->addRow(QStringLiteral("Copies"), copiesSpin_);
+
+    sheetsEdit_ = new QLineEdit;
+    sheetsEdit_->setPlaceholderText(QStringLiteral("all sheets (e.g. 1-3,5)"));
+    sheetsEdit_->setText(printSheets_);
+    connect(sheetsEdit_, &QLineEdit::textChanged, this,
+            [this](const QString& t) { printSheets_ = t; });
+    form->addRow(QStringLiteral("Sheets"), sheetsEdit_);
+
+    auto* printBtn = new QPushButton(QStringLiteral("Print"));
+    connect(printBtn, &QPushButton::clicked, this, &TileWindow::printPoster);
+    form->addRow(printBtn);
+
+    auto* note = new QLabel(QStringLiteral(
+        "Sent 1:1 (print-scaling = none), gray. These settings persist "
+        "across images and successive prints — set them once."));
+    note->setWordWrap(true);
+    note->setStyleSheet(QStringLiteral("color: #8a8a8a; font-size: 11px;"));
+    form->addRow(note);
+    return box;
+}
+
+void TileWindow::loadPrintSettings() {
+    QSettings s;
+    printQueue_ = s.value(QStringLiteral("print/queue")).toString();
+    printQuality_ = s.value(QStringLiteral("print/quality")).toString();
+    printMedia_ = s.value(QStringLiteral("print/media")).toString();
+    printSource_ = s.value(QStringLiteral("print/source")).toString();
+    printCopies_ = s.value(QStringLiteral("print/copies"), 1).toInt();
+    // Sheets range is inherently per-image, so it is session-only.
+    if (printQueue_.isEmpty()) { // first run: adopt the system default queue
+        const std::vector<PrinterInfo> printers = listPrinters();
+        for (const PrinterInfo& p : printers)
+            if (p.isDefault) {
+                printQueue_ = QString::fromStdString(p.name);
+                break;
+            }
+        if (printQueue_.isEmpty() && !printers.empty())
+            printQueue_ = QString::fromStdString(printers.front().name);
+    }
+}
+
+void TileWindow::savePrintSettings() {
+    QSettings s;
+    s.setValue(QStringLiteral("print/queue"), printQueue_);
+    s.setValue(QStringLiteral("print/quality"), printQuality_);
+    s.setValue(QStringLiteral("print/media"), printMedia_);
+    s.setValue(QStringLiteral("print/source"), printSource_);
+    s.setValue(QStringLiteral("print/copies"), printCopies_);
+}
+
+void TileWindow::reloadPrintCaps() {
+    printCaps_ = printQueue_.isEmpty()
+                     ? PrinterCaps{}
+                     : queryPrinterCaps(printQueue_.toStdString());
+    // Clamp saved choices to what this queue offers; a value the new queue
+    // lacks falls back to that queue's default so we never submit garbage.
+    auto clamp = [this](QString& val, const char* key) {
+        const PrintOption* o = printCaps_.find(key);
+        if (!o) return; // key absent on this queue: keep, combo disables
+        for (const std::string& c : o->choices)
+            if (QString::fromStdString(c) == val) return;
+        val = QString::fromStdString(o->dflt);
+    };
+    clamp(printQuality_, "cupsPrintQuality");
+    clamp(printMedia_, "MediaType");
+    clamp(printSource_, "InputSlot");
+}
+
+void TileWindow::refreshOutputChoices() {
+    struct Row {
+        QComboBox* box;
+        const char* key;
+        QString* val;
+    } rows[] = {
+        {qualityBox_, "cupsPrintQuality", &printQuality_},
+        {mediaBox_, "MediaType", &printMedia_},
+        {sourceBox_, "InputSlot", &printSource_},
+    };
+    for (const Row& r : rows) {
+        if (!r.box) continue;
+        QSignalBlocker block(r.box);
+        r.box->clear();
+        const PrintOption* o = printCaps_.find(r.key);
+        if (o && !o->choices.empty()) {
+            for (const std::string& c : o->choices)
+                r.box->addItem(QString::fromStdString(c));
+            if (r.val->isEmpty()) *r.val = QString::fromStdString(o->dflt);
+            r.box->setCurrentText(*r.val);
+            r.box->setEnabled(o->choices.size() > 1);
+        } else {
+            r.box->addItem(QStringLiteral("—"));
+            r.box->setEnabled(false);
+        }
+    }
 }
 
 // ------------------------------------------------------------ job plumbing
@@ -1332,6 +1557,10 @@ void TileWindow::loadJob(int index) {
     }
     loadingJob_ = false;
     saveSession(); // remember the active tab
+    if (Job* j = currentJob()) { // undo baseline = the loaded state
+        j->committed = captureSnapshot();
+        j->committedInit = true;
+    }
     schedulePreview();
     if (autoPreflight_) renderDebounce_->start();
 }
@@ -1516,9 +1745,29 @@ bool TileWindow::openImagePath(const QString& path) {
 
     {
         const QSignalBlocker b(docTabs_);
-        docTabs_->addTab(QFileInfo(path).fileName());
-        docTabs_->setTabToolTip(cur_, path);
-        docTabs_->setCurrentIndex(cur_);
+        const int idx = docTabs_->addTab(QFileInfo(path).fileName());
+        docTabs_->setTabToolTip(idx, path);
+        // Replace Fusion's jarring bright close-X with a muted × that lights
+        // orange on hover. Resolve the index by button identity at click
+        // time, so it survives the reshuffle when other tabs are closed.
+        auto* close = new QToolButton(docTabs_);
+        close->setText(QStringLiteral("✕"));
+        close->setAutoRaise(true);
+        close->setFocusPolicy(Qt::NoFocus);
+        close->setFixedSize(15, 15);
+        close->setStyleSheet(QStringLiteral(
+            "QToolButton{border:none;border-radius:7px;color:#7a7a7f;"
+            "font-size:11px;padding:0;}"
+            "QToolButton:hover{color:#f5811f;background:#3a3a3a;}"));
+        connect(close, &QToolButton::clicked, this, [this, close] {
+            for (int i = 0; i < docTabs_->count(); ++i)
+                if (docTabs_->tabButton(i, QTabBar::RightSide) == close) {
+                    closeJob(i);
+                    return;
+                }
+        });
+        docTabs_->setTabButton(idx, QTabBar::RightSide, close);
+        docTabs_->setCurrentIndex(idx);
     }
     docTabs_->setVisible(true);
     saveSession();
@@ -1529,6 +1778,10 @@ bool TileWindow::openImagePath(const QString& path) {
         viewport_->setImageSize(lo_.planeW, lo_.planeH);
         viewport_->fitAndCenter();
         zoomBox_->setCurrentIndex(0);
+    }
+    if (Job* j = currentJob()) { // fresh job: undo baseline = opened state
+        j->committed = captureSnapshot();
+        j->committedInit = true;
     }
     schedulePreview();
     if (autoPreflight_) renderDebounce_->start();
@@ -1567,7 +1820,7 @@ void TileWindow::saveLayoutPreset() {
     const QString path = QFileDialog::getSaveFileName(
         this, QStringLiteral("Save Layout Preset"),
         defDir + QStringLiteral("/layout.json"),
-        QStringLiteral("Tile Studio layouts (*.json)"));
+        QStringLiteral("Laser Raster Engine layouts (*.json)"));
     if (path.isEmpty()) return;
     QSettings().setValue(QStringLiteral("lastPresetDir"),
                          QFileInfo(path).absolutePath());
@@ -1589,7 +1842,7 @@ void TileWindow::loadLayoutPreset() {
         QSettings().value(QStringLiteral("lastPresetDir")).toString();
     const QString path = QFileDialog::getOpenFileName(
         this, QStringLiteral("Load Layout Preset"), defDir,
-        QStringLiteral("Tile Studio layouts (*.json)"));
+        QStringLiteral("Laser Raster Engine layouts (*.json)"));
     if (!path.isEmpty()) loadLayoutPresetFile(path);
 }
 
@@ -1624,6 +1877,114 @@ void TileWindow::specChanged() {
     resolveLayout();
     schedulePreview();
     if (autoPreflight_) renderDebounce_->start();
+    if (!applyingSnapshot_) undoTimer_->start(); // coalesce into one undo
+}
+
+// ------------------------------------------------------------ undo / redo
+
+TileWindow::Snapshot TileWindow::captureSnapshot() const {
+    return Snapshot{spec_, sp_, gs_, tone_, grayMode_};
+}
+
+void TileWindow::applySnapshot(const Snapshot& s) {
+    applyingSnapshot_ = true;
+    spec_ = s.spec;
+    sp_ = s.sp;
+    gs_ = s.gs;
+    tone_ = s.tone;
+    grayMode_ = s.grayMode;
+    rebuildControls();         // reflect restored values in every widget
+    ++paramRev_;
+    resolveLayout();
+    schedulePreview();
+    if (autoPreflight_) renderDebounce_->start();
+    applyingSnapshot_ = false;
+}
+
+void TileWindow::commitUndoState() {
+    Job* j = currentJob();
+    if (!j) return;
+    const Snapshot cur = captureSnapshot();
+    if (!j->committedInit) {
+        j->committed = cur;
+        j->committedInit = true;
+        return;
+    }
+    // Equal to the last settled state? (compare via the preset JSON.)
+    if (settingsToJson(cur.spec, cur.sp, cur.gs, cur.tone, cur.grayMode) ==
+        settingsToJson(j->committed.spec, j->committed.sp, j->committed.gs,
+                       j->committed.tone, j->committed.grayMode))
+        return;
+    j->undo.push_back(j->committed);
+    j->redo.clear();
+    j->committed = cur;
+}
+
+void TileWindow::undo() {
+    Job* j = currentJob();
+    if (!j) return;
+    if (undoTimer_->isActive()) { // flush the in-progress edit first
+        undoTimer_->stop();
+        commitUndoState();
+    }
+    if (j->undo.empty()) {
+        statusBar()->showMessage(QStringLiteral("Nothing to undo"), 2000);
+        return;
+    }
+    j->redo.push_back(captureSnapshot());
+    const Snapshot s = j->undo.back();
+    j->undo.pop_back();
+    applySnapshot(s);
+    j->committed = s;
+    j->committedInit = true;
+    statusBar()->showMessage(QStringLiteral("Undo"), 1500);
+}
+
+void TileWindow::redo() {
+    Job* j = currentJob();
+    if (!j || j->redo.empty()) {
+        statusBar()->showMessage(QStringLiteral("Nothing to redo"), 2000);
+        return;
+    }
+    j->undo.push_back(captureSnapshot());
+    const Snapshot s = j->redo.back();
+    j->redo.pop_back();
+    applySnapshot(s);
+    j->committed = s;
+    j->committedInit = true;
+    statusBar()->showMessage(QStringLiteral("Redo"), 1500);
+}
+
+// ------------------------------------------------------------------ margins
+
+void TileWindow::setMarginMm(int edge, double mm) {
+    mm = std::clamp(mm, 0.0, 100.0);
+    double& L = spec_.marginLeft;
+    double& R = spec_.marginRight;
+    double& T = spec_.marginTop;
+    double& B = spec_.marginBottom;
+    const bool horiz = (edge == 0 || edge == 1);
+    const bool vert = (edge == 2 || edge == 3);
+    if (edge == 0) L = mm;
+    else if (edge == 1) R = mm;
+    else if (edge == 2) T = mm;
+    else if (edge == 3) B = mm;
+    if (linkLR_ && horiz) L = R = mm;
+    if (linkTB_ && vert) T = B = mm;
+    if (linkLR_ && linkTB_) L = R = T = B = mm; // fully linked
+    syncMarginFields();
+    specChanged();
+}
+
+void TileWindow::syncMarginFields() {
+    const double v[4] = {spec_.marginLeft, spec_.marginRight, spec_.marginTop,
+                         spec_.marginBottom};
+    const Unit u = static_cast<Unit>(unit_);
+    for (int i = 0; i < 4; ++i)
+        if (marginSpin_[i]) {
+            QSignalBlocker block(marginSpin_[i]); // don't re-enter setMarginMm
+            marginSpin_[i]->setValue(mmToUnit(v[i], u));
+        }
 }
 
 void TileWindow::resolveLayout() {
@@ -1638,6 +1999,11 @@ void TileWindow::resolveLayout() {
         layoutValid_ = true;
         statusInfo_->setText(QString::fromStdString(tile::layoutReport(lo_)));
         viewport_->setLayout(lo_);
+        viewport_->setMargins(tile::mmToPx(spec_.marginLeft, spec_.dpi),
+                              tile::mmToPx(spec_.marginRight, spec_.dpi),
+                              tile::mmToPx(spec_.marginTop, spec_.dpi),
+                              tile::mmToPx(spec_.marginBottom, spec_.dpi));
+        viewport_->setUnit(unit_);
         if (lo_.planeW != oldW || lo_.planeH != oldH)
             viewport_->setImageSize(lo_.planeW, lo_.planeH);
     } catch (const std::exception& e) {
@@ -2036,108 +2402,44 @@ void TileWindow::printPoster() {
         renderPreflight();
         return;
     }
-    const std::vector<PrinterInfo> printers = listPrinters();
-    if (printers.empty()) {
-        QMessageBox::warning(this, QStringLiteral("No printers"),
-                             QStringLiteral("No CUPS print queues found."));
+    if (printQueue_.isEmpty()) {
+        QMessageBox::warning(
+            this, QStringLiteral("No printer"),
+            QStringLiteral("No CUPS print queue selected. Choose one in the "
+                           "OUTPUT panel."));
         return;
     }
-
-    // Build the print dialog live from the selected queue's capabilities.
-    QDialog dlg(this);
-    dlg.setWindowTitle(QStringLiteral("Print Poster"));
-    auto* form = new QFormLayout(&dlg);
-
-    auto* queueBox = new QComboBox;
-    for (const PrinterInfo& p : printers)
-        queueBox->addItem(QString::fromStdString(
-            p.name + (p.state.empty() ? "" : "  (" + p.state + ")")),
-            QString::fromStdString(p.name));
-    form->addRow(QStringLiteral("Printer"), queueBox);
-
-    auto* qualityBox = new QComboBox;
-    auto* mediaTypeBox = new QComboBox;
-    auto* sourceBox = new QComboBox;
-    form->addRow(QStringLiteral("Quality"), qualityBox);
-    form->addRow(QStringLiteral("Media type"), mediaTypeBox);
-    form->addRow(QStringLiteral("Source"), sourceBox);
-
-    auto* copies = new QSpinBox;
-    copies->setRange(1, 999);
-    form->addRow(QStringLiteral("Copies"), copies);
-
-    auto* sheetsEdit = new QLineEdit;
-    sheetsEdit->setPlaceholderText(
-        QStringLiteral("all sheets (or e.g. 1-3,5)"));
-    form->addRow(QStringLiteral("Sheets"), sheetsEdit);
-
-    auto* note = new QLabel(QStringLiteral(
-        "Sent at 1:1 (print-scaling=none) — the printed dots are exactly "
-        "the preflight."));
-    note->setWordWrap(true);
-    note->setStyleSheet(QStringLiteral("color: #8a8a8a; font-size: 11px;"));
-    form->addRow(note);
-
-    // Fill quality/type/source from the chosen queue.
-    const auto reloadCaps = [&](const QString& queue) {
-        const PrinterCaps caps = queryPrinterCaps(queue.toStdString());
-        const auto fill = [&caps](QComboBox* box, const char* key) {
-            box->clear();
-            if (const PrintOption* o = caps.find(key)) {
-                for (const std::string& c : o->choices)
-                    box->addItem(QString::fromStdString(c));
-                box->setCurrentText(QString::fromStdString(o->dflt));
-                box->setEnabled(o->choices.size() > 1);
-            } else {
-                box->setEnabled(false);
-            }
-        };
-        fill(qualityBox, "cupsPrintQuality");
-        fill(mediaTypeBox, "MediaType");
-        fill(sourceBox, "InputSlot");
-    };
-    reloadCaps(queueBox->currentData().toString());
-    connect(queueBox, &QComboBox::activated, &dlg, [&](int) {
-        reloadCaps(queueBox->currentData().toString());
-    });
-
-    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok |
-                                         QDialogButtonBox::Cancel);
-    buttons->button(QDialogButtonBox::Ok)->setText(QStringLiteral("Print"));
-    form->addRow(buttons);
-    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
-    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
-    if (dlg.exec() != QDialog::Accepted) return;
+    // Settings come straight from the persistent OUTPUT panel — no popup.
+    if (printCaps_.options.empty()) reloadPrintCaps();
 
     // Export the pre-screened poster to a temp PDF, then submit it.
-    const QString tmp = QDir::tempPath() + QStringLiteral("/tilestudio_print.pdf");
+    const QString tmp = QDir::tempPath() + QStringLiteral("/lre_print.pdf");
     if (!exportPdfTo(tmp)) return;
 
     std::vector<std::pair<std::string, std::string>> opts;
     opts.emplace_back("print-scaling", "none"); // 1:1, never resample
     opts.emplace_back("ColorModel", "Gray");
-    if (qualityBox->isEnabled())
-        opts.emplace_back("cupsPrintQuality",
-                          qualityBox->currentText().toStdString());
-    if (mediaTypeBox->isEnabled())
-        opts.emplace_back("MediaType",
-                          mediaTypeBox->currentText().toStdString());
-    if (sourceBox->isEnabled())
-        opts.emplace_back("InputSlot", sourceBox->currentText().toStdString());
-    if (copies->value() > 1)
-        opts.emplace_back("copies", std::to_string(copies->value()));
-    const QString sheets = sheetsEdit->text().trimmed();
+    // Only send an option the queue actually advertises.
+    const auto add = [&](const char* key, const QString& val) {
+        if (!val.isEmpty() && printCaps_.find(key))
+            opts.emplace_back(key, val.toStdString());
+    };
+    add("cupsPrintQuality", printQuality_);
+    add("MediaType", printMedia_);
+    add("InputSlot", printSource_);
+    if (printCopies_ > 1)
+        opts.emplace_back("copies", std::to_string(printCopies_));
+    const QString sheets = printSheets_.trimmed();
     if (!sheets.isEmpty())
         opts.emplace_back("page-ranges", sheets.toStdString());
 
-    const std::string queue = queueBox->currentData().toString().toStdString();
     std::string msg;
-    const bool ok = submitPrintJob(queue, tmp.toStdString(), opts, msg);
+    const bool ok =
+        submitPrintJob(printQueue_.toStdString(), tmp.toStdString(), opts, msg);
     if (ok)
         statusBar()->showMessage(
             QStringLiteral("Sent to %1 — %2")
-                .arg(QString::fromStdString(queue),
-                     QString::fromStdString(msg)),
+                .arg(printQueue_, QString::fromStdString(msg)),
             8000);
     else
         QMessageBox::warning(this, QStringLiteral("Print failed"),

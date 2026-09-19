@@ -61,6 +61,7 @@ protected:
     // (plane) coordinates with imageToWidget().
     virtual void paintAboveImage(QPainter&) {}
     QPointF imageToWidget(double ix, double iy) const;
+    QPointF widgetToImage(double wx, double wy) const; // inverse of above
 
     void paintEvent(QPaintEvent*) override;
     void resizeEvent(QResizeEvent*) override;

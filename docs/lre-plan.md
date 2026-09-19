@@ -1,4 +1,4 @@
-# TileRIP — design document
+# LRE — design document
 
 A tiled-poster RIP for mono laser printers, built as a **separate application**
 on the existing `graincore` engine. Turns one large image into an N×M grid of
@@ -8,7 +8,7 @@ consumer tool offers at all: **our own screening (dither) with a pixel-exact
 preflight**, and **per-job media/print settings without a driver dialog**.
 
 **Guiding principle — no printer driver in the pipeline; the preview is
-the print.** TileRIP screens the image itself and emits the final 1-bit
+the print.** LRE screens the image itself and emits the final 1-bit
 raster at the printer's device resolution; it never hands a printer
 driver a continuous-tone image to resample or re-halftone. The goal is
 the most direct access to the target Brother HL-L2xxx laser attainable:
@@ -20,8 +20,8 @@ construction. Everything below (device-resolution poster plane,
 submission) serves that one goal.
 
 Status: stages 1+2 and the GUI are **built** (2026-07-20): `src/tile/`,
-`src/screen/`, `src/io/resample_reader.*`, `src/io/pdf_io.*`, `tilerip`
-CLI, Tile Studio GUI (`src/tilegui/`, shared design system in
+`src/screen/`, `src/io/resample_reader.*`, `src/io/pdf_io.*`, `lre`
+CLI, Laser Raster Engine GUI (`src/tilegui/`, shared design system in
 `src/gui/style_kit.*`), tests in `tests/tile_tests.cpp`.
 
 **Stage 3 partially built (2026-07-21) — direct print submission.** §1
@@ -32,8 +32,8 @@ reliable → **min dot ≈ 2px**), so `print-scaling=none` + pre-screened
 pages = pixel-perfect. Printer reports **600dpi** max (driverless) and
 **4.32mm** hardware margin (now the default). Submission path built:
 `src/io/print_cups.*` (list queues, read live `lpoptions -l` caps,
-`lp`-submit with forced `print-scaling=none`); `tilerip --print/--printers/
---print-caps/--quality/--media-type/--source/--copies`; Tile Studio
+`lp`-submit with forced `print-scaling=none`); `lre --print/--printers/
+--print-caps/--quality/--media-type/--source/--copies`; Laser Raster Engine
 **Print…** dialog (⌘P) populated live from the queue's own option set.
 Still to do: PWG-raster `black_1` path (the printer accepts native 1-bit —
 even more direct than PDF), and measured tone calibration (ColorMunki via
@@ -41,7 +41,7 @@ ArgyllCMS spot-reads; the screener's transfer LUT is the target — user
 will likely use ChromIQ strip-read instead of hand spot-reads).
 
 **Scope decision (2026-07-20)**: grain-stack integration was removed from
-the RIP. TileRIP is a print utility: it consumes a *finished* image
+the RIP. LRE is a print utility: it consumes a *finished* image
 (artistic processing — grain, stipple — happens in Grain Studio, which
 exports the file the RIP tiles and screens). References to running the
 grain stack inside the RIP elsewhere in this document are superseded; the
@@ -99,7 +99,7 @@ Consequences:
 ## 2. What the engine already gives us
 
 - `graincore` is a static library; CLI, GUI, and tools are separate
-  executables (`CMakeLists.txt:40-112`). TileRIP is a fourth target — a
+  executables (`CMakeLists.txt:40-112`). LRE is a fourth target — a
   separate app, as desired, with zero changes to Grain Studio.
 - **Coordinate purity** (`src/core/pipeline.h:1-7`): every grain model is a
   pure function of *global* coordinates, so band/tile boundaries leave no
@@ -144,7 +144,7 @@ New code, all inside this repo:
 src/tile/            layout solver + sheet model        (library, tested)
 src/screen/          1-bit screening engines            (library, tested)
 src/io/pdf_io.cpp    minimal PDF writer (1-bit + gray)  (library, tested)
-src/tilerip/main.cpp CLI                                 (app target: tilerip)
+src/lre/main.cpp CLI                                 (app target: lre)
 ```
 
 ### 4.1 Layout solver (`src/tile/layout.h`)
@@ -214,7 +214,7 @@ Output: one multi-page PDF in output page order, or `--per-sheet` files.
 Marks and labels are drawn into the page raster (not PDF vector ops) so
 preflight preview and print are the same pixels.
 
-### 4.4 Print submission (`src/tilerip/`)
+### 4.4 Print submission (`src/lre/`)
 
 Stage 3. Thin wrapper over CUPS command-line tools (no linking against
 libcups needed initially):
@@ -244,18 +244,18 @@ lp -d Brother_HL_L2400DWE -o media=A4 -o ColorModel=Gray \
 ## 5. CLI sketch
 
 ```
-tilerip photo.tif --preset stacks/inkposter.json \
+lre photo.tif --preset stacks/inkposter.json \
     --sheet A4 --grid 2x3 --overlap 10mm --overlap-style symmetric \
     --margins 5,5,5,5 --order serpentine --marks trim,reg,labels \
     --dpi 600 --screen clustered --lpi 106 --angle 45 \
     --out poster.pdf
 
-tilerip photo.tif --size 600x880mm ...        # size-driven: grid derived
-tilerip --dry-run ...                          # layout report only
-tilerip ... --print Brother_HL_L2400DWE --media stationery-heavyweight \
+lre photo.tif --size 600x880mm ...        # size-driven: grid derived
+lre --dry-run ...                          # layout report only
+lre ... --print Brother_HL_L2400DWE --media stationery-heavyweight \
     --quality high --pause-between
-tilerip --target pixelgrid --dpi 600 --out target.pdf   # validation targets
-tilerip --target wedge --screen clustered --out wedge.pdf # calibration
+lre --target pixelgrid --dpi 600 --out target.pdf   # validation targets
+lre --target wedge --screen clustered --out wedge.pdf # calibration
 ```
 
 `--preset` reuses the existing grain-stack JSON schema unchanged.
@@ -292,7 +292,7 @@ physical device.
 ## 8. Milestones
 
 1. **Layout + pages** — `src/tile/` solver with tests, `ResampleReader`,
-   PDF writer, `tilerip` CLI emitting continuous-tone grayscale pages
+   PDF writer, `lre` CLI emitting continuous-tone grayscale pages
    (printer's own dither, temporarily) with overlap/marks/labels/ordering.
    *Already beats Photoshop tiling on day one; printable via `lp`.*
 2. **Screening** — `src/screen/` engines, 1-bit pages, preflight contact

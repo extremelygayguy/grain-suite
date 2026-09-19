@@ -3,7 +3,8 @@
 // exact no-ops — when nothing is adjusted, pixels pass through bit-identical.
 //
 // Order of operations: white balance (linear) -> gamma -> master levels ->
-// brightness (highlight-preserving) -> contrast -> RGB curve -> per-channel
+// brightness (highlight-preserving) -> contrast -> highlights/shadows ->
+// RGB curve -> per-channel
 // levels -> per-channel curves -> luma curve -> saturation -> vibrancy.
 // Clarity and halation are neighborhood effects and run as hidden layers
 // ahead of the grain stack (see stack.cpp).
@@ -43,6 +44,13 @@ struct BasePointOps {
     float contrast = 0.0f;   // -1..1, s-curve around mid-gray
     float saturation = 0.0f; // -1..1
     float vibrancy = 0.0f;   // -1..1, protects already-saturated colors
+    // Highlights / shadows recovery (Lightroom-style, -1..1). Highlights
+    // negative recovers clipped/near-clipped highlights (pulls the upper
+    // tones down to reveal roll-off detail); positive brightens them.
+    // Shadows positive opens shadows. Endpoint-fixed bell weights keep
+    // pure black and white pinned, so the ops never clip or invert.
+    float highlights = 0.0f;
+    float shadows = 0.0f;
     Curve curve;             // RGB curve, applied per channel; empty = identity
     Curve curveLuma;         // luminance curve (additive luma shift)
     Curve curveCh[3];        // per-channel curves

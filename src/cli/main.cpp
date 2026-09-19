@@ -51,6 +51,7 @@ struct Args {
     float opacityScale = 1.0f;
     int tile = 512;
     int threads = 0;
+    std::string rawHighlight;
     int64_t width = 0, height = 0; // 0 = command default
 };
 
@@ -75,6 +76,7 @@ Args parseArgs(int argc, char** argv) {
         else if (k == "--grain-plate") a.grainPlate = need(k.c_str());
         else if (k == "--tile") a.tile = std::stoi(need(k.c_str()));
         else if (k == "--threads") a.threads = std::stoi(need(k.c_str()));
+        else if (k == "--raw-highlight") a.rawHighlight = need(k.c_str());
         else if (k == "--width") a.width = std::stoll(need(k.c_str()));
         else if (k == "--height") a.height = std::stoll(need(k.c_str()));
         else throw std::runtime_error("unknown option: " + k);
@@ -107,6 +109,13 @@ int cmdApply(const Args& a) {
         throw std::runtime_error("apply needs -i and -o");
     GrainStack stack = loadStack(a);
 
+    if (!a.rawHighlight.empty()) {
+        RawDevelopOptions ro;
+        ro.highlightMode = a.rawHighlight == "clip"      ? 0
+                           : a.rawHighlight == "rebuild" ? 3
+                                                         : 2;
+        setRawDevelopOptions(ro);
+    }
     auto reader = openReader(a.input);
     const ImageInfo& info = reader->info();
     std::fprintf(stderr,

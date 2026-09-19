@@ -44,6 +44,9 @@ add_library(graincore STATIC
   src/core/base_adjust.cpp
   src/core/stack.cpp
   src/core/pipeline.cpp
+  src/core/raster_store.cpp
+  src/core/render_plan.cpp
+  src/core/working_pixels.cpp
   src/io/tiff_io.cpp
   src/io/png_io.cpp
   src/io/jpeg_io.cpp
@@ -62,6 +65,9 @@ add_library(graincore STATIC
   src/grain/blur_layer.cpp
   src/grain/salt_pepper.cpp
   src/grain/voronoi_stipple.cpp
+  src/grain/voronoi_solver.cpp
+  src/grain/voronoi_state_store.cpp
+  src/grain/voronoi_global.cpp
   src/io/resample_reader.cpp
   src/io/pdf_io.cpp
   src/io/print_cups.cpp
@@ -94,9 +100,9 @@ target_compile_options(graincore PRIVATE -Wall -Wextra)
 add_executable(graingen src/cli/main.cpp)
 target_link_libraries(graingen PRIVATE graincore)
 
-# TileRIP CLI — tiled-poster RIP (separate app on the shared engine)
-add_executable(tilerip src/tilerip/main.cpp)
-target_link_libraries(tilerip PRIVATE graincore)
+# LRE CLI — tiled-poster RIP (separate app on the shared engine)
+add_executable(lre src/tilerip/main.cpp)
+target_link_libraries(lre PRIVATE graincore)
 
 # Icon generator (renders the app icon with the grain engine itself)
 add_executable(make_icon tools/make_icon.cpp)
@@ -109,6 +115,8 @@ target_link_libraries(make_tile_icon PRIVATE graincore)
 find_package(Qt6 COMPONENTS Widgets QUIET)
 if(Qt6_FOUND)
   set(CMAKE_AUTOMOC ON)
+  set(CMAKE_AUTORCC ON)  # compile resources/fonts.qrc (bundled DIN 1451)
+  set(STUDIO_FONTS "${CMAKE_CURRENT_SOURCE_DIR}/resources/fonts.qrc")
   if(APPLE)
     set(GRAINSTUDIO_ICON "${CMAKE_CURRENT_SOURCE_DIR}/resources/GrainStudio.icns")
   elseif(WIN32)
@@ -134,6 +142,7 @@ if(Qt6_FOUND)
     src/gui/blendif_bar.cpp
     src/gui/blendif_bar.h
     src/gui/image_document.cpp
+    ${STUDIO_FONTS}
     ${GRAINSTUDIO_ICON}
   )
   if(APPLE)
@@ -148,7 +157,7 @@ if(Qt6_FOUND)
     MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}")
   target_link_libraries(GrainStudio PRIVATE graincore Qt6::Widgets)
 
-  # Tile Studio — the TileRIP GUI, sharing the studio design system.
+  # Laser Raster Engine — the LRE GUI, sharing the studio design system.
   if(APPLE)
     set(TILESTUDIO_ICON "${CMAKE_CURRENT_SOURCE_DIR}/resources/TileStudio.icns")
   elseif(WIN32)
@@ -156,7 +165,7 @@ if(Qt6_FOUND)
          "IDI_ICON1 ICON \"${CMAKE_CURRENT_SOURCE_DIR}/resources/TileStudio.ico\"\n")
     set(TILESTUDIO_ICON "${CMAKE_CURRENT_BINARY_DIR}/TileStudio.rc")
   endif()
-  add_executable(TileStudio MACOSX_BUNDLE WIN32
+  add_executable(LaserRasterEngine MACOSX_BUNDLE WIN32
     src/tilegui/app_main.cpp
     src/tilegui/tile_window.cpp
     src/tilegui/tile_window.h
@@ -170,15 +179,18 @@ if(Qt6_FOUND)
     src/gui/levels_widget.h
     src/gui/curve_widget.cpp
     src/gui/curve_widget.h
+    src/gui/panel_stack.cpp
+    src/gui/panel_stack.h
+    ${STUDIO_FONTS}
     ${TILESTUDIO_ICON}
   )
   if(APPLE)
     set_source_files_properties(${TILESTUDIO_ICON} PROPERTIES
       MACOSX_PACKAGE_LOCATION "Resources")
   endif()
-  set_target_properties(TileStudio PROPERTIES
-    MACOSX_BUNDLE_BUNDLE_NAME "Tile Studio"
-    MACOSX_BUNDLE_GUI_IDENTIFIER "com.graintexturegenerator.tilestudio"
+  set_target_properties(LaserRasterEngine PROPERTIES
+    MACOSX_BUNDLE_BUNDLE_NAME "Laser Raster Engine"
+    MACOSX_BUNDLE_GUI_IDENTIFIER "com.graintexturegenerator.lre"
     MACOSX_BUNDLE_ICON_FILE "TileStudio.icns"
     MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
     MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
@@ -187,11 +199,11 @@ if(Qt6_FOUND)
       "${CMAKE_CURRENT_SOURCE_DIR}/resources/TileStudioInfo.plist.in")
   find_package(Qt6 COMPONENTS Pdf QUIET)
   if (Qt6Pdf_FOUND)
-    target_link_libraries(TileStudio PRIVATE Qt6::Pdf)
-    target_compile_definitions(TileStudio PRIVATE TILESTUDIO_HAS_QTPDF)
+    target_link_libraries(LaserRasterEngine PRIVATE Qt6::Pdf)
+    target_compile_definitions(LaserRasterEngine PRIVATE TILESTUDIO_HAS_QTPDF)
   endif()
-  target_link_libraries(TileStudio PRIVATE graincore Qt6::Widgets)
-  message(STATUS "Qt6 found — building Grain Studio + Tile Studio GUIs")
+  target_link_libraries(LaserRasterEngine PRIVATE graincore Qt6::Widgets)
+  message(STATUS "Qt6 found — building Grain Studio + Laser Raster Engine GUIs")
 else()
   message(STATUS "Qt6 not found — building CLI only")
 endif()

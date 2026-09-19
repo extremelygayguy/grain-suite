@@ -19,6 +19,7 @@
 #include <string>
 
 #include "grain/grain_model.h"
+#include "grain/voronoi_solver.h"
 
 namespace grain {
 
@@ -59,6 +60,28 @@ public:
     explicit VoronoiStipple(VoronoiStippleParams p);
     int lumaMarginFor(int64_t imageWidth) const override;
     bool wantsColorContext() const override { return true; }
+    // Solver parameters this model resolves to (same clamping, effective
+    // iterations, dot-radius cap and draft scaling render() uses). The
+    // extracted cell-state solver runs from these; render() itself still
+    // runs its own inline copy until the global solve replaces it.
+    // Exact (non-draft) parameters use the REQUESTED iteration count; only
+    // the legacy region-local render() still reduces it to fit its margin.
+    voronoi::SolverParams solverParams(bool draft = false,
+                                       float renderScale = 1.0f) const;
+
+    // Exact global execution: the render-plan executor solves once over the
+    // whole context image (bounded paged state) and rasterises tiles from
+    // the solved state. Only a colour-context margin around each tile is
+    // needed for rasterisation.
+    bool hasGlobalSolve() const override { return true; }
+    int rasterMarginFor(int64_t imageWidth) const override;
+    GlobalSolveEstimate estimateGlobalSolve(int64_t imageWidth, int64_t imageHeight,
+                                            const GlobalSolveOptions& opt) const override;
+    std::shared_ptr<const GlobalSolution> solveGlobal(
+        const LumaSource& luma, int64_t imageWidth, int64_t imageHeight,
+        const GlobalSolveOptions& opt) const override;
+    void renderFromSolution(const RenderRegion& r, const GlobalSolution& solution,
+                            float* out) const override;
     void render(const RenderRegion& r, const float* lumaEnc,
                 float* out) const override;
 

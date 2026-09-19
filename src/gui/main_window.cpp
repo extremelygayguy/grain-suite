@@ -460,6 +460,12 @@ void MainWindow::openImage() {
 }
 
 bool MainWindow::openImagePath(const QString& path) {
+    {
+        RawDevelopOptions ro;
+        ro.highlightMode =
+            QSettings().value(QStringLiteral("rawHighlight"), 2).toInt();
+        setRawDevelopOptions(ro);
+    }
     auto doc = std::make_shared<ImageDocument>();
     QString err;
     QApplication::setOverrideCursor(Qt::WaitCursor);
@@ -498,6 +504,9 @@ bool MainWindow::openImagePath(const QString& path) {
     previewCache_.clear();
     addRecentFile(path);
     computeHistograms();
+    // Rebuild the base panel so the RAW DEVELOPMENT section appears (or
+    // disappears) to match whether the freshly opened file is a RAW.
+    rebuildBaseEditor();
     if (levelsW_) levelsW_->setHistograms(histograms_);
     if (curveW_) curveW_->setHistograms(histograms_);
     schedulePreview();
@@ -1890,6 +1899,31 @@ void MainWindow::rebuildBaseEditor() {
         };
     };
 
+    if (doc_ &&
+        isRawExtension(
+            QFileInfo(doc_->path()).suffix().toLower().toStdString())) {
+        auto* rawBox = new QGroupBox(QStringLiteral("RAW DEVELOPMENT"));
+        auto* rrf = new QFormLayout(rawBox);
+        auto* hl = new QComboBox;
+        hl->addItems({QStringLiteral("Clip"),
+                      QStringLiteral("Blend (recover)"),
+                      QStringLiteral("Rebuild")});
+        int hm = QSettings().value(QStringLiteral("rawHighlight"), 2).toInt();
+        hl->setCurrentIndex(hm == 0 ? 0 : hm == 2 ? 1 : 2);
+        hl->setToolTip(QStringLiteral(
+            "Recover clipped highlights during RAW development. Blend "
+            "reconstructs them from the unclipped channels; Rebuild is more "
+            "aggressive. Changing this re-develops the file."));
+        connect(hl, &QComboBox::currentIndexChanged, this, [this](int i) {
+            int m = i == 0 ? 0 : i == 1 ? 2 : 3;
+            QSettings().setValue(QStringLiteral("rawHighlight"), m);
+            QString rp = doc_ ? doc_->path() : QString();
+            if (!rp.isEmpty())
+                QTimer::singleShot(0, this, [this, rp] { openImagePath(rp); });
+        });
+        rrf->addRow(QStringLiteral("Highlights"), hl);
+        baseLayout_->addWidget(rawBox);
+    }
     auto* tone = new QGroupBox(QStringLiteral("TONE"));
     auto* tf = new QFormLayout(tone);
     tf->addRow(QStringLiteral("Gamma"),
@@ -1898,6 +1932,12 @@ void MainWindow::rebuildBaseEditor() {
                sliderRow(-1, 1, 2, get({"brightness"}, 0.0), 0.0, setp({"brightness"})));
     tf->addRow(QStringLiteral("Contrast"),
                sliderRow(-1, 1, 2, get({"contrast"}, 0.0), 0.0, setp({"contrast"})));
+    tf->addRow(QStringLiteral("Highlights"),
+               sliderRow(-1, 1, 2, get({"highlights"}, 0.0), 0.0,
+                         setp({"highlights"})));
+    tf->addRow(QStringLiteral("Shadows"),
+               sliderRow(-1, 1, 2, get({"shadows"}, 0.0), 0.0,
+                         setp({"shadows"})));
     tf->addRow(QStringLiteral("Clarity"),
                sliderRow(-1, 1, 2, get({"clarity", "amount"}, 0.0), 0.0,
                          setp({"clarity", "amount"})));

@@ -55,6 +55,16 @@ std::unique_ptr<ImageReader> openPngReader(const std::string& path);
 std::unique_ptr<ImageReader> openJpegReader(const std::string& path); // in jpeg_io.cpp
 std::unique_ptr<ImageReader> openRawReader(const std::string& path);  // in raw_io.cpp
 bool isRawExtension(const std::string& extLower);
+
+// RAW development options (LibRaw), consulted by the RAW reader at decode
+// time — set before opening a RAW file. highlightMode: 0 = clip,
+// 2 = blend (reconstruct clipped highlights from the unclipped channels),
+// 3 = rebuild (more aggressive). Default 2.
+struct RawDevelopOptions {
+    int highlightMode = 2;
+};
+void setRawDevelopOptions(const RawDevelopOptions& o);
+RawDevelopOptions rawDevelopOptions();
 std::unique_ptr<ImageWriter> openPngWriter(const std::string& path,
                                            int64_t w, int64_t h, int channels,
                                            const WriterOptions& opt);

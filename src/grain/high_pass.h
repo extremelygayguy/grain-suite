@@ -6,8 +6,8 @@
 // With the default Overlay blend the composite is sharpened exactly like
 // the Photoshop High Pass + Overlay recipe; with Add it acts as an
 // unsharp mask; at low opacity over a checkpoint it isolates texture.
-// Deterministic (no RNG); the kernel is capped at the layer's own context
-// margin so rendering stays tile-invariant.
+// Deterministic (no RNG); the kernel extent is fixed by the layer's own radius (never by
+// surplus context) so rendering stays tile-invariant.
 #pragma once
 #include "grain/grain_model.h"
 
@@ -27,6 +27,7 @@ public:
                 float* out) const override;
 
 private:
+    int ownKernelRadius() const;
     HighPassParams p_;
 };
 
