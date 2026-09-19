@@ -26,6 +26,7 @@
 #include <vector>
 
 #include <png.h>
+#include <tiffio.h>
 #include <zlib.h>
 
 #include "core/base_adjust.h"
@@ -2142,6 +2143,138 @@ void testTask27MonochromeInvert() {
     CHECK(src.find("layer.adjustment->applyMonochrome(adj)") !=
           std::string::npos);
     CHECK(src.find("if (channels < 3) continue") == std::string::npos);
+}
+
+void testTask29TiffAlphaAssociation() {
+    const auto stamp = std::chrono::steady_clock::now()
+                           .time_since_epoch()
+                           .count();
+    const auto tempPath = [&](const char* tag) {
+        return std::filesystem::temp_directory_path() /
+               ("grain_task29_" + std::string(tag) + "_" +
+                std::to_string(stamp) + ".tif");
+    };
+    std::vector<std::filesystem::path> paths;
+    const auto pathFor = [&](const char* tag) {
+        paths.push_back(tempPath(tag));
+        return paths.back();
+    };
+
+    auto writeFixture = [](const std::filesystem::path& path, int bits,
+                           uint16_t samples, uint16_t photometric,
+                           int extraSample, const std::vector<uint16_t>& row) {
+        TIFF* tif = TIFFOpen(path.string().c_str(), "w");
+        if (!tif) throw std::runtime_error("cannot create TIFF fixture");
+        TIFFSetField(tif, TIFFTAG_IMAGEWIDTH,
+                     static_cast<uint32_t>(row.size() / samples));
+        TIFFSetField(tif, TIFFTAG_IMAGELENGTH, uint32_t{1});
+        TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, samples);
+        TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE,
+                     static_cast<uint16_t>(bits));
+        TIFFSetField(tif, TIFFTAG_SAMPLEFORMAT, SAMPLEFORMAT_UINT);
+        TIFFSetField(tif, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+        TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, photometric);
+        TIFFSetField(tif, TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT);
+        TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_NONE);
+        TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, uint32_t{1});
+        if (extraSample >= 0) {
+            uint16_t extra = static_cast<uint16_t>(extraSample);
+            TIFFSetField(tif, TIFFTAG_EXTRASAMPLES, uint16_t{1}, &extra);
+        }
+        int ok = 0;
+        if (bits == 8) {
+            std::vector<uint8_t> bytes(row.size());
+            std::transform(row.begin(), row.end(), bytes.begin(),
+                           [](uint16_t v) { return static_cast<uint8_t>(v); });
+            ok = TIFFWriteScanline(tif, bytes.data(), uint32_t{0});
+        } else {
+            std::vector<uint16_t> words = row;
+            ok = TIFFWriteScanline(tif, words.data(), uint32_t{0});
+        }
+        TIFFClose(tif);
+        if (ok < 0) throw std::runtime_error("cannot write TIFF fixture");
+    };
+    const auto read = [](const std::filesystem::path& path) {
+        auto reader = openTiffReader(path.string());
+        std::vector<float> pixels(static_cast<size_t>(reader->info().width) *
+                                  reader->info().channels);
+        reader->readRows(1, pixels.data());
+        return std::pair{reader->info(), pixels};
+    };
+    const auto near = [](float a, float b, float tolerance) {
+        return std::fabs(a - b) <= tolerance;
+    };
+
+    const auto assoc8 = pathFor("assoc8");
+    writeFixture(assoc8, 8, 4, PHOTOMETRIC_RGB, EXTRASAMPLE_ASSOCALPHA,
+                 {64, 32, 16, 128, 50, 60, 70, 0});
+    auto [assoc8Info, assoc8Pixels] = read(assoc8);
+    CHECK(assoc8Info.channels == 4);
+    CHECK(assoc8Info.alphaAssociation == AlphaAssociation::Unassociated);
+    CHECK(near(assoc8Pixels[0], 0.5f, 1.0f / 128.0f));
+    CHECK(near(assoc8Pixels[1], 0.25f, 1.0f / 128.0f));
+    CHECK(near(assoc8Pixels[2], 0.125f, 1.0f / 128.0f));
+    CHECK(assoc8Pixels[4] == 0.0f && assoc8Pixels[5] == 0.0f &&
+          assoc8Pixels[6] == 0.0f && assoc8Pixels[7] == 0.0f);
+
+    const auto unassoc8 = pathFor("unassoc8");
+    writeFixture(unassoc8, 8, 4, PHOTOMETRIC_RGB,
+                 EXTRASAMPLE_UNASSALPHA, {200, 100, 50, 128});
+    auto [unassoc8Info, unassoc8Pixels] = read(unassoc8);
+    CHECK(unassoc8Info.alphaAssociation == AlphaAssociation::Unassociated);
+    CHECK(near(unassoc8Pixels[0], 200.0f / 255.0f, 1e-6f));
+    CHECK(near(unassoc8Pixels[1], 100.0f / 255.0f, 1e-6f));
+
+    const auto assoc16 = pathFor("assoc16");
+    writeFixture(assoc16, 16, 4, PHOTOMETRIC_RGB, EXTRASAMPLE_ASSOCALPHA,
+                 {32768, 16384, 8192, 32768});
+    auto [assoc16Info, assoc16Pixels] = read(assoc16);
+    CHECK(assoc16Info.bitDepth == 16);
+    CHECK(near(assoc16Pixels[0], 1.0f, 1.0f / 32768.0f));
+    CHECK(near(assoc16Pixels[1], 0.5f, 1.0f / 32768.0f));
+    CHECK(near(assoc16Pixels[2], 0.25f, 1.0f / 32768.0f));
+
+    const auto unassoc16 = pathFor("unassoc16");
+    writeFixture(unassoc16, 16, 4, PHOTOMETRIC_RGB,
+                 EXTRASAMPLE_UNASSALPHA, {50000, 30000, 10000, 32768});
+    auto [unassoc16Info, unassoc16Pixels] = read(unassoc16);
+    CHECK(unassoc16Info.bitDepth == 16);
+    CHECK(near(unassoc16Pixels[0], 50000.0f / 65535.0f, 1e-6f));
+    CHECK(near(unassoc16Pixels[2], 10000.0f / 65535.0f, 1e-6f));
+
+    const auto missingExtra = pathFor("missing_extra");
+    writeFixture(missingExtra, 8, 4, PHOTOMETRIC_RGB, -1,
+                 {1, 2, 3, 4});
+    CHECK(throwsException([&] { (void)openTiffReader(missingExtra.string()); }));
+    const auto unspecified = pathFor("unspecified_extra");
+    writeFixture(unspecified, 8, 4, PHOTOMETRIC_RGB,
+                 EXTRASAMPLE_UNSPECIFIED, {1, 2, 3, 4});
+    CHECK(throwsException([&] { (void)openTiffReader(unspecified.string()); }));
+    const auto wrongGray = pathFor("wrong_gray");
+    writeFixture(wrongGray, 8, 1, PHOTOMETRIC_RGB, -1, {20});
+    CHECK(throwsException([&] { (void)openTiffReader(wrongGray.string()); }));
+    const auto wrongRgb = pathFor("wrong_rgb");
+    writeFixture(wrongRgb, 8, 3, PHOTOMETRIC_MINISBLACK, -1, {1, 2, 3});
+    CHECK(throwsException([&] { (void)openTiffReader(wrongRgb.string()); }));
+
+    const auto output = pathFor("writer");
+    WriterOptions options;
+    options.bitDepth = 8;
+    options.compression = "none";
+    auto writer = openTiffWriter(output.string(), 1, 1, 4, options);
+    const float straight[] = {0.8f, 0.4f, 0.2f, 0.5f};
+    writer->writeRows(1, straight);
+    writer->finish();
+    TIFF* written = TIFFOpen(output.string().c_str(), "r");
+    uint16_t count = 0;
+    uint16_t* types = nullptr;
+    CHECK(written != nullptr);
+    CHECK(written && TIFFGetField(written, TIFFTAG_EXTRASAMPLES,
+                                  &count, &types));
+    CHECK(count == 1 && types && types[0] == EXTRASAMPLE_UNASSALPHA);
+    if (written) TIFFClose(written);
+
+    for (const auto& path : paths) std::filesystem::remove(path);
 }
 
 void testTask28PngTransformContract() {
@@ -6557,6 +6690,7 @@ int main() {
     testTask26GrainPlateUsesRenderPlan();
     testTask27MonochromeInvert();
     testTask28PngTransformContract();
+    testTask29TiffAlphaAssociation();
     testTask13HaloBudget();
     testTask14KernelSupport();
     testTask16VoronoiSolver();

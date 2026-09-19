@@ -9,12 +9,20 @@
 
 namespace grain {
 
+enum class AlphaAssociation {
+    None,
+    Unassociated,
+};
+
 struct ImageInfo {
     int64_t width = 0;
     int64_t height = 0;
     int channels = 0; // 1 gray, 3 RGB, 4 RGBA
     int bitDepth = 8; // source/target bits per sample (8 or 16)
     std::vector<uint8_t> icc; // embedded ICC profile bytes, may be empty
+    // Pixels crossing the ImageReader boundary always carry straight alpha.
+    // Readers must normalize associated source data before publishing it.
+    AlphaAssociation alphaAssociation = AlphaAssociation::None;
 };
 
 class ImageReader {

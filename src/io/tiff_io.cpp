@@ -19,6 +19,7 @@ public:
     explicit TiffReader(const std::string& path) : path_(path) {
         tif_ = TIFFOpen(path.c_str(), "r");
         if (!tif_) fail(path, "cannot open");
+        try {
         if (TIFFIsTiled(tif_))
             fail(path, "tiled TIFF input is not supported yet; "
                        "re-save as strip-based TIFF");
@@ -37,16 +38,37 @@ public:
         if (planar != PLANARCONFIG_CONTIG) fail(path, "planar TIFF not supported");
         if (sampleFormat != SAMPLEFORMAT_UINT) fail(path, "only unsigned integer samples supported");
         if (bps != 8 && bps != 16) fail(path, "only 8/16-bit supported");
-        if (spp != 1 && spp != 3 && spp != 4) fail(path, "only gray/RGB/RGBA supported");
-        if (photometric != PHOTOMETRIC_MINISBLACK &&
-            photometric != PHOTOMETRIC_MINISWHITE && photometric != PHOTOMETRIC_RGB)
-            fail(path, "unsupported photometric interpretation");
+        if (spp == 1) {
+            if (photometric != PHOTOMETRIC_MINISBLACK &&
+                photometric != PHOTOMETRIC_MINISWHITE)
+                fail(path, "one sample requires gray photometric metadata");
+        } else if (spp == 3) {
+            if (photometric != PHOTOMETRIC_RGB)
+                fail(path, "three samples require RGB photometric metadata");
+        } else if (spp == 4) {
+            if (photometric != PHOTOMETRIC_RGB)
+                fail(path, "four samples require RGB photometric metadata");
+            uint16_t extraCount = 0;
+            uint16_t* extraTypes = nullptr;
+            if (!TIFFGetField(tif_, TIFFTAG_EXTRASAMPLES,
+                              &extraCount, &extraTypes) ||
+                extraCount != 1 || !extraTypes)
+                fail(path, "RGBA requires exactly one alpha extra sample");
+            if (extraTypes[0] == EXTRASAMPLE_ASSOCALPHA)
+                associatedAlpha_ = true;
+            else if (extraTypes[0] != EXTRASAMPLE_UNASSALPHA)
+                fail(path, "unsupported TIFF extra sample; alpha association required");
+        } else {
+            fail(path, "only gray/RGB/RGBA supported");
+        }
 
         invert_ = photometric == PHOTOMETRIC_MINISWHITE;
         info_.width = w;
         info_.height = h;
         info_.channels = spp;
         info_.bitDepth = bps;
+        info_.alphaAssociation = spp == 4
+            ? AlphaAssociation::Unassociated : AlphaAssociation::None;
 
         uint32_t iccLen = 0;
         const void* iccData = nullptr;
@@ -55,6 +77,11 @@ public:
                              static_cast<const uint8_t*>(iccData) + iccLen);
         }
         scanline_.resize(TIFFScanlineSize64(tif_));
+        } catch (...) {
+            TIFFClose(tif_);
+            tif_ = nullptr;
+            throw;
+        }
     }
 
     ~TiffReader() override { if (tif_) TIFFClose(tif_); }
@@ -78,6 +105,19 @@ public:
             }
             if (invert_)
                 for (int64_t k = 0; k < rowVals; ++k) out[k] = 1.0f - out[k];
+            if (associatedAlpha_) {
+                for (int64_t x = 0; x < info_.width; ++x) {
+                    float* px = out + x * 4;
+                    const float alpha = px[3];
+                    if (alpha <= 0.0f) {
+                        px[0] = px[1] = px[2] = 0.0f;
+                    } else {
+                        px[0] = std::clamp(px[0] / alpha, 0.0f, 1.0f);
+                        px[1] = std::clamp(px[1] / alpha, 0.0f, 1.0f);
+                        px[2] = std::clamp(px[2] / alpha, 0.0f, 1.0f);
+                    }
+                }
+            }
             ++row_;
         }
     }
@@ -89,6 +129,7 @@ private:
     std::vector<uint8_t> scanline_;
     int64_t row_ = 0;
     bool invert_ = false;
+    bool associatedAlpha_ = false;
 };
 
 class TiffWriter final : public ImageWriter {

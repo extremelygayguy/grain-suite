@@ -56,6 +56,9 @@ test's presence in source is never recorded as a passing execution.
 | Build `grain_tests`, `GrainStudio`, and `graingen` after Task 28 | PASS | Single-update PNG transform setup, bounded profile policy, and constructor cleanup compiled through all image-reading clients. |
 | `./build/grain_tests` after Task 28 | PASS | Printed `all tests passed`; generated gray-alpha 8/16-bit and tRNS fixtures preserved alpha, Adam7 and Gray-profile promotion were rejected, and truncated input released its file. |
 | `git diff --check` and `python3 tools/audit_static.py --repo . --check` after Task 28 | PASS | No whitespace errors; 194 source/text files hashed, 23 preset JSON fixtures parsed, static source checks OK. |
+| Build `grain_tests`, `GrainStudio`, and `graingen` after Task 29 | PASS | TIFF alpha-association normalization and strict photometric/sample validation compiled through all image-reading clients. |
+| `./build/grain_tests` after Task 29 | PASS | Printed `all tests passed`; associated RGBA was normalized to straight colour at 8/16-bit, alpha-zero RGB was cleared, straight RGBA was preserved, invalid metadata was rejected, and output remained tagged unassociated. |
+| `git diff --check` and `python3 tools/audit_static.py --repo . --check` after Task 29 | PASS | No whitespace errors; 194 source/text files hashed, 23 preset JSON fixtures parsed, static source checks OK. |
 
 These are local macOS results, not a cross-platform bit-identity claim.
 
@@ -63,7 +66,7 @@ These are local macOS results, not a cross-platform bit-identity claim.
 
 `python3 tools/audit_static.py --repo . --check` completed successfully.
 The recorded source digest was
-`7243a25cb24d667bb6bad8511018028ff05f45f2cecda833aa07626333c4fd5a`.
+`3f7f0fd54d857c51d428a2e748e0d859bc4cb32dc9087b8230c04eacb3517361`.
 The digest is evidence of the inspected checkout, not a substitute for test
 execution or a cross-platform reproducibility claim.
 

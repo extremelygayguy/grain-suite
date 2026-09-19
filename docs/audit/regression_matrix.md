@@ -35,7 +35,7 @@ contract whose implementation or focused assertion is still absent.
 | 26 | SOURCE CHECKED | `testTask26GrainPlateUsesRenderPlan` compares the procedural mid-gray plate adapter with normal plan execution, checks A(original)/B(composite)/C(original) contexts, proves BasePointOps omission, and verifies tile sizes 64/127. |
 | 27 | SOURCE CHECKED | `testTask27MonochromeInvert` covers scalar values and amounts, layer opacity, safe mono dispatch, and explicit rejection by colour-only adjustments. |
 | 28 | SOURCE CHECKED | `testTask28PngTransformContract` covers 8/16-bit gray-alpha, gray+tRNS alpha, one update-info call, Adam7 rejection, Gray-ICC refusal on promoted RGBA, and constructor-failure cleanup. |
-| 29 | BLOCKED | No focused TIFF fixture covers associated/unassociated alpha and channel metadata. |
+| 29 | SOURCE CHECKED | `testTask29TiffAlphaAssociation` covers associated/unassociated RGBA at 8/16-bit, alpha-zero normalization, invalid channel metadata, and straight-alpha writer tagging. |
 | 30 | BLOCKED | No focused orientation fixture proves unsupported orientation is rejected before coordinate interpretation. |
 | 31 | BLOCKED | No writer fault-injection assertion proves final flush/close errors prevent staged export commit. |
 | 32 | SOURCE CHECKED | `testGrayscaleExport`, `testGrayAndAlphaChannels`: gamma choices and gray/alpha policy. |
