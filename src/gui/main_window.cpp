@@ -1075,10 +1075,12 @@ void MainWindow::rebuildEditor() {
     // stored value (the effective default when the key is absent - never
     // pre-rounded or clamped), and writes only when an edit is COMMITTED.
     // `effectiveDefault` overrides the descriptor default for controls whose
-    // neutral value depends on other state (a film stock).
+    // neutral value depends on other state (a film stock); `absentValue`
+    // overrides only what is shown when the key is absent.
     auto addNumeric = [this, &l, form](const QString& label, const char* model,
                                        const char* key, const char* variant = "",
-                                       std::optional<double> effectiveDefault = std::nullopt) {
+                                       std::optional<double> effectiveDefault = std::nullopt,
+                                       std::optional<double> absentValue = std::nullopt) {
         const ParameterSpec* found = findParameterSpec(model, key, variant);
         if (!found) {
             qWarning("no ParameterSpec for %s.%s[%s]", model, key, variant);
@@ -1086,7 +1088,10 @@ void MainWindow::rebuildEditor() {
         }
         ParameterSpec spec = *found;
         if (effectiveDefault) spec.def = *effectiveDefault;
-        auto* control = new NumericControl(spec, pval(l.params, key, spec.def));
+        // `absentValue` is what is SHOWN when the key is not stored (a legacy
+        // fallback); Reset still goes to spec.def.
+        auto* control = new NumericControl(
+            spec, pval(l.params, key, absentValue.value_or(spec.def)));
         connect(control, &NumericControl::valueCommitted, this,
                 [this, &l, key, spec](double v) {
                     l.params[key] = parameterJsonValue(spec, v);
@@ -1126,15 +1131,9 @@ void MainWindow::rebuildEditor() {
         addNumeric(QStringLiteral("Amplitude"), "filmGrain", "amplitude", "",
                    floatAsDecimal(defs.amplitude));
     } else if (l.type == "stochastic") {
-        form->addRow(QStringLiteral("Density"),
-                     sliderRow(0.01, 0.95, 2, pval(l.params, "density", 0.4), 0.4,
-                               set("density")));
-        form->addRow(QStringLiteral("Disc size min (px)"),
-                     sliderRow(0.5, 100, 1, pval(l.params, "discSizeMin", 1), 1,
-                               set("discSizeMin")));
-        form->addRow(QStringLiteral("Disc size max (px)"),
-                     sliderRow(0.5, 100, 1, pval(l.params, "discSizeMax", 8), 8,
-                               set("discSizeMax")));
+        addNumeric(QStringLiteral("Density"), "stochastic", "density");
+        addNumeric(QStringLiteral("Disc size min (px)"), "stochastic", "discSizeMin");
+        addNumeric(QStringLiteral("Disc size max (px)"), "stochastic", "discSizeMax");
         auto* colorNoise = new QCheckBox;
         colorNoise->setChecked(l.params.value("colorNoise", false));
         connect(colorNoise, &QCheckBox::toggled, this, [this, &l](bool on) {
@@ -1142,11 +1141,8 @@ void MainWindow::rebuildEditor() {
             rebuildStack();
         });
         form->addRow(QStringLiteral("Color noise"), colorNoise);
-        form->addRow(QStringLiteral("Color amount"),
-                     sliderRow(0, 1, 2, pval(l.params, "colorNoiseAmount", 0.3), 0.3,
-                               set("colorNoiseAmount")));
-        form->addRow(QStringLiteral("Amplitude"),
-                     sliderRow(0, 3, 2, pval(l.params, "amplitude", 1), 1, set("amplitude")));
+        addNumeric(QStringLiteral("Color amount"), "stochastic", "colorNoiseAmount");
+        addNumeric(QStringLiteral("Amplitude"), "stochastic", "amplitude");
     } else if (l.type == "spectral") {
         auto* spec = new QComboBox;
         for (const char* s : kSpectrumNames) spec->addItem(QString::fromUtf8(s));
@@ -1232,41 +1228,25 @@ void MainWindow::rebuildEditor() {
         form->addRow(QStringLiteral("Mark type"), markCombo);
         QString mark = sval("markType", "dot");
 
-        form->addRow(QStringLiteral("Size min (px)"),
-                     sliderRow(0.5, 32, 1, pval(l.params, "sizeMin", 1.5), 1.5,
-                               set("sizeMin")));
-        form->addRow(QStringLiteral("Size max (px)"),
-                     sliderRow(0.5, 32, 1, pval(l.params, "sizeMax", 4), 4,
-                               set("sizeMax")));
+        addNumeric(QStringLiteral("Size min (px)"), "pointillist", "sizeMin");
+        addNumeric(QStringLiteral("Size max (px)"), "pointillist", "sizeMax");
         if (mark == "polygon")
-            form->addRow(QStringLiteral("Vertices"),
-                         sliderRow(3, 12, 0, pval(l.params, "vertices", 5), 5,
-                                   set("vertices")));
+            addNumeric(QStringLiteral("Vertices"), "pointillist", "vertices");
         if (mark != "dot") {
-            form->addRow(QStringLiteral("Angle (°)"),
-                         sliderRow(0, 360, 0, pval(l.params, "angle", 0), 0,
-                                   set("angle")));
-            form->addRow(QStringLiteral("Angle range (°)"),
-                         sliderRow(0, 180, 0, pval(l.params, "angleRange", 180),
-                                   180, set("angleRange")));
+            addNumeric(QStringLiteral("Angle (°)"), "pointillist", "angle");
+            addNumeric(QStringLiteral("Angle range (°)"), "pointillist", "angleRange");
         }
-        double legacyWarp = pval(l.params, "warp", 0);
-        form->addRow(QStringLiteral("Warp min"),
-                     sliderRow(0, 1, 2, pval(l.params, "warpMin", legacyWarp),
-                               0, set("warpMin")));
-        form->addRow(QStringLiteral("Warp max"),
-                     sliderRow(0, 1, 2, pval(l.params, "warpMax", legacyWarp),
-                               0, set("warpMax")));
+        // The legacy single "warp" seeds both bounds while they are absent;
+        // Reset still returns to the descriptor default.
+        const double legacyWarp = pval(l.params, "warp", 0);
+        addNumeric(QStringLiteral("Warp min"), "pointillist", "warpMin", "",
+                   std::nullopt, legacyWarp);
+        addNumeric(QStringLiteral("Warp max"), "pointillist", "warpMax", "",
+                   std::nullopt, legacyWarp);
         if (mark == "line") {
-            form->addRow(QStringLiteral("Length min (px)"),
-                         sliderRow(1, 128, 0, pval(l.params, "lengthMin", 8),
-                                   8, set("lengthMin")));
-            form->addRow(QStringLiteral("Length max (px)"),
-                         sliderRow(1, 128, 0, pval(l.params, "lengthMax", 24),
-                                   24, set("lengthMax")));
-            form->addRow(QStringLiteral("Segments"),
-                         sliderRow(1, 8, 0, pval(l.params, "segments", 3), 3,
-                                   set("segments")));
+            addNumeric(QStringLiteral("Length min (px)"), "pointillist", "lengthMin");
+            addNumeric(QStringLiteral("Length max (px)"), "pointillist", "lengthMax");
+            addNumeric(QStringLiteral("Segments"), "pointillist", "segments");
             auto* radial = new QCheckBox;
             radial->setChecked(l.params.value("radial", false));
             connect(radial, &QCheckBox::toggled, this, [this, &l](bool on) {
@@ -1275,12 +1255,8 @@ void MainWindow::rebuildEditor() {
             });
             form->addRow(QStringLiteral("Radial direction"), radial);
         }
-        form->addRow(QStringLiteral("Spacing min (px)"),
-                     sliderRow(1, 64, 1, pval(l.params, "spacingMin", 3), 3,
-                               set("spacingMin")));
-        form->addRow(QStringLiteral("Spacing max (px)"),
-                     sliderRow(1, 128, 1, pval(l.params, "spacingMax", 20), 20,
-                               set("spacingMax")));
+        addNumeric(QStringLiteral("Spacing min (px)"), "pointillist", "spacingMin");
+        addNumeric(QStringLiteral("Spacing max (px)"), "pointillist", "spacingMax");
         auto* invert = new QCheckBox;
         invert->setChecked(l.params.value("invertTone", false));
         connect(invert, &QCheckBox::toggled, this, [this, &l](bool on) {
@@ -1288,9 +1264,7 @@ void MainWindow::rebuildEditor() {
             rebuildStack();
         });
         form->addRow(QStringLiteral("Invert tone response"), invert);
-        form->addRow(QStringLiteral("Phases"),
-                     sliderRow(1, 4, 0, pval(l.params, "phases", 1), 1,
-                               set("phases")));
+        addNumeric(QStringLiteral("Phases"), "pointillist", "phases");
 
         auto* colorCombo = new QComboBox;
         colorCombo->addItems({QStringLiteral("image"), QStringLiteral("fixed"),
@@ -1308,17 +1282,10 @@ void MainWindow::rebuildEditor() {
             form->addRow(QStringLiteral("Mark color"),
                          colorBtn("markColor", 0.1, 0.08, 0.06));
         if (sval("colorMode", "image") == QStringLiteral("jitter"))
-            form->addRow(QStringLiteral("Jitter"),
-                         sliderRow(0, 1, 2, pval(l.params, "jitter", 0.15),
-                                   0.15, set("jitter")));
+            addNumeric(QStringLiteral("Jitter"), "pointillist", "jitter");
         if (sval("colorMode", "image") == QStringLiteral("buckets")) {
-            form->addRow(QStringLiteral("Hue buckets"),
-                         sliderRow(3, 12, 0, pval(l.params, "buckets", 6), 6,
-                                   set("buckets")));
-            form->addRow(QStringLiteral("Bucket saturation"),
-                         sliderRow(0, 1, 2,
-                                   pval(l.params, "bucketSaturation", 0.5),
-                                   0.5, set("bucketSaturation")));
+            addNumeric(QStringLiteral("Hue buckets"), "pointillist", "buckets");
+            addNumeric(QStringLiteral("Bucket saturation"), "pointillist", "bucketSaturation");
         }
         form->addRow(QStringLiteral("Background"),
                      colorBtn("background", 0.96, 0.95, 0.92));
@@ -1346,12 +1313,8 @@ void MainWindow::rebuildEditor() {
         });
         form->addRow(QStringLiteral("Pre-blur"), pb);
         if (preBlur)
-            form->addRow(QStringLiteral("Blur radius (px)"),
-                         sliderRow(0.5, 12, 1, pval(l.params, "blurRadius", 3),
-                                   3, set("blurRadius")));
-        form->addRow(QStringLiteral("Shadow lift"),
-                     sliderRow(0, 0.8, 2, pval(l.params, "lift", 0.35), 0.35,
-                               set("lift")));
+            addNumeric(QStringLiteral("Blur radius (px)"), "inkStipple", "blurRadius");
+        addNumeric(QStringLiteral("Shadow lift"), "inkStipple", "lift");
         auto svalNoise = [&l](const char* key, const char* def) {
             return QString::fromStdString(l.params.value(key, std::string(def)));
         };
@@ -1369,24 +1332,12 @@ void MainWindow::rebuildEditor() {
         form->addRow(QStringLiteral("Seed noise"), noiseCombo);
         QString nt = svalNoise("noiseType", "white");
         if (nt == QStringLiteral("pink") || nt == QStringLiteral("value"))
-            form->addRow(QStringLiteral("Noise scale (px)"),
-                         sliderRow(1, 64, 0, pval(l.params, "noiseScale", 4),
-                                   4, set("noiseScale")));
-        form->addRow(QStringLiteral("Noise amount"),
-                     sliderRow(0, 2, 2, pval(l.params, "noiseAmount", 1), 1,
-                               set("noiseAmount")));
-        form->addRow(QStringLiteral("Dot growth (px)"),
-                     sliderRow(0, 6, 1, pval(l.params, "minRadius", 1.5), 1.5,
-                               set("minRadius")));
-        form->addRow(QStringLiteral("Ripple amount (px)"),
-                     sliderRow(0, 8, 1, pval(l.params, "rippleAmount", 2.5),
-                               2.5, set("rippleAmount")));
-        form->addRow(QStringLiteral("Ripple scale (px)"),
-                     sliderRow(2, 64, 0, pval(l.params, "rippleScale", 9), 9,
-                               set("rippleScale")));
-        form->addRow(QStringLiteral("Sharpen"),
-                     sliderRow(0, 2, 2, pval(l.params, "sharpen", 0.4), 0.4,
-                               set("sharpen")));
+            addNumeric(QStringLiteral("Noise scale (px)"), "inkStipple", "noiseScale");
+        addNumeric(QStringLiteral("Noise amount"), "inkStipple", "noiseAmount");
+        addNumeric(QStringLiteral("Dot growth (px)"), "inkStipple", "minRadius");
+        addNumeric(QStringLiteral("Ripple amount (px)"), "inkStipple", "rippleAmount");
+        addNumeric(QStringLiteral("Ripple scale (px)"), "inkStipple", "rippleScale");
+        addNumeric(QStringLiteral("Sharpen"), "inkStipple", "sharpen");
         auto svalInk = [&l](const char* key, const char* def) {
             return QString::fromStdString(l.params.value(key, std::string(def)));
         };
@@ -1470,35 +1421,16 @@ void MainWindow::rebuildEditor() {
                     QTimer::singleShot(0, this, [this] { rebuildEditor(); });
                 });
         form->addRow(QStringLiteral("Placement"), placeCombo);
-        form->addRow(QStringLiteral("Spacing (px)"),
-                     sliderRow(4, 64, 1, pval(l.params, "spacing", 16), 16,
-                               set("spacing")));
+        addNumeric(QStringLiteral("Spacing (px)"), "voronoiStipple", "spacing");
         if (svalP("placement", "relax") == QStringLiteral("adaptive"))
-            form->addRow(QStringLiteral("Hysteresis"),
-                         sliderRow(0.05, 1.5, 2,
-                                   pval(l.params, "hysteresis", 0.6), 0.6,
-                                   set("hysteresis")));
-        form->addRow(QStringLiteral("Max radius (px)"),
-                     sliderRow(0, 24, 1, pval(l.params, "maxRadius", 0), 0,
-                               set("maxRadius")));
-        form->addRow(QStringLiteral("Relax iterations"),
-                     sliderRow(0, 12, 0, pval(l.params, "iterations", 8), 8,
-                               set("iterations")));
-        form->addRow(QStringLiteral("Samples / site"),
-                     sliderRow(8, 96, 0, pval(l.params, "samples", 32), 32,
-                               set("samples")));
-        form->addRow(QStringLiteral("Dot scale"),
-                     sliderRow(0.25, 2, 2, pval(l.params, "dotScale", 1), 1,
-                               set("dotScale")));
-        form->addRow(QStringLiteral("Min radius (px)"),
-                     sliderRow(0, 4, 2, pval(l.params, "minRadius", 0.5), 0.5,
-                               set("minRadius")));
-        form->addRow(QStringLiteral("Jitter"),
-                     sliderRow(0, 1, 2, pval(l.params, "jitter", 1), 1,
-                               set("jitter")));
-        form->addRow(QStringLiteral("Tone gamma"),
-                     sliderRow(0.25, 4, 2, pval(l.params, "gamma", 1), 1,
-                               set("gamma")));
+            addNumeric(QStringLiteral("Hysteresis"), "voronoiStipple", "hysteresis");
+        addNumeric(QStringLiteral("Max radius (px)"), "voronoiStipple", "maxRadius");
+        addNumeric(QStringLiteral("Relax iterations"), "voronoiStipple", "iterations");
+        addNumeric(QStringLiteral("Samples / site"), "voronoiStipple", "samples");
+        addNumeric(QStringLiteral("Dot scale"), "voronoiStipple", "dotScale");
+        addNumeric(QStringLiteral("Min radius (px)"), "voronoiStipple", "minRadius");
+        addNumeric(QStringLiteral("Jitter"), "voronoiStipple", "jitter");
+        addNumeric(QStringLiteral("Tone gamma"), "voronoiStipple", "gamma");
         auto* invT = new QCheckBox;
         invT->setChecked(l.params.value("invertTone", false));
         invT->setToolTip(QStringLiteral(
@@ -1565,15 +1497,9 @@ void MainWindow::rebuildEditor() {
         });
         form->addRow(QStringLiteral("Dots over photo"), overV);
     } else if (l.type == "saltPepper") {
-        form->addRow(QStringLiteral("Amount"),
-                     sliderRow(0, 0.25, 3, pval(l.params, "amount", 0.03),
-                               0.03, set("amount")));
-        form->addRow(QStringLiteral("Salt / pepper balance"),
-                     sliderRow(0, 1, 2, pval(l.params, "balance", 0.5), 0.5,
-                               set("balance")));
-        form->addRow(QStringLiteral("Speck size (px)"),
-                     sliderRow(1, 4, 0, pval(l.params, "size", 1), 1,
-                               set("size")));
+        addNumeric(QStringLiteral("Amount"), "saltPepper", "amount");
+        addNumeric(QStringLiteral("Salt / pepper balance"), "saltPepper", "balance");
+        addNumeric(QStringLiteral("Speck size (px)"), "saltPepper", "size");
         auto* colorful = new QCheckBox;
         colorful->setChecked(l.params.value("colorful", false));
         colorful->setToolTip(QStringLiteral(

@@ -1182,16 +1182,42 @@ void testNumericControlMigration() {
         CHECK(n == 1);
         if (n != 1) std::printf("  %s.%s migrated %d times\n", e.m, e.k, n);
     }
-    // No sliderRow remains in the filmGrain or spectral/crystal branches.
+    // Task 42: the mark/stipple models - each scalar exactly once.
+    static const K kTask42[] = {
+        {"stochastic","density"},{"stochastic","discSizeMin"},{"stochastic","discSizeMax"},
+        {"stochastic","colorNoiseAmount"},{"stochastic","amplitude"},
+        {"pointillist","sizeMin"},{"pointillist","sizeMax"},{"pointillist","vertices"},
+        {"pointillist","angle"},{"pointillist","angleRange"},{"pointillist","warpMin"},
+        {"pointillist","warpMax"},{"pointillist","lengthMin"},{"pointillist","lengthMax"},
+        {"pointillist","segments"},{"pointillist","spacingMin"},{"pointillist","spacingMax"},
+        {"pointillist","phases"},{"pointillist","jitter"},{"pointillist","buckets"},
+        {"pointillist","bucketSaturation"},
+        {"inkStipple","blurRadius"},{"inkStipple","lift"},{"inkStipple","noiseScale"},
+        {"inkStipple","noiseAmount"},{"inkStipple","minRadius"},{"inkStipple","rippleAmount"},
+        {"inkStipple","rippleScale"},{"inkStipple","sharpen"},
+        {"voronoiStipple","spacing"},{"voronoiStipple","hysteresis"},{"voronoiStipple","maxRadius"},
+        {"voronoiStipple","iterations"},{"voronoiStipple","samples"},{"voronoiStipple","dotScale"},
+        {"voronoiStipple","minRadius"},{"voronoiStipple","jitter"},{"voronoiStipple","gamma"},
+        {"saltPepper","amount"},{"saltPepper","balance"},{"saltPepper","size"},
+    };
+    CHECK(sizeof(kTask42) / sizeof(kTask42[0]) == 41);
+    for (const K& e : kTask42) {
+        int n = 0;
+        for (const Call& c : calls) n += (c.model == e.m && c.key == e.k) ? 1 : 0;
+        CHECK(n == 1);
+        if (n != 1) std::printf("  %s.%s migrated %d times\n", e.m, e.k, n);
+    }
+    // No sliderRow remains anywhere in the filmGrain..saltPepper editor
+    // branches (Tasks 41 + 42); blur onward is Task 44's.
     auto segment = [&](const char* from, const char* to) {
         size_t a = src.find(from), b = src.find(to, a);
         return (a == std::string::npos || b == std::string::npos) ? std::string() : src.substr(a, b - a);
     };
-    std::string film = segment("if (l.type == \"filmGrain\") {", "} else if (l.type == \"stochastic\") {");
-    std::string spCr = segment("} else if (l.type == \"spectral\") {", "} else if (l.type == \"pointillist\") {");
-    CHECK(!film.empty() && !spCr.empty());
-    CHECK(film.find("sliderRow(") == std::string::npos);
-    CHECK(spCr.find("sliderRow(") == std::string::npos);
+    std::string marks = segment("if (l.type == \"filmGrain\") {", "} else if (l.type == \"blur\") {");
+    CHECK(!marks.empty());
+    CHECK(marks.find("sliderRow(") == std::string::npos);
+    // Legacy pointillist "warp" is only the displayed fallback, not Reset.
+    CHECK(src.find("std::nullopt, legacyWarp") != std::string::npos);
     // Commit-only: the migrated controls never connect valueLive to a rebuild.
     CHECK(src.find("valueLive") == std::string::npos);
     CHECK(src.find("&NumericControl::valueCommitted") != std::string::npos);
@@ -1209,6 +1235,21 @@ void testNumericControlMigration() {
     CHECK(j.dump() == R"({"grainSize":1.6,"layers":6})");
     CHECK(loadStackFromJson(R"({"grainLayers":[{"type":"crystal","parameters":)" +
                             j.dump() + "}]}").layers.size() == 1);
+
+    // Every count descriptor serialises as a JSON integer, and integer counts
+    // load through the engine for each Task 42 model.
+    for (const K& e : kTask42) {
+        const ParameterSpec* s = findParameterSpec(e.m, e.k);
+        CHECK(s != nullptr);
+        if (!s) continue;
+        nlohmann::json v = parameterJsonValue(*s, s->def);
+        CHECK(s->isCount() ? v.is_number_integer() : v.is_number_float());
+    }
+    CHECK(loadStackFromJson(R"({"grainLayers":[
+        {"type":"pointillist","parameters":{"markType":"polygon","vertices":6,"segments":4,
+                                            "phases":2,"buckets":7,"colorMode":"buckets"}},
+        {"type":"voronoiStipple","parameters":{"iterations":5,"samples":24}},
+        {"type":"saltPepper","parameters":{"size":2}}]})").layers.size() == 3);
 
     // Stock-dependent defaults: every stock's grainSize / colorSaturation /
     // amplitude, as a decimal, is a valid on-grid default for its descriptor.
