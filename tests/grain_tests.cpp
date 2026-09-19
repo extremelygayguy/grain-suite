@@ -236,6 +236,40 @@ void testCurve() {
     CHECK(fromPairs.points().size() == fromObjects.points().size());
     for (float t : {0.0f, 0.25f, 0.5f, 0.75f, 1.0f})
         CHECK(std::abs(fromPairs.eval(t) - fromObjects.eval(t)) < 1e-6f);
+    // Canonical knot set (Task 47): non-finite dropped, sorted, duplicate x
+    // resolved to the FIRST knot in input order, valid close knots kept.
+    {
+        std::vector<CurvePoint> in = {{1.0f, 1.0f}, {0.5f, 0.2f}, {0.0f, 0.0f},
+                                      {0.5f, 0.9f}, {std::nanf(""), 0.3f}};
+        auto c2 = canonicalCurvePoints(in);
+        CHECK(c2.size() == 3);
+        CHECK(c2[1].x == 0.5f && c2[1].y == 0.2f); // first duplicate wins
+        CHECK(c2[0].x < c2[1].x && c2[1].x < c2[2].x);
+        // Engine and editor consume the identical set.
+        Curve eng(in);
+        CHECK(eng.points().size() == c2.size());
+        for (size_t i = 0; i < c2.size(); ++i)
+            CHECK(eng.points()[i].x == c2[i].x && eng.points()[i].y == c2[i].y);
+        // Closely spaced valid knots are not thinned or re-spaced.
+        auto close = canonicalCurvePoints(
+            {{0.0f, 0.0f}, {0.5f, 0.4f}, {0.505f, 0.5f}, {0.51f, 0.6f}, {1.0f, 1.0f}});
+        CHECK(close.size() == 5);
+    }
+    // Drag interval never has lo > hi (std::clamp precondition), even for
+    // the .500/.505/.510 knots the old fixed 0.01 spacing inverted.
+    {
+        double lo = 0, hi = 0;
+        curveKnotDragInterval(0.500, 0.510, 0.505, lo, hi);
+        CHECK(lo <= hi);
+        CHECK(lo > 0.500 && hi < 0.510);
+        // No room between neighbours: x is held fixed.
+        curveKnotDragInterval(0.5, 0.5 + 2e-6, 0.5 + 1e-6, lo, hi);
+        CHECK(lo == hi && lo == 0.5 + 1e-6);
+        // Wide gap: the knot can still travel nearly the whole interval.
+        curveKnotDragInterval(0.0, 1.0, 0.5, lo, hi);
+        CHECK(lo < 0.001 && hi > 0.999);
+    }
+
     bool threw = false;
     try {
         curveFromJson(nlohmann::json::parse(R"([[0.0, 0.2]])"));

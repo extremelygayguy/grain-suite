@@ -5,15 +5,37 @@
 
 namespace grain {
 
-Curve::Curve(std::vector<CurvePoint> points) : points_(std::move(points)) {
-    std::sort(points_.begin(), points_.end(),
-              [](const CurvePoint& a, const CurvePoint& b) { return a.x < b.x; });
-    // Drop duplicate x to keep segments well-defined.
-    points_.erase(std::unique(points_.begin(), points_.end(),
-                              [](const CurvePoint& a, const CurvePoint& b) {
-                                  return std::abs(a.x - b.x) < 1e-6f;
-                              }),
-                  points_.end());
+std::vector<CurvePoint> canonicalCurvePoints(std::vector<CurvePoint> pts) {
+    pts.erase(std::remove_if(pts.begin(), pts.end(),
+                             [](const CurvePoint& p) {
+                                 return !std::isfinite(p.x) ||
+                                        !std::isfinite(p.y);
+                             }),
+              pts.end());
+    std::stable_sort(pts.begin(), pts.end(),
+                     [](const CurvePoint& a, const CurvePoint& b) {
+                         return a.x < b.x;
+                     });
+    // Drop duplicate x to keep segments well-defined; std::unique keeps the
+    // first of each run, which after the stable sort is the first in input.
+    pts.erase(std::unique(pts.begin(), pts.end(),
+                          [](const CurvePoint& a, const CurvePoint& b) {
+                              return std::abs(a.x - b.x) < kCurveKnotMergeEps;
+                          }),
+              pts.end());
+    return pts;
+}
+
+void curveKnotDragInterval(double prevX, double nextX, double curX,
+                           double& lo, double& hi) {
+    const double gap = 2.0 * static_cast<double>(kCurveKnotMergeEps);
+    lo = prevX + gap;
+    hi = nextX - gap;
+    if (!(lo <= hi)) lo = hi = curX; // no representable interior x: hold x
+}
+
+Curve::Curve(std::vector<CurvePoint> points)
+    : points_(canonicalCurvePoints(std::move(points))) {
 
     // Fritsch-Carlson monotone tangents.
     size_t n = points_.size();
