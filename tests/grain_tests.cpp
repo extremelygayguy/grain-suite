@@ -1975,6 +1975,341 @@ void testTask12PlanExecutor() {
     }
 }
 
+// ---- Task 13: no silent halo clipping ---------------------------------------
+
+// Reader/writer that count how much of the pipeline actually ran.
+class CountingReader final : public ImageReader {
+public:
+    CountingReader(int64_t w, int64_t h, int ch) : inner(w, h, ch, {}) {}
+    const ImageInfo& info() const override { return inner.info(); }
+    void readRows(int count, float* dst) override { ++reads; inner.readRows(count, dst); }
+    SamplesReader inner;
+    int reads = 0;
+};
+struct CountingWriter final : ImageWriter {
+    void writeRows(int count, const float* src) override {
+        ++writes;
+        data.insert(data.end(), src, src + static_cast<size_t>(count) * rowVals);
+    }
+    void finish() override {}
+    std::vector<float> data;
+    size_t rowVals = 0;
+    int writes = 0;
+};
+
+// Samples the context at +-margin (and the centre) and turns it into grain:
+// any halo that is clipped, shifted or mis-clamped changes the output.
+struct TapModel final : GrainModel {
+    TapModel(int margin_, const std::vector<float>* luma_, int64_t w_, int64_t h_)
+        : margin(margin_), luma(luma_), W(w_), H(h_) {}
+    int lumaMarginFor(int64_t) const override { return margin; }
+    static float grain(const std::vector<float>& L, int64_t W, int64_t H,
+                       int64_t x, int64_t y, int m) {
+        float sum = 0.0f;
+        for (int dy : {-m, 0, m})
+            for (int dx : {-m, 0, m}) {
+                const int64_t ex = std::clamp<int64_t>(x + dx, 0, W - 1);
+                const int64_t ey = std::clamp<int64_t>(y + dy, 0, H - 1);
+                sum += L[static_cast<size_t>(ey * W + ex)];
+            }
+        return 0.1f * (sum / 9.0f - 0.5f);
+    }
+    void render(const RenderRegion& r, const float* ctx, float* out) const override {
+        seenMargin = r.lumaMargin;
+        for (int y = 0; y < r.height; ++y)
+            for (int x = 0; x < r.width; ++x) {
+                float sum = 0.0f;
+                for (int dy : {-margin, 0, margin})
+                    for (int dx : {-margin, 0, margin})
+                        sum += ctx[static_cast<size_t>(y + r.lumaMargin + dy) * r.lumaStride +
+                                   static_cast<size_t>(x + r.lumaMargin + dx)];
+                const float g = 0.1f * (sum / 9.0f - 0.5f);
+                float* o = out + (static_cast<size_t>(y) * r.width + x) * 3;
+                o[0] = o[1] = o[2] = g;
+            }
+    }
+    int margin;
+    const std::vector<float>* luma;
+    int64_t W, H;
+    mutable std::atomic<int> seenMargin{-1};
+};
+
+// Exactly what blendGrainIntoTile computes for opacity 1, Add, no weighting.
+std::vector<float> tapOracle(const std::vector<float>& src, int64_t W, int64_t H,
+                             const std::vector<float>& L, int m) {
+    std::vector<float> out(src.size());
+    for (int64_t y = 0; y < H; ++y)
+        for (int64_t x = 0; x < W; ++x) {
+            const float g = TapModel::grain(L, W, H, x, y, m);
+            for (int c = 0; c < 3; ++c) {
+                const float px = src[static_cast<size_t>(y * W + x) * 3 + c];
+                const float blended = px + g;
+                out[static_cast<size_t>(y * W + x) * 3 + c] =
+                    std::clamp(px + (blended - px) * 1.0f, 0.0f, 1.0f);
+            }
+        }
+    return out;
+}
+
+// A model that only declares a margin (for the accounting helpers).
+struct MarginOnlyModel final : GrainModel {
+    explicit MarginOnlyModel(int m_) : m(m_) {}
+    int lumaMarginFor(int64_t) const override { return m; }
+    void render(const RenderRegion& r, const float*, float* out) const override {
+        seenMargin = r.lumaMargin;
+        for (int i = 0; i < r.width * r.height * 3; ++i) out[i] = 0.01f;
+    }
+    int m;
+    mutable std::atomic<int> seenMargin{-1};
+};
+
+void testTask13HaloBudget() {
+    const int64_t W = 100, H = 70;
+
+    // ---- checked context arithmetic ------------------------------------------
+    {
+        // Hand-computed for W=100, 3 channels, margin 612, tile 64, 1 worker,
+        // pass 0 of a single-pass plan (streams the source, one context).
+        ContextPlanRequest r;
+        r.width = 100; r.channels = 3; r.margin = 612; r.contexts = 1;
+        r.tile = 64; r.workers = 1; r.streamsSource = true;
+        ContextPlanBytes b = estimateContextBytes(r);
+        CHECK(b.planes == 1324ull * 1288ull * 4ull);   // (W+2m) x (tile+2m) luma
+        CHECK(b.band == 100ull * 64ull * 3ull * 4ull);
+        CHECK(b.window == 100ull * (64ull + 612ull) * 3ull * 4ull);
+        CHECK(b.transfer == 1324ull * 3ull * 4ull);
+        CHECK(b.workers == 64ull * 64ull * 16ull);
+        CHECK(b.total == 7790672ull);
+        r.wantColor = true; // + an RGB plane
+        CHECK(estimateContextBytes(r).planes == 1324ull * 1288ull * 16ull);
+
+        // 40k-edge shapes are arithmetic, not allocation: nothing is rejected
+        // for its long edge, and the totals are exact.
+        for (auto shape : {std::pair<int64_t, int64_t>{40000, 100}, {100, 40000}, {40000, 40000}}) {
+            ContextPlanRequest big;
+            big.width = shape.first; big.channels = 4; big.margin = 0;
+            big.contexts = 1; big.tile = 64; big.workers = 4; big.streamsSource = true;
+            ContextPlanBytes bb = estimateContextBytes(big);
+            CHECK(bb.band == static_cast<uint64_t>(shape.first) * 64ull * 4ull * 4ull);
+            CHECK(bb.total < kDefaultMaxContextBytes);
+            ContextGeometry g = chooseContextGeometry(big, 512, 4, kDefaultMaxContextBytes);
+            CHECK(g.tile == 512 && g.workers == 4);
+        }
+        // Voronoi-class margin on a 40k-wide image is representable: it needs
+        // hundreds of MiB of context, well inside the default budget.
+        {
+            ContextPlanRequest v;
+            v.width = 40000; v.channels = 3; v.margin = 612; v.contexts = 1;
+            v.tile = 1024; v.workers = 1; v.streamsSource = true;
+            CHECK(estimateContextBytes(v).total < kDefaultMaxContextBytes);
+        }
+        // Scratch disk for 40k x 40k x 4 channels: Float32 source 25.6e9 B,
+        // UNorm16 checkpoints 12.8e9 B each; peak is source + in + out.
+        CHECK(estimateScratchDiskBytes(40000, 40000, 4, 3, true, 2) == 51200000000ull);
+        CHECK(estimateScratchDiskBytes(40000, 40000, 4, 3, false, 0) == 25600000000ull);
+        CHECK(estimateScratchDiskBytes(40000, 40000, 4, 1, false, 0) == 0ull);
+
+        // Overflow is an explicit error, never a wrapped size.
+        {
+            ContextPlanRequest o;
+            o.width = 100000; o.channels = 4; o.margin = 100000;
+            o.contexts = INT_MAX; o.tile = 1024; o.workers = 1;
+            CHECK(throwsException([&] { estimateContextBytes(o); }));
+            bool threw = false;
+            try {
+                chooseContextGeometry(o, 1024, 1, kDefaultMaxContextBytes);
+            } catch (const ContextBudgetError& e) {
+                threw = e.requestedBytes == UINT64_MAX;
+            }
+            CHECK(threw);
+            ContextPlanRequest wide; // padded width cannot fit an int
+            wide.width = 1ll << 40; wide.channels = 3; wide.margin = 4;
+            wide.contexts = 1; wide.tile = 64;
+            bool unrep = false;
+            try {
+                estimateContextBytes(wide);
+            } catch (const ContextBudgetError& e) {
+                unrep = e.requestedBytes == UINT64_MAX;
+            }
+            CHECK(unrep);
+        }
+        // Declared margins: zero valid, negative and absurd refused.
+        CHECK(!throwsException([] { validateModelMargin(0, "layer 0"); }));
+        CHECK(!throwsException([] { validateModelMargin(kMaxContextMargin, "layer 0"); }));
+        CHECK(throwsException([] { validateModelMargin(-1, "layer 0"); }));
+        CHECK(throwsException([] { validateModelMargin(kMaxContextMargin + 1, "layer 0"); }));
+    }
+
+    // ---- the accounting helpers no longer clip -------------------------------
+    for (int m : {511, 512, 513, 612, 4000}) {
+        GrainStack stack;
+        stack.layers.push_back(execLayer(std::make_shared<MarginOnlyModel>(m), false));
+        CHECK(stackLumaMargin(stack, W) == m);   // was min(m, 512)
+        CHECK(stackTotalGrow(stack, W) == m);
+    }
+    {
+        GrainStack neg;
+        neg.layers.push_back(execLayer(std::make_shared<MarginOnlyModel>(-5), false));
+        CHECK(throwsException([&] { stackLumaMargin(neg, W); }));
+        CHECK(throwsException([&] { preflightRenderPlan(makeRenderPlan(neg), neg, W, H, 3); }));
+    }
+
+    // ---- the model receives exactly the context it declared -----------------
+    {
+        SamplesReader src(W, H, 3, {});
+        const std::vector<float> srcLuma = lumaOf(src.floats(), W * H, 3);
+        for (int m : {0, 1, 511, 512, 513, 612, 1500}) {
+            const std::vector<float> want = tapOracle(src.floats(), W, H, srcLuma, m);
+            for (int tile : {64, 127, 512}) {
+                auto model = std::make_shared<TapModel>(m, &srcLuma, W, H);
+                GrainStack stack;
+                stack.layers.push_back(execLayer(model, false));
+                RenderPreflight pre = preflightRenderPlan(makeRenderPlan(stack), stack, W, H, 3,
+                                                          fakeStoreOptions(tile));
+                CHECK(pre.passes.size() == 1 && pre.passes[0].margin == m);
+                std::vector<float> got = runExec(stack, W, H, 3, fakeStoreOptions(tile));
+                CHECK(model->seenMargin == m); // 612 reaches the model as 612
+                const bool same = got == want; // halo intact, bit for bit
+                CHECK(same);
+                if (!same) std::printf("  ^ tap margin=%d tile=%d\n", m, tile);
+            }
+        }
+    }
+
+    // ---- an insufficient budget fails explicitly, before anything runs -------
+    {
+        SamplesReader srcRef(W, H, 3, {});
+        const std::vector<float> srcLuma = lumaOf(srcRef.floats(), W * H, 3);
+        const int m = 612;
+        const std::vector<float> want = tapOracle(srcRef.floats(), W, H, srcLuma, m);
+        GrainStack stack;
+        auto model = std::make_shared<TapModel>(m, &srcLuma, W, H);
+        stack.layers.push_back(execLayer(model, false));
+        const uint64_t minReq = 7790672ull; // hand-computed above for tile 64, 1 worker
+
+        // One byte short of the smallest legal band: refused with the
+        // requested bytes in the error; nothing was read or written.
+        {
+            RenderExecutionOptions ro = fakeStoreOptions(64);
+            ro.maxContextBytes = minReq - 1;
+            CountingReader reader(W, H, 3);
+            CountingWriter writer;
+            writer.rowVals = W * 3;
+            ColorManager cm({}, 3);
+            bool threw = false;
+            uint64_t requested = 0;
+            std::string msg;
+            try {
+                executeRenderPlan(makeRenderPlan(stack), stack, reader, writer, cm, ro);
+            } catch (const ContextBudgetError& e) {
+                threw = true;
+                requested = e.requestedBytes;
+                msg = e.what();
+                CHECK(e.margin == m && e.limitBytes == minReq - 1);
+            }
+            CHECK(threw);
+            CHECK(requested == minReq);
+            CHECK(msg.find(std::to_string(minReq)) != std::string::npos);
+            CHECK(reader.reads == 0 && writer.writes == 0);
+            CHECK(model->seenMargin == -1); // the model never rendered a smaller halo
+        }
+        // Exactly the minimum: succeeds with the band shrunk to 64 rows and
+        // the full 612 px halo, identical to the unconstrained render.
+        {
+            RenderExecutionOptions ro = fakeStoreOptions(512);
+            ro.maxContextBytes = minReq;
+            RenderPreflight pre = preflightRenderPlan(makeRenderPlan(stack), stack, W, H, 3, ro);
+            CHECK(pre.passes[0].margin == m && pre.passes[0].tile == 64 && pre.passes[0].workers == 1);
+            CHECK(pre.passes[0].bytes == minReq);
+            std::vector<float> got = runExec(stack, W, H, 3, ro);
+            CHECK(model->seenMargin == m);
+            CHECK(got == want);
+            RenderExecutionOptions roo = fakeStoreOptions(512); // default budget
+            RenderPreflight preFull = preflightRenderPlan(makeRenderPlan(stack), stack, W, H, 3, roo);
+            CHECK(preFull.passes[0].tile > 64 && preFull.passes[0].margin == m);
+            CHECK(runExec(stack, W, H, 3, roo) == got); // tile-invariant with halo > tile
+        }
+        // A 4000 px request under a tiny budget: refused, requested bytes reported.
+        {
+            GrainStack huge;
+            huge.layers.push_back(execLayer(std::make_shared<MarginOnlyModel>(4000), false));
+            RenderExecutionOptions ro = fakeStoreOptions(64);
+            ro.maxContextBytes = 1 << 20;
+            CountingReader reader(W, H, 3);
+            CountingWriter writer;
+            writer.rowVals = W * 3;
+            ColorManager cm({}, 3);
+            bool threw = false;
+            try {
+                executeRenderPlan(makeRenderPlan(huge), huge, reader, writer, cm, ro);
+            } catch (const ContextBudgetError& e) {
+                threw = e.requestedBytes > (1u << 20) && e.margin == 4000 &&
+                        std::string(e.what()).find(std::to_string(e.requestedBytes)) !=
+                            std::string::npos;
+            }
+            CHECK(threw);
+            CHECK(reader.reads == 0 && writer.writes == 0);
+        }
+    }
+
+    // ---- the real Voronoi default asks for 612 and keeps it -----------------
+    {
+        VoronoiStippleParams vp;
+        vp.placement = VoronoiPlacement::Adaptive; // spacing 16, 8 iterations, Auto max
+        auto voronoi = std::make_shared<VoronoiStipple>(vp);
+        CHECK(voronoi->lumaMarginFor(96) == 612);
+        GrainStack stack;
+        stack.layers.push_back(execLayer(voronoi, false));
+        RenderExecutionOptions ro = fakeStoreOptions(64);
+        RenderPreflight pre = preflightRenderPlan(makeRenderPlan(stack), stack, 96, 64, 3, ro);
+        CHECK(pre.passes[0].margin == 612); // not the old 512
+        std::vector<float> out = runExec(stack, 96, 64, 3, ro);
+        CHECK(out.size() == 96u * 64u * 3u);
+        // Under a budget below its smallest band the same stack is refused.
+        RenderExecutionOptions tiny = ro;
+        tiny.maxContextBytes = 1 << 20;
+        CHECK(throwsException([&] { runExec(stack, 96, 64, 3, tiny); }));
+    }
+
+    // ---- the legacy plate and crop paths no longer clip either ---------------
+    {
+        auto probe = std::make_shared<MarginOnlyModel>(612);
+        GrainStack stack;
+        stack.layers.push_back(execLayer(probe, false));
+        CountingWriter plate;
+        plate.rowVals = 64 * 3;
+        PipelineOptions po;
+        po.tileSize = 64;
+        po.threads = 1;
+        renderGrainPlate(64, 64, plate, stack, po);
+        CHECK(probe->seenMargin == 612);
+        CHECK(plate.data.size() == 64u * 64u * 3u);
+
+        auto cropProbe = std::make_shared<MarginOnlyModel>(612);
+        GrainStack cs;
+        cs.layers.push_back(execLayer(cropProbe, false));
+        const int grow = stackTotalGrow(cs, 200);
+        CHECK(grow == 612);
+        RenderRegion core{40, 30, 40, 40, 200, 160};
+        const int bw = core.width + 2 * grow, bh = core.height + 2 * grow;
+        std::vector<float> big(static_cast<size_t>(bw) * bh * 3, 0.5f);
+        renderStackOnCrop(big.data(), core, 3, cs, 64, 1);
+        CHECK(cropProbe->seenMargin == 612);
+    }
+
+    // ---- processBand: never less context than declared -----------------------
+    {
+        auto need8 = std::make_shared<MarginOnlyModel>(8);
+        GrainStack stack;
+        stack.layers.push_back(execLayer(need8, false));
+        std::vector<float> px(32u * 32u * 3u, 0.5f);
+        RenderRegion region{0, 0, 32, 32, 32, 32};
+        CHECK(throwsException([&] {
+            applyGrainToRegion(px.data(), region, 3, stack, 64, 1, nullptr, 0, nullptr);
+        }));
+    }
+}
+
 void testRngDeterminism() {
     CHECK(hashCoords(1, 5, -7, 3) == hashCoords(1, 5, -7, 3));
     CHECK(hashCoords(1, 5, -7, 3) != hashCoords(2, 5, -7, 3));
@@ -3062,6 +3397,7 @@ int main() {
     testRasterStore();
     testRasterStoreSampleSizes();
     testTask12PlanExecutor();
+    testTask13HaloBudget();
     testRngDeterminism();
     testColorRoundTrip();
     testCurve();

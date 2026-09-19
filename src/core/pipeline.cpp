@@ -176,6 +176,13 @@ void processBand(float* band, int64_t width, int bandH, int channels,
                     continue;
                 }
                 if (!layer.model) continue;
+                // A model must never be handed less context than it declared.
+                if (layer.model->lumaMarginFor(imgW) > margin)
+                    throw std::logic_error(
+                        "processBand: layer '" + layer.type + "' declares " +
+                        std::to_string(layer.model->lumaMarginFor(imgW)) +
+                        " px of context but was supplied " +
+                        std::to_string(margin));
                 RenderRegion region{bandX0 + x0, y0, tw, bandH, imgW, imgH};
                 region.draft = draft;
                 region.renderScale = renderScale;
@@ -226,11 +233,18 @@ void processBand(float* band, int64_t width, int bandH, int channels,
 } // namespace
 
 int stackLumaMargin(const GrainStack& stack, int64_t imageWidth) {
+    // The largest context any active model declares — exactly. There is no
+    // ceiling here: a model receives the context it asked for or the render
+    // is refused by the budget checks (core/resource_limits.h).
     int m = 0;
-    for (const GrainLayer& layer : stack.layers)
-        if (layer.enabled && layer.model && layer.opacity > 0.0f)
-            m = std::max(m, layer.model->lumaMarginFor(imageWidth));
-    return std::min(m, 512);
+    for (size_t i = 0; i < stack.layers.size(); ++i) {
+        const GrainLayer& layer = stack.layers[i];
+        if (!layer.enabled || !layer.model || layer.opacity <= 0.0f) continue;
+        const int mm = layer.model->lumaMarginFor(imageWidth);
+        validateModelMargin(mm, "layer " + std::to_string(i) + " (" + layer.type + ")");
+        m = std::max(m, mm);
+    }
+    return m;
 }
 
 bool stackWantsColor(const GrainStack& stack) {
@@ -259,10 +273,16 @@ std::vector<GrainStack> splitIntoPasses(const GrainStack& stack) {
 }
 
 int stackTotalGrow(const GrainStack& stack, int64_t imageWidth) {
-    int total = 0;
+    int64_t total = 0;
     for (const GrainStack& pass : splitIntoPasses(stack))
         total += stackLumaMargin(pass, imageWidth);
-    return total;
+    if (total > kMaxContextMargin)
+        throw ContextBudgetError(
+            "the stack's passes together need " + std::to_string(total) +
+                " px of context, more than the supported " +
+                std::to_string(kMaxContextMargin),
+            UINT64_MAX, 0, static_cast<int>(std::min<int64_t>(total, INT_MAX)));
+    return static_cast<int>(total);
 }
 
 void renderStackOnCrop(float* pixels, const RenderRegion& coreRegion,
@@ -310,9 +330,26 @@ void renderStackOnCrop(float* pixels, const RenderRegion& coreRegion,
         const float* lumaPtr = nullptr;
         const float* colorPtr = nullptr;
         if (m > 0) {
-            int pw = ext.width + 2 * m, ph = ext.height + 2 * m;
+            const bool wantColor = stackWantsColor(passes[i]);
+            // The context plane is allocated at its full declared size or
+            // refused explicitly; it is never clipped.
+            const uint64_t pwU = checkedAdd(static_cast<uint64_t>(ext.width),
+                                            2ull * static_cast<uint64_t>(m));
+            const uint64_t phU = checkedAdd(static_cast<uint64_t>(ext.height),
+                                            2ull * static_cast<uint64_t>(m));
+            const uint64_t planeBytes =
+                checkedMul(checkedMul(pwU, phU), wantColor ? 16 : 4);
+            if (pwU > static_cast<uint64_t>(INT_MAX) || phU > static_cast<uint64_t>(INT_MAX) ||
+                planeBytes > kDefaultMaxContextBytes)
+                throw ContextBudgetError(
+                    "crop render needs " + std::to_string(planeBytes) +
+                        " bytes of context (margin " + std::to_string(m) +
+                        " px around a " + std::to_string(ext.width) + "x" +
+                        std::to_string(ext.height) + " region); the limit is " +
+                        std::to_string(kDefaultMaxContextBytes) + " bytes",
+                    planeBytes, kDefaultMaxContextBytes, m);
+            int pw = static_cast<int>(pwU), ph = static_cast<int>(phU);
             lumaPlane.resize(static_cast<size_t>(pw) * ph);
-            bool wantColor = stackWantsColor(passes[i]);
             if (wantColor) colorPlane.resize(lumaPlane.size() * 3);
             for (int y = 0; y < ph; ++y) {
                 int64_t gy = std::clamp<int64_t>(ext.y0 - m + y, 0,
@@ -518,18 +555,14 @@ void buildContextPlanes(ContextPlanes& cp, int m, bool wantColor, int64_t y0,
 
 } // namespace
 
-void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
-                       ImageReader& source, ImageWriter& dest,
-                       const ColorManager& cm, const RenderExecutionOptions& ro,
-                       RenderExecutionStats* stats) {
+RenderPreflight preflightRenderPlan(const RenderPlan& plan, const GrainStack& stack,
+                                    int64_t width, int64_t height, int channels,
+                                    const RenderExecutionOptions& ro) {
     const PipelineOptions& opt = ro.pipeline;
     validatePipelineOptions(opt);
-    const ImageInfo& info = source.info();
-    validateImageShape(info.width, info.height, info.channels);
+    validateImageShape(width, height, channels);
     if (ro.scratchPageRows <= 0)
         throw std::invalid_argument("executeRenderPlan: scratchPageRows must be positive");
-    const int64_t W = info.width, H = info.height;
-    const int C = info.channels;
 
     for (const RenderPlanStage& st : plan.stages) {
         if (st.layerIndex >= stack.layers.size())
@@ -539,6 +572,91 @@ void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
             (st.kind == PlanStageKind::Adjustment && !l.adjustment))
             throw std::invalid_argument("executeRenderPlan: plan does not match the stack");
     }
+
+    RenderPreflight pre;
+    const size_t nPasses = std::max<size_t>(1, plan.passes.size());
+    // The original is needed after pass 0 only if some later pass reads it;
+    // pass 0 always has it in its own rolling window.
+    for (const RenderPlanStage& st : plan.stages)
+        if (st.pass > 0 && st.kind == PlanStageKind::Model &&
+            st.modelContextId == plan.sourceId) {
+            pre.needsSourceStore = true;
+            pre.lastSourcePass = std::max<size_t>(pre.lastSourcePass, st.pass);
+        }
+
+    const int hw = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+    const int desiredWorkers = opt.threads > 0 ? opt.threads : hw;
+
+    for (size_t pass = 0; pass < nPasses; ++pass) {
+        const uint32_t firstStage = plan.passes.empty() ? 0 : plan.passes[pass].firstStage;
+        const uint32_t stageCount = plan.passes.empty() ? 0 : plan.passes[pass].stageCount;
+
+        PassPreflight pp;
+        pp.stageMargins.assign(stageCount, 0);
+        bool anySourceCtx = false, anyCompositeCtx = false;
+        for (uint32_t k = 0; k < stageCount; ++k) {
+            const RenderPlanStage& st = plan.stages[firstStage + k];
+            if (st.kind != PlanStageKind::Model) continue;
+            const GrainLayer& layer = stack.layers[st.layerIndex];
+            const int mm = layer.model->lumaMarginFor(width);
+            validateModelMargin(mm, "layer " + std::to_string(st.layerIndex) + " (" +
+                                        layer.type + ")");
+            pp.stageMargins[k] = mm;
+            pp.margin = std::max(pp.margin, mm);
+            if (mm > 0 && layer.model->wantsColorContext()) pp.wantColor = true;
+            (st.modelContextId == plan.sourceId ? anySourceCtx : anyCompositeCtx) = true;
+        }
+
+        ContextPlanRequest req;
+        req.width = width;
+        req.channels = channels;
+        req.margin = pp.margin;
+        req.wantColor = pp.wantColor;
+        req.contexts = (anySourceCtx ? 1 : 0) + (anyCompositeCtx ? 1 : 0);
+        // In pass 0 the source and the pass input are the same plane.
+        if (pass == 0 && req.contexts > 1) req.contexts = 1;
+        req.streamsSource = pass == 0;
+        req.writesCheckpoint = pass + 1 < nPasses;
+        req.readsCheckpoint = pass > 0;
+        const int desiredTile = std::clamp(2 * pp.margin, std::max(64, opt.tileSize), 1024);
+        try {
+            const ContextGeometry g = chooseContextGeometry(
+                req, desiredTile, desiredWorkers, ro.maxContextBytes);
+            pp.tile = g.tile;
+            pp.workers = g.workers;
+            pp.bytes = g.bytes.total;
+        } catch (const ContextBudgetError& e) {
+            throw ContextBudgetError("pass " + std::to_string(pass) + ": " + e.what(),
+                                     e.requestedBytes, e.limitBytes, e.margin);
+        }
+        pre.passes.push_back(std::move(pp));
+    }
+    pre.scratchDiskBytes = estimateScratchDiskBytes(width, height, channels, nPasses,
+                                                    pre.needsSourceStore, pre.lastSourcePass);
+    return pre;
+}
+
+void preflightApplyGrain(const GrainStack& stack, const ImageInfo& info,
+                         const PipelineOptions& options) {
+    validatePipelineOptions(options);
+    if (isEffectiveIdentity(stack)) return; // streams straight through: no context
+    RenderExecutionOptions ro;
+    ro.pipeline = options;
+    preflightRenderPlan(makeRenderPlan(stack), stack, info.width, info.height,
+                        info.channels, ro);
+}
+
+void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
+                       ImageReader& source, ImageWriter& dest,
+                       const ColorManager& cm, const RenderExecutionOptions& ro,
+                       RenderExecutionStats* stats) {
+    const PipelineOptions& opt = ro.pipeline;
+    const ImageInfo& info = source.info();
+    const int64_t W = info.width, H = info.height;
+    const int C = info.channels;
+    // Everything that can fail for lack of context or memory fails HERE,
+    // before the source is read or the destination written.
+    const RenderPreflight pre = preflightRenderPlan(plan, stack, W, H, C, ro);
 
     RenderExecutionStats local;
     RenderExecutionStats& S = stats ? *stats : local;
@@ -567,19 +685,9 @@ void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
                 std::max(S.peakResidentCacheBytes, st->residentCacheBytes());
     };
 
-    const size_t nPasses = std::max<size_t>(1, plan.passes.size());
-
-    // The original is needed after pass 0 only if some later pass reads it;
-    // pass 0 always has it in its own rolling window. When it is needed it
-    // is materialised once, as Float32, while pass 0 streams it in.
-    bool needSourceStore = false;
-    size_t lastSourcePass = 0;
-    for (const RenderPlanStage& st : plan.stages)
-        if (st.pass > 0 && st.kind == PlanStageKind::Model &&
-            st.modelContextId == plan.sourceId) {
-            needSourceStore = true;
-            lastSourcePass = std::max<size_t>(lastSourcePass, st.pass);
-        }
+    const size_t nPasses = pre.passes.size();
+    const bool needSourceStore = pre.needsSourceStore;
+    const size_t lastSourcePass = pre.lastSourcePass;
 
     std::unique_ptr<RasterStore> sourceStore, inputStore;
     if (needSourceStore) {
@@ -595,43 +703,14 @@ void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
         const uint32_t stageCount =
             plan.passes.empty() ? 0 : plan.passes[pass].stageCount;
 
-        // Pass-wide context margin (the legacy rule: the largest margin any
-        // model in the pass asks for, unclipped) and per-stage margins.
-        std::vector<int> stageMargin(stageCount, 0);
-        int m = 0;
-        bool wantColor = false;
-        for (uint32_t k = 0; k < stageCount; ++k) {
-            const RenderPlanStage& st = plan.stages[firstStage + k];
-            if (st.kind != PlanStageKind::Model) continue;
-            const GrainModel& model = *stack.layers[st.layerIndex].model;
-            stageMargin[k] = std::max(0, model.lumaMarginFor(W));
-            m = std::max(m, stageMargin[k]);
-            if (stageMargin[k] > 0 && model.wantsColorContext()) wantColor = true;
-        }
-        const int tile = std::clamp(2 * m, std::max(64, opt.tileSize), 1024);
-
-        // Explicit resource check instead of silently clipping context.
-        {
-            const uint64_t ps = checkedAdd(static_cast<uint64_t>(W),
-                                           2ull * static_cast<uint64_t>(m));
-            const uint64_t prow = checkedAdd(static_cast<uint64_t>(tile),
-                                             2ull * static_cast<uint64_t>(m));
-            uint64_t planeBytes = checkedMul(checkedMul(ps, prow),
-                                             static_cast<uint64_t>(wantColor ? 4 : 1) * 4);
-            const uint64_t contexts = pass == 0 ? 1 : 2;
-            const uint64_t bandBytes = checkedMul(
-                checkedMul(static_cast<uint64_t>(W), static_cast<uint64_t>(tile)),
-                static_cast<uint64_t>(C) * 4);
-            const uint64_t need =
-                checkedAdd(checkedMul(planeBytes, contexts), bandBytes);
-            if (need > ro.maxContextBytes)
-                throw std::runtime_error(
-                    "render plan: pass " + std::to_string(pass) + " needs " +
-                    std::to_string(need) + " bytes of context (margin " +
-                    std::to_string(m) + " px on a " + std::to_string(W) +
-                    " px wide image), over the " +
-                    std::to_string(ro.maxContextBytes) + " byte limit");
-        }
+        // Geometry decided by the preflight: the pass-wide context margin is
+        // exactly the largest any model declares (never clipped); only the
+        // band height and worker count may have been reduced to fit.
+        const PassPreflight& pp = pre.passes[pass];
+        const std::vector<int>& stageMargin = pp.stageMargins;
+        const int m = pp.margin;
+        const bool wantColor = pp.wantColor;
+        const int tile = pp.tile;
 
         std::unique_ptr<StorePlane> inStore, srcStore;
         PlaneSource* inPlane = &stream;
@@ -676,10 +755,7 @@ void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
             auto runTiles = [&](auto&& body) {
                 const int tilesX = static_cast<int>((W + tile - 1) / tile);
                 std::atomic<int> next{0};
-                int n = opt.threads > 0
-                            ? opt.threads
-                            : static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
-                n = std::min(n, tilesX);
+                const int n = std::min(pp.workers, tilesX);
                 runWorkers(n, [&](std::stop_token stoken) {
                     std::vector<float> grainBuf, lumaBuf;
                     for (int t = next.fetch_add(1); t < tilesX; t = next.fetch_add(1)) {
@@ -737,6 +813,9 @@ void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
                                             static_cast<size_t>(x0 + xx + m)];
                         lumaPtr = lumaBuf.data();
                     }
+                    // The adapter contract: never less context than declared.
+                    if (mm > 0 && region.lumaMargin < mm)
+                        throw std::logic_error("executeRenderPlan: supplied context is smaller than the model declared");
                     layer.model->render(region, lumaPtr, grainBuf.data());
                     blendGrainIntoTile(layer, band.data(), W, bh, x0, tw, C,
                                        grainBuf.data());
@@ -823,9 +902,25 @@ void renderGrainPlate(int64_t width, int64_t height, ImageWriter& writer,
     // Same adaptive tiling as applyGrain: fewer, larger tiles when the
     // stack's context margins are deep. Output is tile-size invariant.
     const int growAll = stackTotalGrow(stack, width);
-    const int tileSize =
-        std::clamp(2 * growAll, std::max(64, opt.tileSize), 1024);
     const int m = stackLumaMargin(stack, width);
+    // Same budget as the plan executor (kDefaultMaxContextBytes): the
+    // plate's context planes are allocated at their full declared size or
+    // the render is refused up front; only the band height and worker count
+    // may shrink to fit.
+    ContextPlanRequest req;
+    req.width = width;
+    req.channels = ch;
+    req.margin = m;
+    req.wantColor = m > 0 && stackWantsColor(stack);
+    req.contexts = m > 0 ? 1 : 0;
+    const int desiredWorkers =
+        opt.threads > 0 ? opt.threads
+                        : static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+    const ContextGeometry geo = chooseContextGeometry(
+        req, std::clamp(2 * growAll, std::max(64, opt.tileSize), 1024),
+        desiredWorkers, kDefaultMaxContextBytes);
+    const int tileSize = geo.tile;
+    const int plateThreads = geo.workers;
     std::vector<float> band(static_cast<size_t>(width) * tileSize * ch);
     // The plate's underlying field is constant mid-gray, so the padded
     // luma/color context for neighborhood layers is a constant plane.
@@ -841,7 +936,7 @@ void renderGrainPlate(int64_t width, int64_t height, ImageWriter& writer,
         std::fill(band.begin(),
                   band.begin() + static_cast<size_t>(width) * bh * ch, 0.5f);
         processBand(band.data(), width, bh, ch, 0, y0, width, height, stack,
-                    tileSize, opt.threads,
+                    tileSize, plateThreads,
                     m > 0 ? lumaPlane.data() : nullptr, m,
                     colorPlane.empty() ? nullptr : colorPlane.data());
         writer.writeRows(bh, band.data());

@@ -137,6 +137,10 @@ int cmdApply(const Args& a) {
     if (info.width * info.height > 50LL * 1000 * 1000)
         std::fprintf(stderr, "note: >50MP image on CPU; this may take a while\n");
 
+    // Refuse a plan whose declared context cannot fit BEFORE the output file
+    // is created or truncated.
+    preflightApplyGrain(stack, info, pipelineOptions(a));
+
     WriterOptions wopt;
     wopt.bitDepth = a.bitDepth ? a.bitDepth : info.bitDepth;
     wopt.dpi = a.dpi;

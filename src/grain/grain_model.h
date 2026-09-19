@@ -42,8 +42,14 @@ public:
 
     // Neighborhood models (e.g. halation's highlight blur) return the
     // padding they need around the region, in region pixels. The pipeline
-    // then supplies edge-clamped luma of the *input image* with that
-    // margin; margin-0 models receive the running composite's luma instead.
+    // supplies edge-clamped luma of the model's selected context image (the
+    // post-base original or the running composite, as the render plan says)
+    // padded by AT LEAST this margin on every side — never less: a request
+    // is honoured in full or the render is refused before it starts
+    // (core/resource_limits.h). RenderRegion::lumaMargin can exceed the
+    // declared value when another model in the same pass declares more.
+    // Margin-0 models receive an unpadded luma tile of the same selected
+    // context, not of whatever the composite happens to be.
     virtual int lumaMarginFor(int64_t /*imageWidth*/) const { return 0; }
 
     // Models that sample the input image's *color* (e.g. pointillist marks

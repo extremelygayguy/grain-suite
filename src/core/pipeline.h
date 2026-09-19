@@ -25,6 +25,12 @@ struct PipelineOptions {
     std::function<void(int64_t, int64_t)> progress;
 };
 
+// Default cap on the working memory one pass may need (context planes, band
+// buffers and per-worker tiles; not the RasterStore caches, which have their
+// own soft budget). The one and only context-memory limit: every path that
+// sizes a context window checks against it.
+inline constexpr uint64_t kDefaultMaxContextBytes = 4ull << 30;
+
 // How executeRenderPlan stores what it must keep between passes.
 struct RenderExecutionOptions {
     PipelineOptions pipeline; // tileSize, threads, progress
@@ -32,10 +38,12 @@ struct RenderExecutionOptions {
     // each store's cache (see raster_store.h).
     int scratchPageRows = 64;
     uint64_t scratchCacheBudgetBytes = 64ull << 20;
-    // Upper bound on the padded context planes + band buffer one pass may
-    // need. A pass whose models ask for more context than this fails with
-    // an explicit error instead of silently receiving a clipped halo.
-    uint64_t maxContextBytes = 4ull << 30;
+    // Upper bound on the working memory one pass may need (see
+    // kDefaultMaxContextBytes). A plan whose declared context cannot fit
+    // even at the smallest legal band fails with ContextBudgetError
+    // (core/resource_limits.h) before anything is read or written; the
+    // context itself is never reduced to fit.
+    uint64_t maxContextBytes = kDefaultMaxContextBytes;
     // Creates the backend of each scratch store; empty = a TempFileBackend
     // in the system temp directory. Tests inject FakeMemoryBackend.
     std::function<std::unique_ptr<RasterStoreBackend>()> scratchBackend;
@@ -50,6 +58,40 @@ struct RenderExecutionStats {
     int checkpointsApplied = 0;   // pass boundaries (UNorm16 round trips)
     bool sourceMaterialised = false; // post-base source kept for later passes
 };
+
+// What executing a plan will need, decided before any pixel is touched.
+struct PassPreflight {
+    int margin = 0;        // pass-wide per-side context, exactly the largest
+                           // any model in the pass declares
+    bool wantColor = false;
+    int tile = 64;         // band height / tile width chosen within the budget
+    int workers = 1;
+    uint64_t bytes = 0;    // estimated working memory of the chosen geometry
+    std::vector<int> stageMargins; // each stage's own declared margin (0 for
+                                   // non-model stages), in pass order
+};
+struct RenderPreflight {
+    std::vector<PassPreflight> passes;
+    bool needsSourceStore = false;
+    size_t lastSourcePass = 0;
+    uint64_t scratchDiskBytes = 0; // peak RasterStore bytes (estimate only)
+};
+
+// Validates every model's declared margin and sizes every pass with checked
+// 64-bit arithmetic against options.maxContextBytes. May reduce the band
+// height and worker count to fit; never reduces a margin. Throws
+// std::invalid_argument for a negative margin (naming the layer) and
+// ContextBudgetError when the full declared context cannot fit even at the
+// smallest legal band. Allocates nothing proportional to the image.
+RenderPreflight preflightRenderPlan(const RenderPlan& plan, const GrainStack& stack,
+                                    int64_t width, int64_t height, int channels,
+                                    const RenderExecutionOptions& options = {});
+
+// preflightRenderPlan for what applyGrain would run (a no-op for a stack
+// that is effectively identity). Callers that open a destination first
+// should call this before creating it.
+void preflightApplyGrain(const GrainStack& stack, const ImageInfo& info,
+                         const PipelineOptions& options);
 
 // Executes `plan` (from makeRenderPlan(stack)) over `source`, writing the
 // final composite to `dest`. `stack` supplies the layers the plan indexes.
