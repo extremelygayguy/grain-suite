@@ -47,6 +47,9 @@ test's presence in source is never recorded as a passing execution.
 | `./build/grain_tests` after Task 25 | PASS | Printed `all tests passed`; includes checked ceiling division, invalid steps, retained source extents, and nonempty clipped final cells. |
 | `QT_QPA_PLATFORM=offscreen ./build/grain_ui_tests` after live-preview changes | PASS | Existing editing history, gesture grouping, preset replacement, and atomic file-safety assertions remained green. |
 | `git diff --check` and `python3 tools/audit_static.py --repo . --check` after Task 25 | PASS | No whitespace errors; 194 source/text files hashed, 23 preset JSON fixtures parsed, static source checks OK. |
+| Build `grain_tests`, `GrainStudio`, and `graingen` after Task 26 | PASS | Procedural plate input and planner delegation compiled through core, GUI export, and CLI plate paths. |
+| `./build/grain_tests` after Task 26 | PASS | Printed `all tests passed`; plate output matched constant-source plan execution and tile sizes 64/127 with original/composite/original routing. |
+| `git diff --check` and `python3 tools/audit_static.py --repo . --check` after Task 26 | PASS | No whitespace errors; 194 source/text files hashed, 23 preset JSON fixtures parsed, static source checks OK. |
 
 These are local macOS results, not a cross-platform bit-identity claim.
 
@@ -54,7 +57,7 @@ These are local macOS results, not a cross-platform bit-identity claim.
 
 `python3 tools/audit_static.py --repo . --check` completed successfully.
 The recorded source digest was
-`bbbb9d984f4630e886a9d14c66b364acbe3540b16ed754ddc61ffa6c92bd4ca1`.
+`59cab10efb5b2b04e62bc4ca349b542f3e5af492b32eeb64f45bd21f1b2c89dd`.
 The digest is evidence of the inspected checkout, not a substitute for test
 execution or a cross-platform reproducibility claim.
 

@@ -526,6 +526,34 @@ struct ContextPlanes {
     std::vector<float> luma, color;
 };
 
+// Procedural source for grain plates. It streams constant encoded mid-gray
+// rows and therefore has bounded memory regardless of plate dimensions.
+class ConstantMidgrayReader final : public ImageReader {
+public:
+    ConstantMidgrayReader(int64_t width, int64_t height) {
+        info_.width = width;
+        info_.height = height;
+        info_.channels = 3;
+        info_.bitDepth = 16;
+    }
+
+    const ImageInfo& info() const override { return info_; }
+
+    void readRows(int count, float* dst) override {
+        if (count < 0 || row_ + count > info_.height)
+            throw std::out_of_range(
+                "ConstantMidgrayReader: read exceeds image height");
+        const size_t samples = static_cast<size_t>(count) *
+                               static_cast<size_t>(info_.width) * 3u;
+        std::fill_n(dst, samples, 0.5f);
+        row_ += count;
+    }
+
+private:
+    ImageInfo info_;
+    int64_t row_ = 0;
+};
+
 // Random-access adapter so whole-image solves can read a PlaneSource
 // through the public ImagePlaneSource interface (edge-clamping included
 // in the plane itself).
@@ -1083,50 +1111,18 @@ void renderGrainPlate(int64_t width, int64_t height, ImageWriter& writer,
                       const GrainStack& stack, const PipelineOptions& opt) {
     validateImageShape(width, height, 3);
     validatePipelineOptions(opt);
-    const int ch = 3;
-    // Same adaptive tiling as applyGrain: fewer, larger tiles when the
-    // stack's context margins are deep. Output is tile-size invariant.
-    const int growAll = stackTotalGrow(stack, width);
-    const int m = stackLumaMargin(stack, width);
-    // Same budget as the plan executor (kDefaultMaxContextBytes): the
-    // plate's context planes are allocated at their full declared size or
-    // the render is refused up front; only the band height and worker count
-    // may shrink to fit.
-    ContextPlanRequest req;
-    req.width = width;
-    req.channels = ch;
-    req.margin = m;
-    req.wantColor = m > 0 && stackWantsColor(stack);
-    req.contexts = m > 0 ? 1 : 0;
-    const int desiredWorkers =
-        opt.threads > 0 ? opt.threads
-                        : static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
-    const ContextGeometry geo = chooseContextGeometry(
-        req, std::clamp(2 * growAll, std::max(64, opt.tileSize), 1024),
-        desiredWorkers, kDefaultMaxContextBytes);
-    const int tileSize = geo.tile;
-    const int plateThreads = geo.workers;
-    std::vector<float> band(static_cast<size_t>(width) * tileSize * ch);
-    // The plate's underlying field is constant mid-gray, so the padded
-    // luma/color context for neighborhood layers is a constant plane.
-    std::vector<float> lumaPlane, colorPlane;
-    if (m > 0) {
-        lumaPlane.assign(static_cast<size_t>(width + 2 * m) * (tileSize + 2 * m),
-                         0.5f);
-        if (stackWantsColor(stack))
-            colorPlane.assign(lumaPlane.size() * 3, 0.5f);
-    }
-    for (int64_t y0 = 0; y0 < height; y0 += tileSize) {
-        int bh = static_cast<int>(std::min<int64_t>(tileSize, height - y0));
-        std::fill(band.begin(),
-                  band.begin() + static_cast<size_t>(width) * bh * ch, 0.5f);
-        processBand(band.data(), width, bh, ch, 0, y0, width, height, stack,
-                    tileSize, plateThreads,
-                    m > 0 ? lumaPlane.data() : nullptr, m,
-                    colorPlane.empty() ? nullptr : colorPlane.data());
-        writer.writeRows(bh, band.data());
-        if (opt.progress) opt.progress(std::min(y0 + tileSize, height), height);
-    }
+    // Plate policy intentionally omits photo-development point operations.
+    // Hidden parsed neighborhood layers remain ordinary grain stages and are
+    // included. Original/composite routing and checkpoints are exactly the
+    // same plan used for an image export.
+    GrainStack plateStack = stack;
+    plateStack.pointOps = BasePointOps{};
+    ConstantMidgrayReader reader(width, height);
+    ColorManager cm({}, 3);
+    RenderExecutionOptions ro;
+    ro.pipeline = opt;
+    executeRenderPlan(makeRenderPlan(plateStack), plateStack, reader, writer,
+                      cm, ro);
 }
 
 } // namespace grain

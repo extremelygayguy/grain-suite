@@ -70,6 +70,7 @@ using nlohmann::json;
 namespace {
 
 int failures = 0;
+std::string readSourceFile(const char* rel);
 
 #define CHECK(cond)                                                          \
     do {                                                                     \
@@ -2021,6 +2022,78 @@ void testTask12PlanExecutor() {
         CHECK(msg.find("context") != std::string::npos && msg.find("600") != std::string::npos);
         CHECK(big->renders == 0); // failed before rendering anything
     }
+}
+
+void testTask26GrainPlateUsesRenderPlan() {
+    constexpr int64_t W = 73, H = 41;
+
+    class MidgrayReader final : public ImageReader {
+    public:
+        MidgrayReader(int64_t width, int64_t height) {
+            info_ = {width, height, 3, 16, {}};
+        }
+        const ImageInfo& info() const override { return info_; }
+        void readRows(int count, float* dst) override {
+            std::fill_n(dst, static_cast<size_t>(count) *
+                                 static_cast<size_t>(info_.width) * 3u,
+                        0.5f);
+        }
+    private:
+        ImageInfo info_;
+    };
+
+    const std::vector<float> sourceLuma(static_cast<size_t>(W * H), 0.5f);
+    std::vector<float> afterA(static_cast<size_t>(W * H) * 3u, 0.65f);
+    legacyWorkingCheckpoint(afterA);
+    const std::vector<float> compositeLuma = lumaOf(afterA, W * H, 3);
+
+    auto render = [&](int tile, bool throughPlate) {
+        auto a = std::make_shared<ProbeModel>(0, 0.15f, &sourceLuma, W, H);
+        auto b = std::make_shared<ProbeModel>(0, 0.10f, &compositeLuma, W, H);
+        auto c = std::make_shared<ProbeModel>(0, 0.05f, &sourceLuma, W, H);
+        GrainStack stack;
+        stack.pointOps.gamma = 2.0f; // plate policy must deliberately omit it
+        stack.layers = {execLayer(a, false), execLayer(b, true),
+                        execLayer(c, false)};
+
+        MemWriter writer;
+        writer.rowVals = static_cast<size_t>(W) * 3u;
+        if (throughPlate) {
+            PipelineOptions opt;
+            opt.tileSize = tile;
+            opt.threads = 2;
+            renderGrainPlate(W, H, writer, stack, opt);
+        } else {
+            stack.pointOps = BasePointOps{};
+            MidgrayReader reader(W, H);
+            ColorManager cm({}, 3);
+            executeRenderPlan(makeRenderPlan(stack), stack, reader, writer, cm,
+                              fakeStoreOptions(tile));
+        }
+        CHECK(a->checked > 0 && b->checked > 0 && c->checked > 0);
+        CHECK(a->mismatches == 0); // immutable original plate source
+        CHECK(b->mismatches == 0); // checkpointed composite after A
+        CHECK(c->mismatches == 0); // original again after composite pass
+        return writer.data;
+    };
+
+    const std::vector<float> plate64 = render(64, true);
+    const std::vector<float> plate127 = render(127, true);
+    CHECK(plate64 == plate127);
+    CHECK(plate64 == render(64, false));
+    CHECK(plate127 == render(127, false));
+
+    const std::string src = readSourceFile("src/core/pipeline.cpp");
+    const size_t bodyStart = src.find("void renderGrainPlate(");
+    const size_t bodyEnd = src.find("\n}\n\n} // namespace grain", bodyStart);
+    const std::string body =
+        bodyStart == std::string::npos || bodyEnd == std::string::npos
+            ? std::string()
+            : src.substr(bodyStart, bodyEnd - bodyStart);
+    CHECK(!body.empty());
+    CHECK(body.find("executeRenderPlan(") != std::string::npos);
+    CHECK(body.find("plateStack.pointOps = BasePointOps{}") != std::string::npos);
+    CHECK(body.find("processBand(") == std::string::npos);
 }
 
 // ---- Task 13: no silent halo clipping ---------------------------------------
@@ -6244,6 +6317,7 @@ int main() {
     testRasterStore();
     testRasterStoreSampleSizes();
     testTask12PlanExecutor();
+    testTask26GrainPlateUsesRenderPlan();
     testTask13HaloBudget();
     testTask14KernelSupport();
     testTask16VoronoiSolver();

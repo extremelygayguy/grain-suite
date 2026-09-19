@@ -202,8 +202,10 @@ void applyGrainToRegion(float* pixels, const RenderRegion& region,
                         const float* paddedLuma = nullptr, int margin = 0,
                         const float* paddedColor = nullptr);
 
-// Renders the grain stack alone over a mid-gray field of the given size
-// (a "grain plate" for external compositing, e.g. in Photoshop).
+// Renders the grain stack alone over a procedural mid-gray source (a "grain
+// plate" for external compositing, e.g. in Photoshop). Layer routing uses the
+// normal render planner, including hidden neighborhood layers and
+// original/composite inputs. BasePointOps are deliberately omitted.
 void renderGrainPlate(int64_t width, int64_t height, ImageWriter& writer,
                       const GrainStack& stack, const PipelineOptions& opt = {});
 
