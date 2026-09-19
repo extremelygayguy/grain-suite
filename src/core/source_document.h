@@ -6,6 +6,11 @@
 // new snapshot atomically instead of mutating the old one, so a redevelop can
 // never tear a render that is still in flight.
 //
+// Snapshots are RasterStore-backed (Task 19): native UNORM16 pages behind a
+// bounded LRU cache, never a full-frame RAM buffer. Every consumer —
+// preview crops, histograms, exact renders and exports — addresses the same
+// snapshot object; export never reopens the original path.
+//
 // redevelop() re-decodes the SAME path (for a camera RAW after a development
 // option such as highlight recovery changed). It is all-or-nothing: on any
 // failure the previous snapshot, path and revision are left exactly as they
@@ -18,13 +23,21 @@
 #include <string>
 #include <vector>
 
+#include "core/raster_store.h"
 #include "io/image_io.h"
 
 namespace grain {
 
 struct SourceImage {
     ImageInfo info;
-    std::vector<uint16_t> pixels; // encoded 16-bit values, interleaved
+    // Native UNORM16 backing, interleaved, immutable once published.
+    std::shared_ptr<const RasterStore> store;
+    // Process-unique identity of this published decode. Distinct for every
+    // decode (load or redevelop), stable for the snapshot's lifetime:
+    // cache keys change if and only if the source snapshot changes.
+    uint64_t snapshotId = 0;
+    // Decoder options effective at decode time (RAW highlight mode, ...).
+    RawDevelopOptions rawOptions;
 };
 
 // Opens a reader for a path. Empty means the real openReader(); tests inject
@@ -32,10 +45,26 @@ struct SourceImage {
 using ReaderFactory =
     std::function<std::unique_ptr<ImageReader>(const std::string& path)>;
 
-// Reads every row of `reader` into 16-bit pixels. Throws std::runtime_error
-// (e.g. for an image over the 150 MP preview cap, before allocating) or
-// whatever the reader throws.
-std::shared_ptr<const SourceImage> decodeSourceImage(ImageReader& reader);
+// Scratch-file factory for the snapshot backing store. Empty means a
+// TempFileBackend in the system temp directory; tests inject
+// FakeMemoryBackend.
+using StoreBackendFactory =
+    std::function<std::unique_ptr<RasterStoreBackend>()>;
+
+// Decodes every row of `reader` into the snapshot store (8-bit sources
+// promote exactly as value*257). Throws std::runtime_error (e.g. for an
+// image over the 150 MP preview cap, before allocating) or whatever the
+// reader throws. Allocates only band-sized buffers plus the paged store.
+std::shared_ptr<const SourceImage>
+decodeSourceImage(ImageReader& reader,
+                  const StoreBackendFactory& backend = {});
+
+// Sequential reader over one immutable snapshot: rows flow through the
+// store's paged cache as float [0,1]. Holds the snapshot, so a concurrent
+// redevelop cannot tear the render. Never touches the original path —
+// this is what exports (and only exports of the same snapshot) read.
+std::unique_ptr<ImageReader>
+openSnapshotReader(std::shared_ptr<const SourceImage> snap);
 
 // True only for camera-RAW paths: the only documents that have development
 // options to change. Every other image is never redeveloped.
@@ -47,12 +76,14 @@ public:
     // open). On failure returns false with `error` set and leaves any
     // previously loaded image untouched.
     bool load(const std::string& path, std::string* error,
-              const ReaderFactory& open = {});
+              const ReaderFactory& open = {},
+              const StoreBackendFactory& backend = {});
 
     // Re-decodes the currently loaded path in place. Identity (this object and
     // its path) is preserved and the revision advances; the new decode must
     // have the same geometry. On any failure nothing changes.
-    bool redevelop(std::string* error, const ReaderFactory& open = {});
+    bool redevelop(std::string* error, const ReaderFactory& open = {},
+                   const StoreBackendFactory& backend = {});
 
     bool loaded() const;
     std::string path() const;

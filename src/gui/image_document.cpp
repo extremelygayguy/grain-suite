@@ -29,21 +29,23 @@ ImageInfo ImageDocument::info() const {
 void ImageDocument::crop(int64_t x0, int64_t y0, int w, int h, int step,
                          float* dst) const {
     // One snapshot for the whole crop: geometry and pixels always agree,
-    // whatever a concurrent redevelop publishes meanwhile.
+    // whatever a concurrent redevelop publishes meanwhile. Rows stream
+    // through the store's bounded page cache; only one source span plus
+    // the caller's buffer are resident.
     auto snap = src_.snapshot();
-    if (!snap) return;
+    if (!snap || !snap->store) return;
     const ImageInfo& info = snap->info;
     const int ch = info.channels;
+    const int64_t spanW = static_cast<int64_t>(w) * step;
+    std::vector<uint16_t> row(static_cast<size_t>(spanW) * ch);
     for (int y = 0; y < h; ++y) {
         int64_t sy = std::clamp<int64_t>(y0 + static_cast<int64_t>(y) * step,
                                          0, info.height - 1);
-        const uint16_t* srow =
-            snap->pixels.data() + static_cast<size_t>(sy) * info.width * ch;
+        snap->store->readRect(Rect64{x0, sy, spanW, 1}, EdgePolicy::Clamp,
+                              row.data());
         float* drow = dst + static_cast<size_t>(y) * w * ch;
         for (int x = 0; x < w; ++x) {
-            int64_t sx = std::clamp<int64_t>(
-                x0 + static_cast<int64_t>(x) * step, 0, info.width - 1);
-            const uint16_t* sp = srow + static_cast<size_t>(sx) * ch;
+            const uint16_t* sp = row.data() + static_cast<size_t>(x) * step * ch;
             float* dp = drow + static_cast<size_t>(x) * ch;
             for (int c = 0; c < ch; ++c)
                 dp[c] = sp[c] * (1.0f / 65535.0f);

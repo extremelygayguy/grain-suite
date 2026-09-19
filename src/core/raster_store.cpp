@@ -244,6 +244,7 @@ const uint8_t* RasterStore::fetchPage(int64_t pageIndex) const {
 
 void RasterStore::readRect(const Rect64& rect, EdgePolicy policy, void* dstVoid) const {
     (void)policy; // only EdgePolicy::Clamp exists today
+    std::lock_guard<std::mutex> lk(mu_);
     if (writeCursorRows_ != height_)
         throw std::runtime_error(
             "RasterStore::readRect: store is not fully written yet");

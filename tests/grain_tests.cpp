@@ -4620,8 +4620,7 @@ void testRawRedevelop() {
     const RawDevelopOptions savedOptions = rawDevelopOptions();
     const ReaderFactory mock = [](const std::string&) {
         return std::unique_ptr<ImageReader>(new MockRawReader());
-    };
-    const ReaderFactory failing = [](const std::string&) -> std::unique_ptr<ImageReader> {
+    };    const ReaderFactory failing = [](const std::string&) -> std::unique_ptr<ImageReader> {
         throw std::runtime_error("cannot decode this file");
     };
     const ReaderFactory failsMidRead = [](const std::string&) {
@@ -4633,6 +4632,18 @@ void testRawRedevelop() {
     const ReaderFactory tooBig = [](const std::string&) {
         return std::unique_ptr<ImageReader>(new MockRawReader(20000, 10000));
     };
+    // Store-backed snapshots in tests: hermetic (no temp files) and fast.
+    const StoreBackendFactory fakeStores = [] {
+        return std::unique_ptr<RasterStoreBackend>(new FakeMemoryBackend());
+    };
+    auto snapPixels = [](const std::shared_ptr<const SourceImage>& snap) {
+        std::vector<uint16_t> out(static_cast<size_t>(snap->info.width) *
+                                  snap->info.height * snap->info.channels);
+        snap->store->readRect(
+            Rect64{0, 0, snap->info.width, snap->info.height},
+            EdgePolicy::Clamp, out.data());
+        return out;
+    };
     auto block = [](uint16_t px) { return (px / 257) / 40; }; // == mode + 1
 
     // The Grain Studio session state that must ride out a redevelopment.
@@ -4643,26 +4654,26 @@ void testRawRedevelop() {
     const SourceDocument* const identity = &doc;
     std::string err;
     CHECK(!doc.loaded() && !doc.snapshot() && doc.revision() == 0);
-    CHECK(!doc.redevelop(&err, mock) && !err.empty()); // nothing loaded: nothing to redevelop
+    CHECK(!doc.redevelop(&err, mock, fakeStores) && !err.empty()); // nothing loaded: nothing to redevelop
 
     setRawDevelopOptions({2});
-    CHECK(doc.load("/photos/shot.dng", &err, mock));
+    CHECK(doc.load("/photos/shot.dng", &err, mock, fakeStores));
     const auto before = doc.snapshot();
     CHECK(before && doc.revision() == 1 && doc.path() == "/photos/shot.dng");
-    CHECK(block(before->pixels.front()) == 3 && block(before->pixels.back()) == 3);
+    CHECK(block(snapPixels(before).front()) == 3 && block(snapPixels(before).back()) == 3);
 
     // --- changing the RAW option and redeveloping changes the decoded source
     setRawDevelopOptions({0});
-    CHECK(doc.redevelop(&err, mock));
+    CHECK(doc.redevelop(&err, mock, fakeStores));
     const auto after = doc.snapshot();
-    CHECK(after && after != before && after->pixels != before->pixels);
-    CHECK(block(after->pixels.front()) == 1 && block(after->pixels.back()) == 1);
+    CHECK(after && after != before && snapPixels(after) != snapPixels(before));
+    CHECK(block(snapPixels(after).front()) == 1 && block(snapPixels(after).back()) == 1);
     // ...while the document keeps its identity and geometry
     CHECK(&doc == identity && doc.path() == "/photos/shot.dng" && doc.revision() == 2);
     CHECK(after->info.width == before->info.width && after->info.height == before->info.height &&
           after->info.channels == before->info.channels);
     // A reader holding the OLD snapshot still sees it intact (never mutated).
-    CHECK(block(before->pixels.front()) == 3 && block(before->pixels.back()) == 3);
+    CHECK(block(snapPixels(before).front()) == 3 && block(snapPixels(before).back()) == 3);
     // Session state is not something redevelopment can touch.
     CHECK(stackJson == kPresetJson && loadStackFromJson(stackJson).layers.size() == layerCount);
 
@@ -4670,25 +4681,25 @@ void testRawRedevelop() {
     for (const ReaderFactory* bad : {&failing, &failsMidRead, &otherGeometry, &tooBig}) {
         setRawDevelopOptions({3});
         err.clear();
-        CHECK(!doc.redevelop(&err, *bad));
+        CHECK(!doc.redevelop(&err, *bad, fakeStores));
         CHECK(!err.empty());
         CHECK(doc.snapshot() == after);        // the very same snapshot object
         CHECK(doc.revision() == 2 && doc.path() == "/photos/shot.dng");
-        CHECK(block(doc.snapshot()->pixels.front()) == 1);
+        CHECK(block(snapPixels(doc.snapshot()).front()) == 1);
     }
     // A failed load of a DIFFERENT file also leaves the loaded document alone.
-    CHECK(!doc.load("/photos/other.dng", &err, failing));
+    CHECK(!doc.load("/photos/other.dng", &err, failing, fakeStores));
     CHECK(doc.snapshot() == after && doc.path() == "/photos/shot.dng" && doc.revision() == 2);
     // A geometry change is reported as such, not swallowed.
     err.clear();
-    CHECK(!doc.redevelop(&err, otherGeometry) && err.find("geometry") != std::string::npos);
+    CHECK(!doc.redevelop(&err, otherGeometry, fakeStores) && err.find("geometry") != std::string::npos);
     // The 150MP preview cap trips before anything is allocated.
-    CHECK(!doc.load("/photos/huge.dng", &err, tooBig) && err.find("150MP") != std::string::npos);
+    CHECK(!doc.load("/photos/huge.dng", &err, tooBig, fakeStores) && err.find("150MP") != std::string::npos);
 
     // --- redevelopment is repeatable and reversible (switching back restores the look)
     setRawDevelopOptions({2});
-    CHECK(doc.redevelop(&err, mock));
-    CHECK(doc.snapshot()->pixels == before->pixels && doc.revision() == 3);
+    CHECK(doc.redevelop(&err, mock, fakeStores));
+    CHECK(snapPixels(doc.snapshot()) == snapPixels(before) && doc.revision() == 3);
 
     // --- render threads read snapshots while redevelopment swaps them: every
     // snapshot is internally consistent (one mode), never a mix
@@ -4701,8 +4712,9 @@ void testRawRedevelop() {
                 while (!stop.load()) {
                     auto s = doc.snapshot();
                     if (!s) continue;
-                    const int b0 = block(s->pixels.front());
-                    for (uint16_t px : s->pixels)
+                    const std::vector<uint16_t> all = snapPixels(s);
+                    const int b0 = block(all.front());
+                    for (uint16_t px : all)
                         if (block(px) != b0) ++torn;
                     if (b0 != 1 && b0 != 3 && b0 != 4) ++torn;
                     ++reads;
@@ -4710,7 +4722,7 @@ void testRawRedevelop() {
             });
         for (int i = 0; i < 60; ++i) {
             setRawDevelopOptions({i % 3 == 0 ? 0 : i % 3 == 1 ? 2 : 3});
-            CHECK(doc.redevelop(&err, mock));
+            CHECK(doc.redevelop(&err, mock, fakeStores));
         }
         stop.store(true);
         for (auto& th : readers) th.join();
@@ -4784,6 +4796,210 @@ void testRawRedevelop() {
     CHECK(docRedevelop.find("src_.redevelop(") != std::string::npos && docRedevelop.find("load(") == std::string::npos);
     // Task 50 is untouched: redevelopment triggers no stack rebuild and adds no live connection.
     CHECK(src.find("valueLive") == std::string::npos);
+}
+
+void testDocumentSnapshot() {
+    const StoreBackendFactory fakeStores = [] {
+        return std::unique_ptr<RasterStoreBackend>(new FakeMemoryBackend());
+    };
+    auto readAll = [](const std::shared_ptr<const SourceImage>& snap) {
+        std::vector<uint16_t> out(static_cast<size_t>(snap->info.width) *
+                                  snap->info.height * snap->info.channels);
+        snap->store->readRect(
+            Rect64{0, 0, snap->info.width, snap->info.height},
+            EdgePolicy::Clamp, out.data());
+        return out;
+    };
+
+    // --- 8-bit sources promote exactly as value*257; 16-bit round-trips
+    {
+        struct GradientReader final : public ImageReader {
+            GradientReader(int w, int h, int bits) : w_(w), h_(h), bits_(bits) {
+                info_.width = w;
+                info_.height = h;
+                info_.channels = 3;
+                info_.bitDepth = bits;
+            }
+            const ImageInfo& info() const override { return info_; }
+            void readRows(int count, float* dst) override {
+                for (int r = 0; r < count; ++r, ++row_)
+                    for (int x = 0; x < w_; ++x)
+                        for (int c = 0; c < 3; ++c) {
+                            const int v = (x + row_ * w_ + c * 7) % (bits_ == 8 ? 256 : 65536);
+                            *dst++ = bits_ == 8 ? static_cast<float>(v) / 255.0f
+                                                : static_cast<float>(v) / 65535.0f;
+                        }
+            }
+            ImageInfo info_;
+            int w_, h_, bits_, row_ = 0;
+        };
+        for (int bits : {8, 16}) {
+            GradientReader reader(37, 23, bits);
+            const auto snap = decodeSourceImage(reader, fakeStores);
+            CHECK(snap->info.width == 37 && snap->info.height == 23);
+            const std::vector<uint16_t> got = readAll(snap);
+            bool exact = true;
+            for (int y = 0; y < 23 && exact; ++y)
+                for (int x = 0; x < 37 && exact; ++x)
+                    for (int c = 0; c < 3 && exact; ++c) {
+                        const int v = (x + y * 37 + c * 7) % (bits == 8 ? 256 : 65536);
+                        const uint16_t want =
+                            bits == 8 ? static_cast<uint16_t>(v * 257) : static_cast<uint16_t>(v);
+                        if (got[(static_cast<size_t>(y) * 37 + x) * 3 + c] != want)
+                            exact = false;
+                    }
+            CHECK(exact);
+        }
+    }
+
+    // --- snapshot identity: unique per decode, stable for its lifetime
+    {
+        SourceDocument doc;
+        std::string err;
+        int opens = 0;
+        ReaderFactory evolving = [&](const std::string&) {
+            ++opens;
+            return std::unique_ptr<ImageReader>(new MockRawReader());
+        };
+        CHECK(doc.load("/photos/a.dng", &err, evolving, fakeStores));
+        const auto s1 = doc.snapshot();
+        CHECK(s1 && s1->snapshotId != 0);
+        CHECK(doc.snapshot() == s1); // stable object across reads
+        CHECK(doc.load("/photos/a.dng", &err, evolving, fakeStores));
+        const auto s2 = doc.snapshot();
+        CHECK(s2 && s2 != s1 && s2->snapshotId != s1->snapshotId);
+        CHECK(opens == 2);
+    }
+
+    // --- a source mutated after loading is invisible to snapshot readers
+    // (the export contract: no path reopen, factory never re-polled)
+    {
+        SourceDocument doc;
+        std::string err;
+        int opens = 0;
+        int version = 1;
+        ReaderFactory evolving = [&](const std::string&) -> std::unique_ptr<ImageReader> {
+            ++opens;
+            // v1 reads mode 0, v2 reads mode 2: disjoint pixel values.
+            setRawDevelopOptions({version == 1 ? 0 : 2});
+            return std::unique_ptr<ImageReader>(new MockRawReader());
+        };
+        const RawDevelopOptions saved = rawDevelopOptions();
+        CHECK(doc.load("/photos/shot.dng", &err, evolving, fakeStores));
+        const auto snap = doc.snapshot();
+        auto readFloats = [](const std::shared_ptr<const SourceImage>& s) {
+            auto r = openSnapshotReader(s);
+            std::vector<float> out(static_cast<size_t>(s->info.width) *
+                                   s->info.height * s->info.channels);
+            r->readRows(static_cast<int>(s->info.height), out.data());
+            return out;
+        };
+        const std::vector<float> v1 = readFloats(snap);
+        version = 2; // the "file" changes out from under the document
+        const std::vector<float> stillV1 = readFloats(snap);
+        CHECK(stillV1 == v1);
+        CHECK(opens == 1); // the snapshot reader never re-polled the source
+        // The snapshot also captured the decode-time RAW options.
+        CHECK(snap->rawOptions.highlightMode == 0);
+        setRawDevelopOptions(saved);
+    }
+
+    // --- snapshot reader: sequential, exact, bounded by the snapshot
+    {
+        const RawDevelopOptions savedReaderOptions = rawDevelopOptions();
+        SourceDocument doc;
+        std::string err;
+        CHECK(doc.load("/photos/a.dng", &err,
+                       [](const std::string&) {
+                           return std::unique_ptr<ImageReader>(new MockRawReader(5, 4));
+                       },
+                       fakeStores));
+        const auto snap = doc.snapshot();
+        auto r = openSnapshotReader(snap);
+        CHECK(r->info().width == 5 && r->info().height == 4);
+        std::vector<float> rows(static_cast<size_t>(5) * 4 * 3);
+        r->readRows(4, rows.data());
+        CHECK(throwsException([&] { r->readRows(1, rows.data()); })); // past end
+        // Reads survive a later redevelop (old content intact).
+        setRawDevelopOptions({2});
+        CHECK(doc.redevelop(&err,
+                            [](const std::string&) {
+                                return std::unique_ptr<ImageReader>(new MockRawReader(5, 4));
+                            },
+                            fakeStores));
+        auto r2 = openSnapshotReader(snap);
+        std::vector<float> rows2(rows.size());
+        r2->readRows(4, rows2.data());
+        CHECK(rows2 == rows);
+        setRawDevelopOptions(savedReaderOptions);
+    }
+
+    // --- 40k-dimension shape arithmetic without giant allocation
+    {
+        RasterStore big(40000, 40000, 3, SampleFormat::UNorm16,
+                        std::make_unique<FakeMemoryBackend>());
+        CHECK(big.predictedScratchBytes() == 40000ull * 40000ull * 3ull * 2ull);
+        // Declaring the 9.6 GB logical extent allocates nothing and the
+        // sparse backend stays empty until touched.
+        std::vector<uint16_t> row(static_cast<size_t>(40000) * 3, 1234);
+        big.writeRows(1, row.data());
+        big.writeRows(1, row.data());
+        // Read-back exactness is proven on a fully-written small store
+        // (readRect requires a complete write by contract).
+        RasterStore small(64, 32, 3, SampleFormat::UNorm16,
+                          std::make_unique<FakeMemoryBackend>());
+        std::vector<uint16_t> srow(static_cast<size_t>(64) * 3);
+        for (int y = 0; y < 32; ++y) {
+            for (int x = 0; x < 64 * 3; ++x)
+                srow[x] = static_cast<uint16_t>((x * 31 + y * 17) & 0xffff);
+            small.writeRows(1, srow.data());
+        }
+        std::vector<uint16_t> back(static_cast<size_t>(64) * 3, 0);
+        small.readRect(Rect64{0, 1, 64, 1}, EdgePolicy::Clamp, back.data());
+        for (int x = 0; x < 64 * 3; ++x)
+            CHECK(back[x] == static_cast<uint16_t>((x * 31 + 17) & 0xffff));
+    }
+    // --- over-cap decodes refuse before any allocation or read
+    {
+        struct HugeInfoReader final : public ImageReader {
+            const ImageInfo& info() const override { return info_; }
+            void readRows(int, float*) override {
+                throw std::runtime_error("must never be read");
+            }
+            ImageInfo info_{40001, 40000, 3, 16, {}};
+        };
+        HugeInfoReader huge;
+        CHECK(throwsException([&] { decodeSourceImage(huge, fakeStores); }));
+        try {
+            decodeSourceImage(huge, fakeStores);
+        } catch (const std::runtime_error& e) {
+            CHECK(std::string(e.what()).find("150MP") != std::string::npos);
+        }
+    }
+
+    // --- source assertions: exports read the snapshot, never the path
+    {
+        const std::string src = readSourceFile("src/gui/main_window.cpp");
+        auto between = [&](const std::string& s, const char* from, const char* to) {
+            size_t a = s.find(from);
+            size_t b = s.find(to, a == std::string::npos ? 0 : a + 1);
+            if (to[0] == '\0') b = s.size();
+            return (a == std::string::npos || b == std::string::npos) ? std::string()
+                                                                      : s.substr(a, b - a);
+        };
+        const std::string bake =
+            between(src, "void MainWindow::toggleLockAt", "void MainWindow::rebuildStack");
+        const std::string exportBody =
+            between(src, "void MainWindow::exportImage", "QString MainWindow::expandExportName");
+        const std::string lre =
+            between(src, "void MainWindow::sendToLaserRasterEngine", "");
+        CHECK(!bake.empty() && !exportBody.empty() && !lre.empty());
+        for (const std::string* body : {&bake, &exportBody, &lre}) {
+            CHECK(body->find("openSnapshotReader(") != std::string::npos);
+            CHECK(body->find("openReader(doc") == std::string::npos &&
+                  body->find("openReader(doc_") == std::string::npos);
+        }
+    }
 }
 
 void testBwMixer() {
@@ -5854,6 +6070,7 @@ int main() {
     testNumericControlMigration();
     testCommitOnlyRebuild();
     testRawRedevelop();
+    testDocumentSnapshot();
     testSaltPepper();
     testPhysicalGrain();
     testWaveletNoise();

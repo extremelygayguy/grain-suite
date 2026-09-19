@@ -1,9 +1,10 @@
 // The loaded image for interactive preview.
 //
-// Pixels are stored as encoded 16-bit values (compact); preview crops are
-// converted to float on demand. File export always re-streams from disk
-// through the out-of-core pipeline, so this buffer only bounds the size of
-// images that can be *previewed* comfortably, not exported.
+// Pixels live in one immutable RasterStore-backed snapshot (native UNORM16,
+// bounded paged cache — never a full-frame RAM buffer); preview crops are
+// converted to float on demand. Exports read the same snapshot through a
+// sequential reader, never by reopening the file, so preview and export
+// always address identical source pixels.
 //
 // The decoded pixels live in an immutable snapshot (core/source_document.h),
 // so render threads can read them while redevelop() swaps in a new decode of
@@ -39,11 +40,13 @@ public:
     // Samples a crop at integer decimation `step` into interleaved encoded
     // floats [0,1] (channels() values per pixel). x0/y0 are full-resolution
     // coordinates; w/h are output dimensions. Out-of-range pixels clamp.
+    // Reads one snapshot for the whole crop through its bounded page cache.
     void crop(int64_t x0, int64_t y0, int w, int h, int step,
               float* dst) const;
 
     // The current immutable pixel snapshot (null if nothing is loaded), for
-    // histogram computation.
+    // histogram computation, exact preview and export. Its snapshotId is
+    // the cache identity: it changes if and only if the source decode does.
     std::shared_ptr<const SourceImage> snapshot() const { return src_.snapshot(); }
 
 private:

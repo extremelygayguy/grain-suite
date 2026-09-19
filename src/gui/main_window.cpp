@@ -984,23 +984,31 @@ void MainWindow::computeHistograms() {
     for (auto& h : histograms_) h.assign(128, 0.0f);
     if (!doc_ || !doc_->isLoaded()) return;
     const auto snap = doc_->snapshot();
-    if (!snap) return;
+    if (!snap || !snap->store) return;
     const ImageInfo& info = snap->info;
-    const auto& px = snap->pixels;
     const int ch = info.channels;
-    const int64_t total = info.width * info.height;
+    const int64_t W = info.width;
+    const int64_t total = W * info.height;
     const int64_t step = std::max<int64_t>(1, total / 500000); // ~500k samples
-    for (int64_t i = 0; i < total; i += step) {
-        const uint16_t* p = px.data() + i * ch;
-        if (ch >= 3) {
-            float y = (0.2126f * p[0] + 0.7152f * p[1] + 0.0722f * p[2]) / 65535.0f;
-            histograms_[0][std::min<size_t>(127, static_cast<size_t>(y * 128.0f))] += 1.0f;
-            for (int c = 0; c < 3; ++c)
-                histograms_[static_cast<size_t>(c) + 1][std::min<size_t>(
-                    127, static_cast<size_t>(p[c]) / 512)] += 1.0f;
-        } else {
-            size_t bin = std::min<size_t>(127, static_cast<size_t>(p[0]) / 512);
-            for (auto& h : histograms_) h[bin] += 1.0f;
+    // Same flat-stride sample set as before, streamed one row at a time
+    // through the store's bounded page cache.
+    std::vector<uint16_t> row(static_cast<size_t>(W) * ch);
+    for (int64_t y = 0; y < info.height; ++y) {
+        snap->store->readRect(Rect64{0, y, W, 1}, EdgePolicy::Clamp,
+                              row.data());
+        for (int64_t x = 0; x < W; ++x) {
+            if ((y * W + x) % step != 0) continue;
+            const uint16_t* p = row.data() + x * ch;
+            if (ch >= 3) {
+                float yy = (0.2126f * p[0] + 0.7152f * p[1] + 0.0722f * p[2]) / 65535.0f;
+                histograms_[0][std::min<size_t>(127, static_cast<size_t>(yy * 128.0f))] += 1.0f;
+                for (int c = 0; c < 3; ++c)
+                    histograms_[static_cast<size_t>(c) + 1][std::min<size_t>(
+                        127, static_cast<size_t>(p[c]) / 512)] += 1.0f;
+            } else {
+                size_t bin = std::min<size_t>(127, static_cast<size_t>(p[0]) / 512);
+                for (auto& h : histograms_) h[bin] += 1.0f;
+            }
         }
     }
     // sqrt scaling reads better than linear for spiky histograms
@@ -1019,20 +1027,26 @@ void MainWindow::buildHistProxy() {
     histProxyCh_ = 0;
     if (!doc_ || !doc_->isLoaded()) return;
     const auto snap = doc_->snapshot();
-    if (!snap) return;
+    if (!snap || !snap->store) return;
     const ImageInfo& info = snap->info;
-    const auto& px = snap->pixels;
     const int ch = info.channels;
-    const int64_t total = info.width * info.height;
+    const int64_t W = info.width;
+    const int64_t total = W * info.height;
     const int64_t step = std::max<int64_t>(1, total / 500000);
     const int64_t count = (total + step - 1) / step;
     histProxy_.resize(static_cast<size_t>(count) * ch);
+    std::vector<uint16_t> row(static_cast<size_t>(W) * ch);
     int64_t k = 0;
-    for (int64_t i = 0; i < total; i += step) {
-        const uint16_t* s = px.data() + i * ch;
-        float* d = histProxy_.data() + k * ch;
-        for (int c = 0; c < ch; ++c) d[c] = s[c] / 65535.0f;
-        ++k;
+    for (int64_t y = 0; y < info.height; ++y) {
+        snap->store->readRect(Rect64{0, y, W, 1}, EdgePolicy::Clamp,
+                              row.data());
+        for (int64_t x = 0; x < W; ++x) {
+            if ((y * W + x) % step != 0) continue;
+            const uint16_t* s = row.data() + x * ch;
+            float* d = histProxy_.data() + k * ch;
+            for (int c = 0; c < ch; ++c) d[c] = s[c] / 65535.0f;
+            ++k;
+        }
     }
     histProxyN_ = k;
     histProxyCh_ = ch;
@@ -1230,7 +1244,11 @@ void MainWindow::toggleLockAt(int layerIndex) {
     std::thread([this, doc, bakeStack, bakePath, prefixJson, layerIndex] {
         QString err;
         try {
-            auto reader = openReader(doc->path().toStdString());
+            // Bake from the immutable source snapshot (never by reopening
+            // the file): the lock means exactly these pixels.
+            auto snap = doc->snapshot();
+            if (!snap) throw std::runtime_error("no source snapshot");
+            auto reader = openSnapshotReader(std::move(snap));
             const ImageInfo& info = reader->info();
             WriterOptions wopt;
             wopt.bitDepth = 16;
@@ -3231,9 +3249,13 @@ void MainWindow::exportImage() {
     std::thread([this, doc, stack, plateStack, path, platePath, wopt, wantPlate, openWhenDone] {
         QString err;
         try {
-            // Re-stream from disk through the out-of-core pipeline: exports
-            // of any size run in bounded memory regardless of the preview.
-            auto reader = openReader(doc->path().toStdString());
+            // Export reads the immutable source snapshot through the
+            // out-of-core pipeline: exports of any size run in bounded
+            // memory regardless of the preview, and a file replaced on
+            // disk after loading can never leak into the export.
+            auto snap = doc->snapshot();
+            if (!snap) throw std::runtime_error("no source snapshot");
+            auto reader = openSnapshotReader(std::move(snap));
             const ImageInfo& info = reader->info();
             StagedImageExport stagedImage(path);
             auto writer = openWriter(stagedImage.path().toStdString(), info.width,
@@ -3383,7 +3405,9 @@ void MainWindow::sendToLaserRasterEngine() {
     std::thread([this, doc, stack, outPath, wopt] {
         QString err;
         try {
-            auto reader = openReader(doc->path().toStdString());
+            auto snap = doc->snapshot();
+            if (!snap) throw std::runtime_error("no source snapshot");
+            auto reader = openSnapshotReader(std::move(snap));
             const ImageInfo& info = reader->info();
             auto writer = openWriter(outPath.toStdString(), info.width,
                                      info.height, info.channels, wopt);

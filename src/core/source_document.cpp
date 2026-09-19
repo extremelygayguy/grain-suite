@@ -1,36 +1,62 @@
 #include "core/source_document.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <cmath>
 #include <stdexcept>
 
 namespace grain {
 
-std::shared_ptr<const SourceImage> decodeSourceImage(ImageReader& reader) {
+namespace {
+// Process-unique snapshot identities: distinct for every published decode,
+// stable for the snapshot's lifetime.
+uint64_t nextSnapshotId() {
+    static std::atomic<uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
+} // namespace
+
+std::shared_ptr<const SourceImage>
+decodeSourceImage(ImageReader& reader, const StoreBackendFactory& backend) {
     const ImageInfo& info = reader.info();
+    if (info.width <= 0 || info.height <= 0 || info.channels <= 0)
+        throw std::runtime_error("cannot decode an image with non-positive dimensions");
     // ~6 bytes/px RGB: 100MP ~= 600MB. Refuse beyond that for preview.
-    if (info.width * info.height > 150LL * 1000 * 1000)
+    // Compared in double (exact for these magnitudes): no allocation and
+    // no width*height overflow can precede the refusal.
+    if (static_cast<double>(info.width) * static_cast<double>(info.height) >
+        150.0 * 1000.0 * 1000.0)
         throw std::runtime_error(
             "image exceeds 150MP; interactive preview is capped — "
             "use the graingen CLI for export-only workflows");
 
-    auto img = std::make_shared<SourceImage>();
-    img->info = info;
-    img->pixels.resize(static_cast<size_t>(info.width) * info.height *
-                       info.channels);
+    auto store = std::make_unique<RasterStore>(
+        info.width, info.height, info.channels, SampleFormat::UNorm16,
+        backend ? backend() : std::make_unique<TempFileBackend>(),
+        /*pageRows=*/64, /*cacheBudgetBytes=*/32ull << 20);
     const int band = 512;
     std::vector<float> rows(static_cast<size_t>(info.width) * band *
                             info.channels);
-    size_t pos = 0;
+    std::vector<uint16_t> encoded(static_cast<size_t>(info.width) * band *
+                                  info.channels);
     for (int64_t y = 0; y < info.height; y += band) {
         int n = static_cast<int>(std::min<int64_t>(band, info.height - y));
         reader.readRows(n, rows.data());
+        // Native UNORM16 with round-half-up: exact for 16-bit sources and
+        // exactly value*257 for 8-bit sources (both within 0.002 of an
+        // integer, far from the rounding boundary).
         size_t vals = static_cast<size_t>(n) * info.width * info.channels;
         for (size_t i = 0; i < vals; ++i)
-            img->pixels[pos + i] = static_cast<uint16_t>(
-                std::clamp(rows[i], 0.0f, 1.0f) * 65535.0f + 0.5f);
-        pos += vals;
+            encoded[i] = static_cast<uint16_t>(
+                std::llround(std::clamp(rows[i], 0.0f, 1.0f) * 65535.0));
+        store->writeRows(n, encoded.data());
     }
+    auto img = std::make_shared<SourceImage>();
+    img->info = info;
+    img->store = std::move(store);
+    img->snapshotId = nextSnapshotId();
+    img->rawOptions = rawDevelopOptions();
     return img;
 }
 
@@ -44,17 +70,54 @@ bool isRedevelopablePath(const std::string& path) {
 
 namespace {
 std::shared_ptr<const SourceImage> decode(const std::string& path,
-                                          const ReaderFactory& open) {
+                                          const ReaderFactory& open,
+                                          const StoreBackendFactory& backend) {
     std::unique_ptr<ImageReader> reader = open ? open(path) : openReader(path);
     if (!reader) throw std::runtime_error("cannot open " + path);
-    return decodeSourceImage(*reader);
+    return decodeSourceImage(*reader, backend);
 }
+
+// Sequential float reader over one immutable snapshot store.
+class SnapshotReader final : public ImageReader {
+public:
+    explicit SnapshotReader(std::shared_ptr<const SourceImage> snap)
+        : snap_(std::move(snap)) {
+        if (!snap_ || !snap_->store)
+            throw std::runtime_error("SnapshotReader: no snapshot");
+    }
+    const ImageInfo& info() const override { return snap_->info; }
+    void readRows(int count, float* dst) override {
+        const int64_t W = snap_->info.width, H = snap_->info.height;
+        const int C = snap_->info.channels;
+        if (count < 0 || y_ + count > H)
+            throw std::runtime_error("SnapshotReader: read past end");
+        if (count == 0) return;
+        tmp_.resize(static_cast<size_t>(count) * W * C);
+        snap_->store->readRect(Rect64{0, y_, W, count}, EdgePolicy::Clamp,
+                               tmp_.data());
+        const size_t n = static_cast<size_t>(count) * W * C;
+        for (size_t i = 0; i < n; ++i)
+            dst[i] = tmp_[i] * (1.0f / 65535.0f);
+        y_ += count;
+    }
+
+private:
+    std::shared_ptr<const SourceImage> snap_;
+    int64_t y_ = 0;
+    std::vector<uint16_t> tmp_;
+};
 } // namespace
 
+std::unique_ptr<ImageReader>
+openSnapshotReader(std::shared_ptr<const SourceImage> snap) {
+    return std::make_unique<SnapshotReader>(std::move(snap));
+}
+
 bool SourceDocument::load(const std::string& path, std::string* error,
-                          const ReaderFactory& open) {
+                          const ReaderFactory& open,
+                          const StoreBackendFactory& backend) {
     try {
-        auto img = decode(path, open);
+        auto img = decode(path, open, backend);
         std::lock_guard<std::mutex> lk(mu_);
         img_ = std::move(img);
         path_ = path;
@@ -66,7 +129,8 @@ bool SourceDocument::load(const std::string& path, std::string* error,
     }
 }
 
-bool SourceDocument::redevelop(std::string* error, const ReaderFactory& open) {
+bool SourceDocument::redevelop(std::string* error, const ReaderFactory& open,
+                               const StoreBackendFactory& backend) {
     std::string path;
     std::shared_ptr<const SourceImage> before;
     {
@@ -79,7 +143,7 @@ bool SourceDocument::redevelop(std::string* error, const ReaderFactory& open) {
         return false;
     }
     try {
-        auto img = decode(path, open);
+        auto img = decode(path, open, backend);
         if (img->info.width != before->info.width ||
             img->info.height != before->info.height ||
             img->info.channels != before->info.channels)

@@ -20,6 +20,7 @@
 #include <fstream>
 #include <list>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -138,6 +139,11 @@ public:
     // [0,width) x [0,height) are edge-clamped per policy. Pages through the
     // bounded LRU cache; never allocates a buffer proportional to
     // width()*height().
+    //
+    // Thread-safe for concurrent readers (snapshot pixels are read from
+    // preview, export and histogram threads at once): the page cache and
+    // all backend I/O serialise behind one mutex. writeRows stays
+    // single-threaded sequential (decode phase, before publication).
     void readRect(const Rect64& rect, EdgePolicy policy, void* dst) const;
 
     // Resource accounting, available without triggering any page load.
@@ -168,6 +174,7 @@ private:
     mutable std::list<int64_t> lru_; // most-recently-used at the front
     mutable std::unordered_map<int64_t, Page> cache_;
     mutable uint64_t residentBytes_ = 0;
+    mutable std::mutex mu_; // serialises cache/backend access for readers
 };
 
 } // namespace grain
