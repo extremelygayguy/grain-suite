@@ -29,7 +29,7 @@ contract whose implementation or focused assertion is still absent.
 | 20 | SOURCE CHECKED | `ReaderOptions` is captured per open, passed into `RawReader`, and stored in each immutable source snapshot; `testRawRedevelop` verifies independent modes and failed-publication rollback. |
 | 21 | SOURCE CHECKED | `testTask21ExactSnapshotRegion`: 8/16-bit gray/RGB/RGBA, ICC boundary counts and checkpoint parity. |
 | 22 | SOURCE CHECKED | `RenderJobKey` binds document, edit revision, view, quality, decoder revision, and request epoch; every render callback passes the same freshness predicate before cache or viewport publication. |
-| 23 | BLOCKED | Some detached GUI render/export completion paths still lack a common exception-safe job owner. |
+| 23 | SOURCE CHECKED | `launchOwnedJob` plus `runGuardedGuiJob` owns and joins every GUI worker, catches the outer thread boundary, and releases `ScopedJobToken` independently of queued UI completion. |
 | 24 | BLOCKED | No focused fixture binds a locked bake artifact and suffix cache to the exact source snapshot identity. |
 | 25 | BLOCKED | No matrix fixture covers draft edge ceiling division at tile edges and half-coordinate origins. |
 | 26 | BLOCKED | `renderGrainPlate` still has a separate execution path instead of using the stage planner. |

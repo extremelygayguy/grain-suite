@@ -15,6 +15,7 @@
 #include <stdexcept>
 
 #include "gui/file_safety.h"
+#include "gui/job_lifecycle.h"
 #include "gui/main_window.h"
 #include "gui/render_job_key.h"
 
@@ -62,6 +63,33 @@ int main(int argc, char** argv) {
     using namespace grain;
     using Access = MainWindowTestAccess;
     try {
+        std::atomic<int> jobs{7};
+        int successes = 0;
+        int errors = 0;
+        for (int failPoint = 0; failPoint < 3; ++failPoint) {
+            runGuardedGuiJob(
+                jobs,
+                [&] {
+                    if (failPoint == 0)
+                        throw std::runtime_error("before render");
+                    volatile int rendered = 1;
+                    (void)rendered;
+                    if (failPoint == 1)
+                        throw std::runtime_error("during render");
+                    if (failPoint == 2)
+                        throw std::runtime_error("before publication");
+                    ++successes;
+                },
+                [&](const std::string&) { ++errors; });
+            check(jobs.load() == 7, "failed job releases its scoped token");
+        }
+        check(errors == 3 && successes == 0,
+              "failed jobs report errors and never emit success");
+        runGuardedGuiJob(jobs, [&] { ++successes; },
+                         [&](const std::string&) { ++errors; });
+        check(jobs.load() == 7 && successes == 1 && errors == 3,
+              "successful job also releases exactly one token");
+
         const RenderViewKey view{10, 20, 640, 480, 2, 320, 240};
         const RenderJobKey submitted{11, 4, view, RenderQuality::Draft, 7, 30};
         check(renderResultIsCurrent(submitted, submitted),

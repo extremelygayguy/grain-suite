@@ -2,6 +2,7 @@
 
 #include "gui/blendif_bar.h"
 #include "gui/file_safety.h"
+#include "gui/job_lifecycle.h"
 #include "grain/blur_layer.h"
 #include "core/param_json.h"
 #include "core/seed_util.h"
@@ -860,8 +861,36 @@ MainWindow::MainWindow() {
 MainWindow::~MainWindow() {
     qApp->removeEventFilter(this);
     renderGen_.fetch_add(1);
-    while (busyThreads_.load() > 0)
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    requestEpoch_.fetch_add(1);
+    std::vector<std::thread> jobs;
+    {
+        std::lock_guard<std::mutex> lock(jobsMutex_);
+        jobs.swap(ownedJobs_);
+    }
+    for (std::thread& job : jobs)
+        if (job.joinable()) job.join();
+}
+
+void MainWindow::launchOwnedJob(
+    std::function<void()> work,
+    std::function<void(const QString&)> reportError) {
+    // emplace_back either creates and records the joinable thread or throws
+    // synchronously; no detached/unowned worker can survive an allocation or
+    // std::thread construction failure.
+    try {
+        std::lock_guard<std::mutex> lock(jobsMutex_);
+        ownedJobs_.emplace_back(
+            [this, work = std::move(work), reportError] {
+                runGuardedGuiJob(
+                    busyThreads_, work,
+                    [reportError](const std::string& message) {
+                        if (reportError)
+                            reportError(QString::fromUtf8(message.c_str()));
+                    });
+            });
+    } catch (const std::exception& e) {
+        if (reportError) reportError(QString::fromUtf8(e.what()));
+    }
 }
 
 ImageInfo MainWindow::docInfo() const {
@@ -1343,8 +1372,7 @@ void MainWindow::toggleLockAt(int layerIndex) {
     setPreviewLight(PreviewLight::Amber,
                     QStringLiteral("baking locked render…"), 0);
     auto doc = doc_;
-    busyThreads_.fetch_add(1);
-    std::thread([this, doc, bakeStack, bakePath, prefixJson, layerIndex] {
+    launchOwnedJob([this, doc, bakeStack, bakePath, prefixJson, layerIndex] {
         QString err;
         try {
             // Bake from the immutable source snapshot (never by reopening
@@ -1421,8 +1449,18 @@ void MainWindow::toggleLockAt(int layerIndex) {
                 schedulePreview();
             },
             Qt::QueuedConnection);
-        busyThreads_.fetch_sub(1);
-    }).detach();
+    }, [this](const QString& error) {
+        QMetaObject::invokeMethod(
+            this,
+            [this, error] {
+                baking_.store(false);
+                setPreviewLight(PreviewLight::Red,
+                                QStringLiteral("lock bake failed"));
+                statusBar()->showMessage(
+                    QStringLiteral("Lock bake failed: %1").arg(error), 8000);
+            },
+            Qt::QueuedConnection);
+    });
 }
 
 void MainWindow::rebuildStack() {
@@ -2991,14 +3029,12 @@ void MainWindow::startRender() {
     const bool enabled = previewEnabled_;
     const uint64_t rev = stackRev_;
     const uint64_t gen = renderGen_.fetch_add(1) + 1;
-    busyThreads_.fetch_add(1);
-
     renderLog("draft", v);
     const bool draftMode = v.step > 1 || navRoughDraft;
     const RenderJobKey resultKey =
         draftMode ? draftKey : exactKey;
-    std::thread([this, doc, stack, v, ch, gen, rev, enabled, draftMode,
-                 resultKey, exactKey] {
+    launchOwnedJob([this, doc, stack, v, ch, gen, rev, enabled, draftMode,
+                    resultKey, exactKey] {
         // At reduced zoom the grain is generated on the decimated raster
         // (scaled coordinates), a fast preview approximation; at 100%+ the
         // coordinates are exact and the preview matches export bit-for-bit.
@@ -3067,8 +3103,22 @@ void MainWindow::startRender() {
                 }
             },
             Qt::QueuedConnection);
-        busyThreads_.fetch_sub(1);
-    }).detach();
+    }, [this, resultKey](const QString& error) {
+        QMetaObject::invokeMethod(
+            this,
+            [this, resultKey, error] {
+                rendering_ = false;
+                const RenderJobKey current = renderJobKey(
+                    viewport_->currentView(), resultKey.quality);
+                if (renderResultIsCurrent(resultKey, current))
+                    setPreviewLight(PreviewLight::Red, error);
+                if (renderPending_) {
+                    renderPending_ = false;
+                    startRender();
+                }
+            },
+            Qt::QueuedConnection);
+    });
 }
 
 void MainWindow::startAccurateRender(const Viewport::View& v, uint64_t gen,
@@ -3077,14 +3127,9 @@ void MainWindow::startAccurateRender(const Viewport::View& v, uint64_t gen,
     auto stack = renderStack();
     if (!doc || !stack) return;
     renderLog("refine", v);
-    busyThreads_.fetch_add(1);
-
-    std::thread([this, doc, stack, v, gen, key] {
+    launchOwnedJob([this, doc, stack, v, gen, key] {
         const auto snapshot = doc->snapshot();
-        if (!snapshot) {
-            busyThreads_.fetch_sub(1);
-            return;
-        }
+        if (!snapshot) throw std::runtime_error("no source snapshot");
         const ImageInfo info = snapshot->info;
         const int ch = info.channels;
         const int step = v.step;
@@ -3193,8 +3238,17 @@ void MainWindow::startAccurateRender(const Viewport::View& v, uint64_t gen,
                 },
                 Qt::QueuedConnection);
         }
-        busyThreads_.fetch_sub(1);
-    }).detach();
+    }, [this, key](const QString& error) {
+        QMetaObject::invokeMethod(
+            this,
+            [this, key, error] {
+                const RenderJobKey current = renderJobKey(
+                    viewport_->currentView(), RenderQuality::Exact);
+                if (renderResultIsCurrent(key, current))
+                    setPreviewLight(PreviewLight::Red, error);
+            },
+            Qt::QueuedConnection);
+    });
 }
 
 void MainWindow::exportImage() {
@@ -3390,8 +3444,8 @@ void MainWindow::exportImage() {
     auto stack = renderStack();
     auto doc = renderDoc(); // a locked bake exports without re-rendering it
     auto plateStack = stack_; // grain plates always represent the whole look
-    busyThreads_.fetch_add(1);
-    std::thread([this, doc, stack, plateStack, path, platePath, wopt, wantPlate, openWhenDone] {
+    launchOwnedJob([this, doc, stack, plateStack, path, platePath, wopt,
+                    wantPlate, openWhenDone] {
         QString err;
         try {
             // Export reads the immutable source snapshot through the
@@ -3464,8 +3518,17 @@ void MainWindow::exportImage() {
                 }
             },
             Qt::QueuedConnection);
-        busyThreads_.fetch_sub(1);
-    }).detach();
+    }, [this](const QString& error) {
+        QMetaObject::invokeMethod(
+            this,
+            [this, error] {
+                exporting_.store(false);
+                progress_->setVisible(false);
+                statusBar()->showMessage(
+                    QStringLiteral("Export failed: %1").arg(error), 10000);
+            },
+            Qt::QueuedConnection);
+    });
 }
 
 QString MainWindow::expandExportName(const QString& pattern, int seq) const {
@@ -3546,8 +3609,7 @@ void MainWindow::sendToLaserRasterEngine() {
 
     auto stack = renderStack();
     auto doc = renderDoc(); // a locked bake is handed over without re-rendering
-    busyThreads_.fetch_add(1);
-    std::thread([this, doc, stack, outPath, wopt] {
+    launchOwnedJob([this, doc, stack, outPath, wopt] {
         QString err;
         try {
             auto snap = doc->snapshot();
@@ -3603,8 +3665,19 @@ void MainWindow::sendToLaserRasterEngine() {
                 }
             },
             Qt::QueuedConnection);
-        busyThreads_.fetch_sub(1);
-    }).detach();
+    }, [this](const QString& error) {
+        QMetaObject::invokeMethod(
+            this,
+            [this, error] {
+                exporting_.store(false);
+                setPreviewLight(PreviewLight::Red,
+                                QStringLiteral("send to LRE failed"));
+                statusBar()->showMessage(
+                    QStringLiteral("Send to LRE failed: %1").arg(error),
+                    8000);
+            },
+            Qt::QueuedConnection);
+    });
 }
 
 } // namespace grain

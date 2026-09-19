@@ -3,7 +3,10 @@
 #pragma once
 #include <QMainWindow>
 #include <atomic>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -128,6 +131,8 @@ private:
     nlohmann::json stackJson() const;
 
     void schedulePreview();
+    void launchOwnedJob(std::function<void()> work,
+                        std::function<void(const QString&)> reportError = {});
     void startRender();
     // Background pass: renders the visible region at full resolution with
     // exact export coordinates, box-downsamples to the viewport, and swaps
@@ -240,6 +245,8 @@ private:
 
     std::atomic<bool> exporting_{false};
     std::atomic<int> busyThreads_{0};
+    std::mutex jobsMutex_;
+    std::vector<std::thread> ownedJobs_;
 };
 
 } // namespace grain
