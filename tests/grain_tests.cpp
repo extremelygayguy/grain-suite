@@ -6,11 +6,13 @@
 #include <lcms2.h>
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <regex>
@@ -22,6 +24,9 @@
 #include <thread>
 #include <type_traits>
 #include <vector>
+
+#include <png.h>
+#include <zlib.h>
 
 #include "core/base_adjust.h"
 #include "core/blend.h"
@@ -2137,6 +2142,195 @@ void testTask27MonochromeInvert() {
     CHECK(src.find("layer.adjustment->applyMonochrome(adj)") !=
           std::string::npos);
     CHECK(src.find("if (channels < 3) continue") == std::string::npos);
+}
+
+void testTask28PngTransformContract() {
+    const auto stamp = std::chrono::steady_clock::now()
+                           .time_since_epoch()
+                           .count();
+    const auto tempPath = [&](const char* tag) {
+        return std::filesystem::temp_directory_path() /
+               ("grain_task28_" + std::string(tag) + "_" +
+                std::to_string(stamp) + ".png");
+    };
+    const std::filesystem::path ga8 = tempPath("ga8");
+    const std::filesystem::path ga16 = tempPath("ga16");
+    const std::filesystem::path trns = tempPath("trns");
+    const std::filesystem::path grayIcc = tempPath("gray_icc");
+    const std::filesystem::path interlaced = tempPath("interlaced");
+    const std::filesystem::path truncated = tempPath("truncated");
+
+    auto writeGrayAlpha = [](const std::filesystem::path& path, int depth,
+                             bool useTrns,
+                             const std::vector<uint8_t>& icc = {}) {
+        FILE* fp = std::fopen(path.string().c_str(), "wb");
+        if (!fp) throw std::runtime_error("cannot create PNG fixture");
+        png_structp png =
+            png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr,
+                                    nullptr);
+        png_infop info = png ? png_create_info_struct(png) : nullptr;
+        if (!png || !info) {
+            if (png) png_destroy_write_struct(&png, nullptr);
+            std::fclose(fp);
+            throw std::runtime_error("cannot initialise PNG fixture");
+        }
+        if (setjmp(png_jmpbuf(png))) {
+            png_destroy_write_struct(&png, &info);
+            std::fclose(fp);
+            throw std::runtime_error("cannot encode PNG fixture");
+        }
+        png_init_io(png, fp);
+        png_set_IHDR(png, info, 2, 1, depth,
+                     useTrns ? PNG_COLOR_TYPE_GRAY
+                             : PNG_COLOR_TYPE_GRAY_ALPHA,
+                     PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT,
+                     PNG_FILTER_TYPE_DEFAULT);
+        png_color_16 transparent{};
+        if (useTrns) {
+            transparent.gray = depth == 16 ? 32768 : 128;
+            png_set_tRNS(png, info, nullptr, 0, &transparent);
+        }
+        if (!icc.empty())
+            png_set_iCCP(png, info, "fixture", PNG_COMPRESSION_TYPE_BASE,
+                         icc.data(), static_cast<png_uint_32>(icc.size()));
+        png_write_info(png, info);
+        if (depth == 8) {
+            png_byte gaRow[4] = {64, 128, 192, 255};
+            png_byte grayRow[2] = {64, 128};
+            png_write_row(png, useTrns ? grayRow : gaRow);
+        } else {
+            png_set_swap(png);
+            uint16_t gaRow[4] = {16384, 32768, 49152, 65535};
+            uint16_t grayRow[2] = {16384, 32768};
+            png_write_row(png, reinterpret_cast<png_bytep>(
+                                   useTrns ? grayRow : gaRow));
+        }
+        png_write_end(png, nullptr);
+        png_destroy_write_struct(&png, &info);
+        std::fclose(fp);
+    };
+
+    try {
+        writeGrayAlpha(ga8, 8, false);
+        auto reader = openPngReader(ga8.string());
+        CHECK(reader->info().width == 2 && reader->info().height == 1);
+        CHECK(reader->info().channels == 4 && reader->info().bitDepth == 8);
+        std::vector<float> pixels(8);
+        reader->readRows(1, pixels.data());
+        CHECK(std::abs(pixels[0] - 64.0f / 255.0f) < 1e-6f &&
+              std::abs(pixels[1] - 64.0f / 255.0f) < 1e-6f &&
+              std::abs(pixels[2] - 64.0f / 255.0f) < 1e-6f &&
+              std::abs(pixels[3] - 128.0f / 255.0f) < 1e-6f);
+        CHECK(std::abs(pixels[4] - 192.0f / 255.0f) < 1e-6f &&
+              std::abs(pixels[5] - 192.0f / 255.0f) < 1e-6f &&
+              std::abs(pixels[6] - 192.0f / 255.0f) < 1e-6f &&
+              pixels[7] == 1.0f);
+        reader.reset();
+
+        writeGrayAlpha(ga16, 16, false);
+        reader = openPngReader(ga16.string());
+        CHECK(reader->info().channels == 4 && reader->info().bitDepth == 16);
+        reader->readRows(1, pixels.data());
+        CHECK(std::abs(pixels[0] - 16384.0f / 65535.0f) < 1e-6f &&
+              std::abs(pixels[1] - 16384.0f / 65535.0f) < 1e-6f &&
+              std::abs(pixels[2] - 16384.0f / 65535.0f) < 1e-6f &&
+              std::abs(pixels[3] - 32768.0f / 65535.0f) < 1e-6f);
+        CHECK(std::abs(pixels[4] - 49152.0f / 65535.0f) < 1e-6f &&
+              pixels[7] == 1.0f);
+        reader.reset();
+
+        writeGrayAlpha(trns, 8, true);
+        reader = openPngReader(trns.string());
+        CHECK(reader->info().channels == 4);
+        reader->readRows(1, pixels.data());
+        CHECK(std::abs(pixels[0] - 64.0f / 255.0f) < 1e-6f &&
+              pixels[3] == 1.0f);
+        CHECK(std::abs(pixels[4] - 128.0f / 255.0f) < 1e-6f &&
+              pixels[7] == 0.0f);
+        reader.reset();
+
+        cmsCIExyY white;
+        CHECK(cmsWhitePointFromTemp(&white, 6504.0));
+        cmsToneCurve* curve = cmsBuildGamma(nullptr, 2.2);
+        cmsHPROFILE profile = cmsCreateGrayProfile(&white, curve);
+        cmsUInt32Number profileBytes = 0;
+        CHECK(profile && cmsSaveProfileToMem(profile, nullptr, &profileBytes));
+        std::vector<uint8_t> grayProfile(profileBytes);
+        CHECK(cmsSaveProfileToMem(profile, grayProfile.data(), &profileBytes));
+        cmsCloseProfile(profile);
+        cmsFreeToneCurve(curve);
+        writeGrayAlpha(grayIcc, 8, false, grayProfile);
+        bool grayProfileRejected = false;
+        try {
+            (void)openPngReader(grayIcc.string());
+        } catch (const std::exception& e) {
+            grayProfileRejected =
+                std::string(e.what()).find(
+                    "gray-alpha PNG with a Gray ICC profile is unsupported") !=
+                std::string::npos;
+        }
+        CHECK(grayProfileRejected);
+
+        // Clone the valid file and change only IHDR's interlace method,
+        // repairing its CRC. The reader must reject at header time, before
+        // the intentionally non-Adam7 IDAT could be consumed.
+        std::ifstream in(ga8, std::ios::binary);
+        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), {});
+        CHECK(bytes.size() > 33 && bytes[12] == 'I' && bytes[13] == 'H' &&
+              bytes[14] == 'D' && bytes[15] == 'R');
+        bytes[28] = PNG_INTERLACE_ADAM7;
+        uLong crc = crc32(0L, Z_NULL, 0);
+        crc = crc32(crc, bytes.data() + 12, 17);
+        bytes[29] = static_cast<uint8_t>((crc >> 24) & 0xff);
+        bytes[30] = static_cast<uint8_t>((crc >> 16) & 0xff);
+        bytes[31] = static_cast<uint8_t>((crc >> 8) & 0xff);
+        bytes[32] = static_cast<uint8_t>(crc & 0xff);
+        std::ofstream out(interlaced, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+        out.close();
+        bool rejected = false;
+        try {
+            (void)openPngReader(interlaced.string());
+        } catch (const std::exception& e) {
+            rejected = std::string(e.what()).find("interlaced PNG is unsupported") !=
+                       std::string::npos;
+        }
+        CHECK(rejected);
+
+        // A constructor failure must release both libpng and FILE ownership.
+        // Removing the file immediately is the portable observable handle
+        // check (especially on Windows, where an open handle blocks removal).
+        {
+            std::ofstream bad(truncated, std::ios::binary);
+            const png_byte header[12] = {137, 80, 78, 71, 13, 10, 26, 10,
+                                         0, 0, 0, 13};
+            bad.write(reinterpret_cast<const char*>(header), sizeof(header));
+        }
+        CHECK(throwsException(
+            [&] { (void)openPngReader(truncated.string()); }));
+        std::error_code removeError;
+        CHECK(std::filesystem::remove(truncated, removeError));
+        CHECK(!removeError);
+
+        const std::string src = readSourceFile("src/io/png_io.cpp");
+        int updates = 0;
+        for (size_t p = 0;
+             (p = src.find("png_read_update_info(", p)) != std::string::npos;
+             p += 21)
+            ++updates;
+        CHECK(updates == 1);
+        CHECK(src.find("png_set_gray_to_rgb(png_)") <
+              src.find("png_read_update_info(png_"));
+        CHECK(src.find("catch (...) {\n            close();") !=
+              std::string::npos);
+    } catch (const std::exception& e) {
+        std::printf("  Task 28 fixture error: %s\n", e.what());
+        CHECK(false);
+    }
+    std::error_code ec;
+    for (const auto& path : {ga8, ga16, trns, grayIcc, interlaced, truncated})
+        std::filesystem::remove(path, ec);
 }
 
 // ---- Task 13: no silent halo clipping ---------------------------------------
@@ -6362,6 +6556,7 @@ int main() {
     testTask12PlanExecutor();
     testTask26GrainPlateUsesRenderPlan();
     testTask27MonochromeInvert();
+    testTask28PngTransformContract();
     testTask13HaloBudget();
     testTask14KernelSupport();
     testTask16VoronoiSolver();

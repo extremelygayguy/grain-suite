@@ -17,53 +17,86 @@ namespace {
 class PngReader final : public ImageReader {
 public:
     explicit PngReader(const std::string& path) : path_(path) {
-        fp_ = std::fopen(path.c_str(), "rb");
-        if (!fp_) fail(path, "cannot open");
-        png_ = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
-        pngInfo_ = png_create_info_struct(png_);
-        if (!png_ || !pngInfo_) fail(path, "libpng init failed");
-        if (setjmp(png_jmpbuf(png_))) fail(path_, "decode error");
-        png_init_io(png_, fp_);
-        png_read_info(png_, pngInfo_);
+        try {
+            fp_ = std::fopen(path.c_str(), "rb");
+            if (!fp_) fail(path, "cannot open");
+            png_ = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr,
+                                          nullptr, nullptr);
+            if (!png_) fail(path, "libpng init failed");
+            pngInfo_ = png_create_info_struct(png_);
+            if (!pngInfo_) fail(path, "libpng init failed");
+            if (setjmp(png_jmpbuf(png_))) fail(path_, "decode error");
+            png_init_io(png_, fp_);
+            png_read_info(png_, pngInfo_);
 
-        png_uint_32 w, h;
-        int bitDepth, colorType;
-        png_get_IHDR(png_, pngInfo_, &w, &h, &bitDepth, &colorType,
-                     nullptr, nullptr, nullptr);
-        // Normalize exotic layouts to 8/16-bit gray/RGB/RGBA.
-        if (colorType == PNG_COLOR_TYPE_PALETTE) png_set_palette_to_rgb(png_);
-        if (colorType == PNG_COLOR_TYPE_GRAY && bitDepth < 8)
-            png_set_expand_gray_1_2_4_to_8(png_);
-        if (png_get_valid(png_, pngInfo_, PNG_INFO_tRNS))
-            png_set_tRNS_to_alpha(png_);
-        if (bitDepth == 16) png_set_swap(png_); // PNG is big-endian
-        png_read_update_info(png_, pngInfo_);
+            png_uint_32 w, h;
+            int bitDepth, colorType, interlaceType;
+            png_get_IHDR(png_, pngInfo_, &w, &h, &bitDepth, &colorType,
+                         &interlaceType, nullptr, nullptr);
+            if (interlaceType != PNG_INTERLACE_NONE)
+                fail(path_, "interlaced PNG is unsupported");
+            // Normalize exotic layouts to 8/16-bit gray/RGB/RGBA.
+            if (colorType == PNG_COLOR_TYPE_PALETTE)
+                png_set_palette_to_rgb(png_);
+            if (colorType == PNG_COLOR_TYPE_GRAY && bitDepth < 8)
+                png_set_expand_gray_1_2_4_to_8(png_);
+            const bool hasTransparency =
+                png_get_valid(png_, pngInfo_, PNG_INFO_tRNS) != 0;
+            if (hasTransparency) png_set_tRNS_to_alpha(png_);
+            // Configure every transform before the one allowed update-info
+            // call. Gray without alpha stays one channel; gray+alpha (native
+            // or tRNS) becomes RGBA so the pipeline never sees two channels.
+            const bool grayFamily = colorType == PNG_COLOR_TYPE_GRAY ||
+                                    colorType == PNG_COLOR_TYPE_GRAY_ALPHA;
+            const bool grayWillHaveAlpha =
+                colorType == PNG_COLOR_TYPE_GRAY_ALPHA || hasTransparency;
+            const bool promotesGrayAlpha = grayFamily && grayWillHaveAlpha;
+            if (promotesGrayAlpha) png_set_gray_to_rgb(png_);
 
-        info_.width = w;
-        info_.height = h;
-        info_.bitDepth = png_get_bit_depth(png_, pngInfo_);
-        info_.channels = png_get_channels(png_, pngInfo_);
-        if (info_.channels == 2) {
-            // gray+alpha: rare; promote to RGBA for a uniform pipeline
-            png_set_gray_to_rgb(png_);
+            png_charp name = nullptr;
+            png_bytep profile = nullptr;
+            png_uint_32 proflen = 0;
+            int compression = 0;
+            if (png_get_iCCP(png_, pngInfo_, &name, &compression, &profile,
+                             &proflen) &&
+                proflen > 0) {
+                // ICC header bytes 16..19 are the data colour-space
+                // signature. A Gray profile cannot describe promoted RGBA.
+                const bool grayProfile =
+                    proflen >= 20 && profile[16] == 'G' && profile[17] == 'R' &&
+                    profile[18] == 'A' && profile[19] == 'Y';
+                if (promotesGrayAlpha && grayProfile)
+                    fail(path_,
+                         "gray-alpha PNG with a Gray ICC profile is unsupported");
+                info_.icc.assign(profile, profile + proflen);
+            }
+
+            if (bitDepth == 16) png_set_swap(png_); // PNG is big-endian
             png_read_update_info(png_, pngInfo_);
+
+            info_.width = w;
+            info_.height = h;
+            info_.bitDepth = png_get_bit_depth(png_, pngInfo_);
             info_.channels = png_get_channels(png_, pngInfo_);
+            if (info_.channels != 1 && info_.channels != 3 &&
+                info_.channels != 4)
+                fail(path_, "unsupported channel layout after normalization");
+
+            rowBuf_.resize(png_get_rowbytes(png_, pngInfo_));
+        } catch (...) {
+            close();
+            throw;
         }
-
-        png_charp name = nullptr;
-        png_bytep profile = nullptr;
-        png_uint_32 proflen = 0;
-        int compression = 0;
-        if (png_get_iCCP(png_, pngInfo_, &name, &compression, &profile, &proflen) &&
-            proflen > 0)
-            info_.icc.assign(profile, profile + proflen);
-
-        rowBuf_.resize(png_get_rowbytes(png_, pngInfo_));
     }
 
-    ~PngReader() override {
+    ~PngReader() override { close(); }
+
+    void close() noexcept {
         if (png_) png_destroy_read_struct(&png_, &pngInfo_, nullptr);
-        if (fp_) std::fclose(fp_);
+        if (fp_) {
+            std::fclose(fp_);
+            fp_ = nullptr;
+        }
     }
 
     const ImageInfo& info() const override { return info_; }
