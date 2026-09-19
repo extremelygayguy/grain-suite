@@ -43,6 +43,10 @@ test's presence in source is never recorded as a passing execution.
 | Build `GrainStudio` and `grain_ui_tests` after Task 24 | PASS | Immutable bake identity, unique artifact ownership, and exact-cache policy compiled and linked. |
 | `QT_QPA_PLATFORM=offscreen ./build/grain_ui_tests` after Task 24 | PASS | Rejected cross-document and re-decoded bake keys, proved unique artifact lifetime, bypassed Original/ICC suffixes, and matched locked/unlocked UNORM16 pixels for an eligible checkpoint fixture. |
 | `git diff --check` and `python3 tools/audit_static.py --repo . --check` after Task 24 | PASS | No whitespace errors; 193 source/text files hashed, 23 preset JSON fixtures parsed, static source checks OK. |
+| Build `GrainStudio`, `grain_tests`, and `grain_ui_tests` after live-preview and Task 25 changes | PASS | Throttled continuous-edit wiring, shared decimated geometry, and physical source dimensions compiled across GUI and core targets. |
+| `./build/grain_tests` after Task 25 | PASS | Printed `all tests passed`; includes checked ceiling division, invalid steps, retained source extents, and nonempty clipped final cells. |
+| `QT_QPA_PLATFORM=offscreen ./build/grain_ui_tests` after live-preview changes | PASS | Existing editing history, gesture grouping, preset replacement, and atomic file-safety assertions remained green. |
+| `git diff --check` and `python3 tools/audit_static.py --repo . --check` after Task 25 | PASS | No whitespace errors; 194 source/text files hashed, 23 preset JSON fixtures parsed, static source checks OK. |
 
 These are local macOS results, not a cross-platform bit-identity claim.
 
@@ -50,7 +54,7 @@ These are local macOS results, not a cross-platform bit-identity claim.
 
 `python3 tools/audit_static.py --repo . --check` completed successfully.
 The recorded source digest was
-`72d7718be557840d50ecb5ca97edf5e11285d7465e2a81bde2873d17972f506e`.
+`bbbb9d984f4630e886a9d14c66b364acbe3540b16ed754ddc61ffa6c92bd4ca1`.
 The digest is evidence of the inspected checkout, not a substitute for test
 execution or a cross-platform reproducibility claim.
 

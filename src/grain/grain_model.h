@@ -38,6 +38,17 @@ struct RenderRegion {
     // (voronoi spacing, dot radii) multiply them by this on drafts so a
     // decimated draft depicts the same structure the exact render will.
     float renderScale = 1.0f;
+    // Drafts render on a coarse lattice (imageWidth/imageHeight), while
+    // physical-size models still need the exact full-resolution source size.
+    // Zero means the raster and source dimensions are identical.
+    int64_t sourceImageWidth = 0;
+    int64_t sourceImageHeight = 0;
+    int64_t physicalWidth() const {
+        return sourceImageWidth > 0 ? sourceImageWidth : imageWidth;
+    }
+    int64_t physicalHeight() const {
+        return sourceImageHeight > 0 ? sourceImageHeight : imageHeight;
+    }
 };
 
 // Bounded-state knobs for a whole-image solve (see

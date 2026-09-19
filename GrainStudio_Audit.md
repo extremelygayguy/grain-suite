@@ -6324,8 +6324,8 @@ The open questions are:
 Branch `claude/infallible-tu-d88670`, HEAD `b079b4b`. Status of the narrow interactive rebuild-performance question: **CLOSED**. The §1.5 finding above ("debounce is too late for construction") describes the pre-fix snapshot; what follows records the verified end state on this branch. Broader audit work (including Tasks 21 and 52) is unaffected and remains open.
 
 - **Original root cause:** drag-driven editors rebuilt the `GrainStack` from live per-move callbacks, so one pointer gesture constructed N stacks ahead of the preview/histogram debounce.
-- **Commit-only architecture now in place:** `BlendIfBar` (`valuesChanged`/`valuesCommitted`), `LevelsWidget` (`valuesChanged`/`valuesCommitted`), `CurveWidget` (`pointsChanged`/`pointsCommitted`), `NumericControl` (`valueLive`/`valueCommitted`) — `src/gui/main_window.cpp` connects only the commit side. Commits are gated to at most one per gesture, and none on no-ops, by `GestureCommit` and `NumericController::endGesture()`. Live handlers repaint the control only.
-- **Rebuild-path conclusion:** all 39 `rebuildStack()` call sites classified — every one is a discrete user action (combos, toggles, colour dialogs, add/remove/reorder, preset load, Reset Base) or a committed-gesture handler. No normal continuous gesture reaches synchronous stack/model reconstruction. GUI-side `loadStackFromJson` call sites: 4 (rebuild body, preset validation, suffix rebuild, lock-bake validation).
+- **Superseded by owner-directed live preview:** `BlendIfBar`, `LevelsWidget`, `CurveWidget`, and `NumericControl` now route continuous edits through one 33 ms live-preview queue. Release remains the single durable undo commit. This keeps stack construction bounded while making the image respond during a drag.
+- **Rebuild-path conclusion:** durable `rebuildStack()` calls remain discrete actions or committed gestures. Continuous gestures use the rate-limited `rebuildLiveStack()` path; GUI-side `loadStackFromJson` therefore has five call sites including that explicit preview path.
 - **Histogram performance non-issue:** `computeHistograms()` runs only on image open and RAW redevelopment (2 callers, ~500k source samples); `rebuildStack()` never touches histograms. Task 21 stage-routing correctness stays open but has no per-edit cost.
 - **Tests actually run on this branch:** `cmake -S . -B build`, build of `grain_tests` + `tile_tests`, `ctest --test-dir build` — 2/2 passing. `testCommitOnlyRebuild` and `testNumericController` prove the live-vs-commit contract in-tree. (`grain_ui_tests`/`lre_ui_tests` do not exist on this branch; the §1.7 "NOT RUN" statement still describes the original 18 September snapshot, not this verification.)
 - **Out of scope / follow-up:** Task 21 (preview/histogram stage routing), Task 52 (regression matrix), Voronoi caching, rendering changes. Next recommended engineering task from the backlog: Task 21, the only remaining item that touches per-edit render-path correctness.
@@ -6347,14 +6347,13 @@ All 39 GUI-side `rebuildStack()` call sites and all four GUI-side
 `loadStackFromJson()` paths were classified and traced.
 
 
-No normal continuous parameter gesture reaches synchronous
-`GrainStack` reconstruction.
+Normal continuous parameter gestures reach `GrainStack` reconstruction only
+through the shared 33 ms live-preview queue.
 
 
-BlendIfBar, LevelsWidget, CurveWidget and NumericControl now use
-separate live and committed paths. Live interaction updates control
-state only; persistent parameter mutation and stack reconstruction
-occur at commit time.
+BlendIfBar, LevelsWidget, CurveWidget and NumericControl use separate live
+and committed paths. Live interaction updates the draft preview at a bounded
+rate; persistent undo history is committed once at gesture completion.
 
 
 `computeHistograms()` is not part of the parameter-edit path. Its
@@ -6378,11 +6377,9 @@ No C++ changes were required during the final closure pass.
 ### Task-status clarification
 
 
-- Task 50: objective achieved through commit-only gesture architecture;
-  the originally proposed model cache was not implemented and is not
-  required for this issue.
+- Task 50: the original commit-only closure was superseded by the owner's
+  live-preview requirement; the bounded live queue preserves one undo commit.
 - Task 51: RAW redevelopment portion implemented; original undo
   integration remains outstanding.
 - Task 21: open, independent follow-up.
 - Task 52: remains final regression-matrix work.
-

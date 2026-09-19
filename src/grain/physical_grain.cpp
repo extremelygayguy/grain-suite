@@ -94,7 +94,7 @@ void PhysicalGrain::render(const RenderRegion& r, const float* lumaEnc,
     // is just a zoom of the same continuous field, which is exactly the
     // paper's zoom factor s. So a decimated draft shows the same grain the
     // exact render will, only sampled more coarsely.
-    const float mu = radiusPx(r.imageWidth);
+    const float mu = radiusPx(r.physicalWidth());
     const float sigma = p_.sizeVariation * mu;
     float logM = 0.0f, logS = 0.0f, rm = mu;
     if (sigma > 0.0f) {

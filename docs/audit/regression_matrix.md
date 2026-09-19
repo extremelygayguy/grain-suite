@@ -31,7 +31,7 @@ contract whose implementation or focused assertion is still absent.
 | 22 | SOURCE CHECKED | `RenderJobKey` binds document, edit revision, view, quality, decoder revision, and request epoch; every render callback passes the same freshness predicate before cache or viewport publication. |
 | 23 | SOURCE CHECKED | `launchOwnedJob` plus `runGuardedGuiJob` owns and joins every GUI worker, catches the outer thread boundary, and releases `ScopedJobToken` independently of queued UI completion. |
 | 24 | SOURCE CHECKED | `LockedBakeKey` binds document, decoder revision/options, snapshot, canonical prefix, colour policy, and look version; unique RAII artifacts cannot alias, and the compatibility checkpoint is used only for profile-free composite-only suffix plans whose first stage requires that exact checkpoint. |
-| 25 | BLOCKED | No matrix fixture covers draft edge ceiling division at tile edges and half-coordinate origins. |
+| 25 | SOURCE CHECKED | `testTask25DecimatedGeometry` covers checked ceiling division, 101×99/step 4 and 40000/step 3, invalid steps, retained source dimensions, and nonempty clipped final cells; viewport and renderer share `DecimatedGeometry`. |
 | 26 | BLOCKED | `renderGrainPlate` still has a separate execution path instead of using the stage planner. |
 | 27 | BLOCKED | Plan execution currently skips adjustment layers for single-channel images, including Invert. |
 | 28 | BLOCKED | No focused PNG fixture proves one-time transform setup and explicit interlace rejection. |
@@ -56,7 +56,7 @@ contract whose implementation or focused assertion is still absent.
 | 47 | SOURCE CHECKED | Curve fixtures cover duplicate knots and valid drag intervals. |
 | 48 | SOURCE CHECKED | `testBlendIfOrdering`: both drag directions and ordered split handles. |
 | 49 | BLOCKED | No focused colour-text assertion proves invalid text rejection while preserving untouched RGB components. |
-| 50 | SOURCE CHECKED | `testCommitOnlyRebuild`: live events do not rebuild; one committed gesture does. |
+| 50 | SOURCE CHECKED | User-directed follow-up replaces the commit-only display behavior: continuous editors feed one 33 ms live-preview queue while release still records one committed undo edit. |
 | 51 | BLOCKED | RAW redevelopment is snapshot-safe, but the RAW option is not yet an undoable document edit. |
 | 52 | SOURCE CHECKED | This matrix names every task, exact helper/path, execution boundary and unresolved deviation. |
 

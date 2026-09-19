@@ -30,6 +30,7 @@
 #include "core/curve.h"
 #include "core/parallel.h"
 #include "core/gesture_commit.h"
+#include "core/image_geometry.h"
 #include "core/levels_edit.h"
 #include "core/numeric_control.h"
 #include "core/param_json.h"
@@ -87,6 +88,25 @@ bool throwsException(Fn&& fn) {
         return true;
     }
     return false;
+}
+
+void testTask25DecimatedGeometry() {
+    CHECK(ceilDivPositive(101, 4) == 26);
+    CHECK(ceilDivPositive(99, 4) == 25);
+    CHECK(ceilDivPositive(40000, 3) == 13334);
+    CHECK(ceilDivPositive(101, 1) == 101);
+    CHECK(ceilDivPositive(0, 7) == 0);
+    CHECK(throwsException([] { (void)ceilDivPositive(1, 0); }));
+    CHECK(throwsException([] { (void)ceilDivPositive(1, -1); }));
+    CHECK(throwsException([] { (void)ceilDivPositive(-1, 1); }));
+
+    const DecimatedGeometry g(101, 99, 4);
+    CHECK(g.sourceWidth == 101 && g.sourceHeight == 99);
+    CHECK(g.width == 26 && g.height == 25);
+    const DecimatedCell right = g.xCell(g.width - 1);
+    const DecimatedCell bottom = g.yCell(g.height - 1);
+    CHECK(right.begin == 100 && right.end == 101 && right.size() == 1);
+    CHECK(bottom.begin == 96 && bottom.end == 99 && bottom.size() == 3);
 }
 
 const char* kPresetJson = R"({
@@ -4586,8 +4606,10 @@ void testNumericControlMigration() {
     // Kuwahara radius is a count: JSON integer; the others stay numbers.
     CHECK(parameterJsonValue(*findParameterSpec("blur", "radius", "kuwahara"), 7.0).is_number_integer());
     CHECK(parameterJsonValue(*findParameterSpec("blur", "radius", "gaussian"), 7.0).is_number_float());
-    // Commit-only: the migrated controls never connect valueLive to a rebuild.
-    CHECK(src.find("valueLive") == std::string::npos);
+    // Live values feed the bounded preview queue; commits retain the durable
+    // edit/rebuild path.
+    CHECK(src.find("valueLive") != std::string::npos);
+    CHECK(src.find("queueLivePreview()") != std::string::npos);
     CHECK(src.find("&NumericControl::valueCommitted") != std::string::npos);
     CHECK(src.find("parameterJsonValue(spec, v)") != std::string::npos);
 
@@ -4672,7 +4694,8 @@ void testCommitOnlyRebuild() {
         CHECK(!lv.end(editLevel(b, LevelsField::OutBlack, 0.25))); // an edit that changes nothing
     }
 
-    // --- source assertions: rebuilds happen on COMMIT only ---
+    // --- source assertions: drags preview through a bounded queue, while
+    // durable rebuild/undo happens on COMMIT ---
     const std::string src = readSourceFile("src/gui/main_window.cpp");
     CHECK(!src.empty());
     auto count = [](const std::string& s, const std::string& needle) {
@@ -4680,11 +4703,14 @@ void testCommitOnlyRebuild() {
         for (size_t p = 0; (p = s.find(needle, p)) != std::string::npos; p += needle.size()) ++n;
         return n;
     };
-    // No live signal is connected to a rebuild in Grain Studio.
-    CHECK(src.find("valueLive") == std::string::npos);
-    CHECK(src.find("&BlendIfBar::valuesChanged") == std::string::npos);
-    CHECK(src.find("&LevelsWidget::valuesChanged") == std::string::npos);
-    CHECK(src.find("&CurveWidget::pointsChanged") == std::string::npos);
+    // Every continuous editor reaches the shared live-preview queue.
+    CHECK(src.find("valueLive") != std::string::npos);
+    CHECK(src.find("&BlendIfBar::valuesChanged") != std::string::npos);
+    CHECK(src.find("&LevelsWidget::valuesChanged") != std::string::npos);
+    CHECK(src.find("&CurveWidget::pointsChanged") != std::string::npos);
+    CHECK(src.find("liveEditDebounce_->setInterval(33)") != std::string::npos);
+    CHECK(src.find("!liveEditDebounce_->isActive()") != std::string::npos);
+    CHECK(src.find("&MainWindow::rebuildLiveStack") != std::string::npos);
     // The drag-driven editors and every numeric control connect to their COMMIT signal.
     CHECK(count(src, "&BlendIfBar::valuesCommitted") == 1);
     CHECK(count(src, "&LevelsWidget::valuesCommitted") == 1);
@@ -4728,8 +4754,8 @@ void testCommitOnlyRebuild() {
     CHECK(tile.find("&LevelsWidget::valuesChanged") != std::string::npos);
     CHECK(tile.find("&CurveWidget::pointsChanged") != std::string::npos);
     // Model reconstruction is not triggered by anything but the paths above:
-    // GUI code constructs a stack from JSON in exactly these four places.
-    CHECK(count(src, "loadStackFromJson(") == 4);
+    // the fifth site is the explicitly rate-limited live-preview rebuild.
+    CHECK(count(src, "loadStackFromJson(") == 5);
     // Histograms are computed when the SOURCE changes - image open and RAW
     // redevelopment - never per edit.
     CHECK(count(src, "computeHistograms();") == 2);
@@ -4953,8 +4979,9 @@ void testRawRedevelop() {
     const std::string docSrc = readSourceFile("src/gui/image_document.cpp");
     const std::string docRedevelop = between(docSrc, "bool ImageDocument::redevelop", "ImageInfo ImageDocument::info");
     CHECK(docRedevelop.find("src_.redevelop(") != std::string::npos && docRedevelop.find("load(") == std::string::npos);
-    // Task 50 is untouched: redevelopment triggers no stack rebuild and adds no live connection.
-    CHECK(src.find("valueLive") == std::string::npos);
+    // RAW redevelopment remains independent of the live parameter-preview
+    // path; the main editor intentionally has live connections.
+    CHECK(src.find("valueLive") != std::string::npos);
 }
 
 void testDocumentSnapshot() {
@@ -6203,6 +6230,7 @@ void testVoronoiGpuDraft() {
 } // namespace
 
 int main() {
+    testTask25DecimatedGeometry();
     testResourceLimits();
     testRunWorkersExceptionSafety();
     testParallelForCoverageAndErrors();

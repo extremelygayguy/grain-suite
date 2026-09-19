@@ -4,6 +4,7 @@
 #include "gui/file_safety.h"
 #include "gui/job_lifecycle.h"
 #include "grain/blur_layer.h"
+#include "core/image_geometry.h"
 #include "core/param_json.h"
 #include "core/seed_util.h"
 #include "gui/numeric_control.h"
@@ -711,6 +712,15 @@ MainWindow::MainWindow() {
     histDebounce_->setInterval(150);
     connect(histDebounce_, &QTimer::timeout, this,
             &MainWindow::computeStagedHistograms);
+
+    // Keep direct manipulation responsive without constructing a new stack
+    // for every mouse-move event. A 30 Hz cap is fast enough to track the
+    // pointer while naturally coalescing dense native event streams.
+    liveEditDebounce_ = new QTimer(this);
+    liveEditDebounce_->setSingleShot(true);
+    liveEditDebounce_->setInterval(33);
+    connect(liveEditDebounce_, &QTimer::timeout, this,
+            &MainWindow::rebuildLiveStack);
 
     rebuildBaseEditor();
 
@@ -1528,6 +1538,47 @@ void MainWindow::rebuildStack() {
     }
 }
 
+void MainWindow::queueLivePreview() {
+    // Start only once per interval. Restarting a single-shot timer on every
+    // 60/120 Hz pointer event would postpone it forever until release.
+    if (liveEditDebounce_ && !liveEditDebounce_->isActive())
+        liveEditDebounce_->start();
+}
+
+void MainWindow::rebuildLiveStack() {
+    try {
+        stack_ =
+            std::make_shared<GrainStack>(loadStackFromJson(stackJson().dump()));
+        // A changed locked prefix cannot safely use the cached checkpoint.
+        // Discarding it here makes the live frame reflect the dragged value.
+        if (lockedLayer_ >= 0) {
+            if (lockedLayer_ >= static_cast<int>(layers_.size()) ||
+                !lockedBake_ ||
+                prefixDumpFor(lockedLayer_) != lockedBake_->key.canonicalPrefix)
+                discardLock(QStringLiteral(
+                    "Render lock discarded — layers at or below it changed"));
+            else
+                rebuildSuffixStack();
+        }
+        ++stackRev_;
+        previewCache_.clear();
+        // The ordinary 120 ms navigation debounce deliberately waits for
+        // motion to stop. A live control gesture is already rate-limited by
+        // liveEditDebounce_, so render this sample now; otherwise a steady
+        // drag would perpetually restart the navigation timer and still look
+        // commit-only.
+        schedulePreview();
+        debounce_->stop();
+        startRender();
+    } catch (const std::exception& e) {
+        setPreviewLight(PreviewLight::Red,
+                        QStringLiteral("stack error — preview is stale"));
+        statusBar()->showMessage(
+            QStringLiteral("Preset error: %1").arg(QString::fromUtf8(e.what())),
+            5000);
+    }
+}
+
 void MainWindow::dragEnterEvent(QDragEnterEvent* e) {
     if (!droppedFile(e->mimeData()).isEmpty()) e->acceptProposedAction();
 }
@@ -1818,7 +1869,8 @@ void MainWindow::rebuildEditor() {
     // Descriptor-driven numeric row. The control is built from the model's
     // ParameterSpec (range, precision, step, reset value), shows the exact
     // stored value (the effective default when the key is absent - never
-    // pre-rounded or clamped), and writes only when an edit is COMMITTED.
+    // pre-rounded or clamped). Drag values feed a throttled draft preview;
+    // release commits the final value as one undo edit.
     // `effectiveDefault` overrides the descriptor default for controls whose
     // neutral value depends on other state (a film stock); `absentValue`
     // overrides only what is shown when the key is absent.
@@ -1841,9 +1893,18 @@ void MainWindow::rebuildEditor() {
         auto* control = new NumericControl(
             spec, shownValue ? *shownValue
                              : pval(l.params, key, absentValue.value_or(spec.def)));
+        auto write = [&l, key, spec](double v) {
+            l.params[key] = parameterJsonValue(spec, v);
+        };
+        connect(control, &NumericControl::valueLive, this,
+                [this, write](double v) {
+                    write(v);
+                    queueLivePreview();
+                });
         connect(control, &NumericControl::valueCommitted, this,
-                [this, &l, key, spec](double v) {
-                    l.params[key] = parameterJsonValue(spec, v);
+                [this, write](double v) {
+                    if (liveEditDebounce_) liveEditDebounce_->stop();
+                    write(v);
                     rebuildStack();
                 });
         form->addRow(label, control);
@@ -1851,8 +1912,8 @@ void MainWindow::rebuildEditor() {
 
     // Numeric row whose value lives outside l.params (a layer field or a
     // computed component). The control comes from the descriptor; the caller
-    // supplies the current value and a writer callback; the helper rebuilds
-    // the stack once after each committed write.
+    // supplies the current value and a writer callback. Live writes are
+    // previewed at a bounded rate; release performs the persistent rebuild.
     auto addNumericField = [this, form](const QString& label, const char* model,
                                         const char* key, double value,
                                         std::function<void(double)> onCommit) {
@@ -1862,10 +1923,14 @@ void MainWindow::rebuildEditor() {
             return;
         }
         auto* control = new NumericControl(*spec, value);
-        // Exactly one rebuild per committed edit, here and nowhere else: the
-        // writer callbacks below only WRITE.
+        connect(control, &NumericControl::valueLive, this,
+                [this, onCommit](double v) {
+                    onCommit(v);
+                    queueLivePreview();
+                });
         connect(control, &NumericControl::valueCommitted, this,
                 [this, onCommit](double v) {
+                    if (liveEditDebounce_) liveEditDebounce_->stop();
                     onCommit(v);
                     rebuildStack();
                 });
@@ -2513,8 +2578,7 @@ void MainWindow::rebuildEditor() {
         addTint(QStringLiteral("Tint blue"), "tint.b");
     }
 
-    // common controls (commit-only wiring: nothing below rebuilds the
-    // stack from a live/drag signal; see GestureCommit/valuesCommitted)
+    // Common controls use the same throttled-live/final-commit contract.
     addOpacity();
     auto* blendCombo = new QComboBox;
     for (const char* b : kBlendNames) blendCombo->addItem(QString::fromUtf8(b));
@@ -2547,8 +2611,7 @@ void MainWindow::rebuildEditor() {
             });
     form->addRow(QStringLiteral("Input"), inputCombo);
 
-    // Blend If: tonal gating of this layer's contribution (committed
-    // gestures only — live drags never rebuild).
+    // Blend If: tonal gating of this layer's contribution.
     auto* bifBox = new QGroupBox(QStringLiteral("BLEND IF"));
     bifBox->setToolTip(QStringLiteral("Double-click a handle to reset"));
     auto* bifForm = new QFormLayout(bifBox);
@@ -2556,9 +2619,17 @@ void MainWindow::rebuildEditor() {
         auto* bar = new BlendIfBar;
         bar->setValues({static_cast<float>(vals[0]), static_cast<float>(vals[1]),
                         static_cast<float>(vals[2]), static_cast<float>(vals[3])});
-        connect(bar, &BlendIfBar::valuesCommitted, this, [this, bar, vals] {
+        auto write = [bar, vals] {
             auto v = bar->values();
             for (int i = 0; i < 4; ++i) vals[i] = v[static_cast<size_t>(i)];
+        };
+        connect(bar, &BlendIfBar::valuesChanged, this, [this, write] {
+            write();
+            queueLivePreview();
+        });
+        connect(bar, &BlendIfBar::valuesCommitted, this, [this, write] {
+            if (liveEditDebounce_) liveEditDebounce_->stop();
+            write();
             rebuildStack();
         });
         bifForm->addRow(label, bar);
@@ -2667,7 +2738,8 @@ void MainWindow::rebuildBaseEditor() {
         };
     };
     // Descriptor-driven base row: shows the stored value (the descriptor
-    // default when absent, never pre-rounded) and writes on commit only.
+    // default when absent, never pre-rounded), previews live, and commits
+    // once at the end of the gesture.
     auto addBase = [this, &get, &setp](QFormLayout* f, const QString& label,
                                        const char* key) {
         const ParameterSpec* spec = findParameterSpec("base", key);
@@ -2677,10 +2749,16 @@ void MainWindow::rebuildBaseEditor() {
         }
         auto* control = new NumericControl(*spec, get(key, spec->def));
         auto commit = setp(key);
-        connect(control, &NumericControl::valueCommitted, this,
+        connect(control, &NumericControl::valueLive, this,
                 [this, commit](double v) {
                     commit(v);
-                    rebuildStack(); // the one rebuild for this committed edit
+                    queueLivePreview();
+                });
+        connect(control, &NumericControl::valueCommitted, this,
+                [this, commit](double v) {
+                    if (liveEditDebounce_) liveEditDebounce_->stop();
+                    commit(v);
+                    rebuildStack();
                 });
         f->addRow(label, control);
     };
@@ -2780,7 +2858,7 @@ void MainWindow::rebuildBaseEditor() {
                     levelsW_->setValues(c + 1, readLevels(lv[chKeys[c]]));
         }
     }
-    connect(levelsW_, &LevelsWidget::valuesCommitted, this, [this] {
+    auto storeLevels = [this] {
         auto writeLevels = [](json& lv, const LevelsWidget::Values& v) {
             lv["inBlack"] = v.inBlack;
             lv["inWhite"] = v.inWhite;
@@ -2804,6 +2882,16 @@ void MainWindow::rebuildBaseEditor() {
             baseJson_["levels"] = lv;
         else
             baseJson_.erase("levels");
+    };
+    connect(levelsW_, &LevelsWidget::valuesChanged, this,
+            [this, storeLevels] {
+        storeLevels();
+        queueLivePreview();
+    });
+    connect(levelsW_, &LevelsWidget::valuesCommitted, this,
+            [this, storeLevels] {
+        if (liveEditDebounce_) liveEditDebounce_->stop();
+        storeLevels();
         rebuildStack();
     });
     lvLay->addWidget(levelsW_);
@@ -2830,7 +2918,7 @@ void MainWindow::rebuildBaseEditor() {
             curveW_->setPoints(ch, pts);
         }
     }
-    connect(curveW_, &CurveWidget::pointsCommitted, this, [this] {
+    auto storeCurves = [this] {
         static const char* curveKeys[5] = {"curve", "curveLuma", "curveRed",
                                            "curveGreen", "curveBlue"};
         for (int ch = 0; ch < 5; ++ch) {
@@ -2844,6 +2932,16 @@ void MainWindow::rebuildBaseEditor() {
                 arr.push_back(json::array({pt.x(), pt.y()}));
             baseJson_[curveKeys[ch]] = arr;
         }
+    };
+    connect(curveW_, &CurveWidget::pointsChanged, this,
+            [this, storeCurves] {
+        storeCurves();
+        queueLivePreview();
+    });
+    connect(curveW_, &CurveWidget::pointsCommitted, this,
+            [this, storeCurves] {
+        if (liveEditDebounce_) liveEditDebounce_->stop();
+        storeCurves();
         rebuildStack();
     });
     cvLay->addWidget(curveW_);
@@ -3078,11 +3176,16 @@ void MainWindow::startRender() {
         // (scaled coordinates), a fast preview approximation; at 100%+ the
         // coordinates are exact and the preview matches export bit-for-bit.
         // renderStackOnCrop handles context margins and multi-pass routing.
+        const ImageInfo sourceInfo = doc->info();
+        const DecimatedGeometry full(sourceInfo.width, sourceInfo.height,
+                                     v.step);
         RenderRegion core{v.x0 / v.step, v.y0 / v.step, v.outW, v.outH,
-                          std::max<int64_t>(1, doc->info().width / v.step),
-                          std::max<int64_t>(1, doc->info().height / v.step)};
+                          std::max<int64_t>(1, full.width),
+                          std::max<int64_t>(1, full.height)};
         core.draft = draftMode;
         core.renderScale = 1.0f / static_cast<float>(v.step);
+        core.sourceImageWidth = full.sourceWidth;
+        core.sourceImageHeight = full.sourceHeight;
         int grow = enabled ? stackTotalGrow(*stack, core.imageWidth) : 0;
         int bw = v.outW + 2 * grow, bh = v.outH + 2 * grow;
         std::vector<float> big(static_cast<size_t>(bw) * bh * ch);

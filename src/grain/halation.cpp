@@ -38,8 +38,9 @@ void Halation::render(const RenderRegion& r, const float* lumaEnc,
     const int m = r.lumaMargin;
     const int stride = r.lumaStride > 0 ? r.lumaStride : w;
 
-    float sigma = radiusPxFor(r.imageWidth) * 0.5f;
-    const int K = ownKernelRadius(r.imageWidth);
+    const float rasterScale = r.draft ? r.renderScale : 1.0f;
+    float sigma = radiusPxFor(r.physicalWidth()) * rasterScale * 0.5f;
+    const int K = std::clamp(static_cast<int>(std::ceil(3.0f * sigma)), 1, 384);
     if (m < K)
         throw std::logic_error("Halation: supplied luma margin is smaller than the kernel support");
     std::vector<float> kernel(static_cast<size_t>(K) + 1);

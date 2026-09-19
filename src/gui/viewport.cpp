@@ -1,5 +1,6 @@
 #include "gui/viewport.h"
 
+#include "core/image_geometry.h"
 #include "gui/style_kit.h"
 
 #include <QMouseEvent>
@@ -89,8 +90,9 @@ Viewport::View Viewport::currentView() const {
     // edges only step-align, or the snap would uncover the edge itself.
     v.x0 -= (v.x0 > 0 && v.x0 < maxX0) ? v.x0 % gridX : v.x0 % v.step;
     v.y0 -= (v.y0 > 0 && v.y0 < maxY0) ? v.y0 % gridY : v.y0 % v.step;
-    v.outW = static_cast<int>((v.srcW + v.step - 1) / v.step);
-    v.outH = static_cast<int>((v.srcH + v.step - 1) / v.step);
+    const DecimatedGeometry crop(v.srcW, v.srcH, v.step);
+    v.outW = static_cast<int>(crop.width);
+    v.outH = static_cast<int>(crop.height);
     return v;
 }
 
@@ -235,8 +237,13 @@ void Viewport::paintEvent(QPaintEvent*) {
     const View& v = previewView_;
     double sx = (v.x0 - (centerX_ - width() / (2.0 * ez))) * ez;
     double sy = (v.y0 - (centerY_ - height() / (2.0 * ez))) * ez;
-    QRectF target(sx, sy, static_cast<double>(v.outW) * v.step * ez,
-                  static_cast<double>(v.outH) * v.step * ez);
+    // A final coarse pixel may represent a partial source cell. Preserve the
+    // regular sample pitch, then clip its painted extent at the real edge.
+    QRectF target(sx, sy, static_cast<double>(v.srcW) * ez,
+                  static_cast<double>(v.srcH) * ez);
+    QRectF sampledTarget(sx, sy,
+                         static_cast<double>(v.outW) * v.step * ez,
+                         static_cast<double>(v.outH) * v.step * ez);
     if (shadow_ && !target.contains(rect())) {
         // Soft drop shadow: stacked translucent rings, biased downward.
         p.setPen(Qt::NoPen);
@@ -250,7 +257,10 @@ void Viewport::paintEvent(QPaintEvent*) {
         p.setRenderHint(QPainter::Antialiasing, false);
     }
     p.setRenderHint(QPainter::SmoothPixmapTransform, ez < 1.0);
-    p.drawImage(target, preview_);
+    p.save();
+    p.setClipRect(target, Qt::IntersectClip);
+    p.drawImage(sampledTarget, preview_);
+    p.restore();
 
     paintAboveImage(p);
 

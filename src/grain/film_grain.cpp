@@ -82,10 +82,12 @@ void FilmGrain::render(const RenderRegion& r, const float* lumaEnc,
     float pitch = p_.grainSizePx;
     if (pitch <= 0.0f) {
         // Treat the image as a 36mm-wide frame: um -> px at scan resolution.
-        pitch = p_.grainSizeUm * static_cast<float>(r.imageWidth) / 36000.0f;
+        pitch = p_.grainSizeUm * static_cast<float>(r.physicalWidth()) /
+                36000.0f;
         float isoRatio = std::max(p_.iso, 25.0f) / 400.0f;
         pitch *= std::pow(isoRatio, 0.15f);
     }
+    if (r.draft) pitch *= r.renderScale;
     pitch = std::max(pitch, 0.75f);
 
     float sat = std::clamp(p_.colorSaturation, 0.0f, 1.0f);

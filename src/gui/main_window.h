@@ -129,6 +129,8 @@ private:
     void rebuildEditor();
     void rebuildBaseEditor();
     void rebuildStack();
+    void queueLivePreview();
+    void rebuildLiveStack();
     nlohmann::json stackJson() const;
 
     void schedulePreview();
@@ -210,6 +212,10 @@ private:
     QLabel* statusInfo_ = nullptr;
     QProgressBar* progress_ = nullptr;
     QTimer* debounce_ = nullptr;
+    // Slider/curve drags update the canonical editor state immediately, but
+    // stack construction is rate-limited so pointer events cannot outrun the
+    // preview worker. The committed value still creates one undo edit.
+    QTimer* liveEditDebounce_ = nullptr;
 
     std::atomic<uint64_t> renderGen_{0};
     std::atomic<uint64_t> requestEpoch_{1};
