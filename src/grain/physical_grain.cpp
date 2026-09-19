@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <stdexcept>
 
 #include "core/rng.h"
 
@@ -15,7 +17,55 @@ constexpr float kPi = 3.14159265358979323846f;
 constexpr float kEps = 0.1f / 255.0f;
 constexpr float kZ999 = 3.0902323f; // 0.999 quantile of the standard normal
 constexpr int kMaxPerCell = 24;     // bounds the worst case in blown highlights
+
+// Pcg32::gauss() uses u1 >= 1/16777217.  Box-Muller's radial magnitude is
+// therefore at most sqrt(-2*log(1/16777217)) < 5.78.  Six sigma is a simple
+// conservative bound that covers every value the unchanged RNG can emit.
+constexpr double kFiniteGaussianBound = 6.0;
+
+double cappedRadius(const PhysicalGrainParams& p, int64_t imageWidth) {
+    const double mu = std::max(
+        0.008, static_cast<double>(p.grainSizeUm) *
+                   static_cast<double>(imageWidth) / 72000.0);
+    const double sigma = static_cast<double>(p.sizeVariation) * mu;
+    if (sigma <= 0.0) return mu;
+    const double sv = std::sqrt(std::log(1.0 + sigma * sigma / (mu * mu)));
+    const double m = std::log(mu) - 0.5 * sv * sv;
+    return std::exp(m + static_cast<double>(kZ999) * sv);
+}
 } // namespace
+
+int64_t physicalGrainNearestGlobalPixel(double inputCoordinate,
+                                        double renderScale) {
+    if (!std::isfinite(inputCoordinate) || !std::isfinite(renderScale) ||
+        renderScale <= 0.0)
+        throw std::invalid_argument("invalid Physical Grain coordinate");
+    const double rounded = std::round(inputCoordinate * renderScale);
+    if (rounded < static_cast<double>(std::numeric_limits<int64_t>::min()) ||
+        rounded > static_cast<double>(std::numeric_limits<int64_t>::max()))
+        throw std::overflow_error("Physical Grain coordinate overflow");
+    return static_cast<int64_t>(rounded);
+}
+
+int physicalGrainLumaMargin(const PhysicalGrainParams& params,
+                            int64_t imageWidth, double renderScale) {
+    if (imageWidth <= 0 || !std::isfinite(renderScale) || renderScale <= 0.0)
+        throw std::invalid_argument("invalid Physical Grain support domain");
+    const double mu = std::max(
+        0.008, static_cast<double>(params.grainSizeUm) *
+                   static_cast<double>(imageWidth) / 72000.0);
+    const double delta = 1.0 / std::ceil(1.0 / mu);
+    // Gaussian displacement is already in output-raster pixels.  Grain
+    // reach and the furthest cell sample are in input pixels, so convert
+    // those by renderScale.  The final half pixel covers nearest rounding.
+    const double support =
+        kFiniteGaussianBound * static_cast<double>(params.filterSigma) +
+        (cappedRadius(params, imageWidth) + 0.5 * delta) * renderScale + 0.5;
+    if (!std::isfinite(support) ||
+        support > static_cast<double>(std::numeric_limits<int>::max() - 1))
+        throw std::overflow_error("Physical Grain support overflow");
+    return static_cast<int>(std::ceil(support)) + 1;
+}
 
 PhysicalGrain::PhysicalGrain(PhysicalGrainParams p) : p_(std::move(p)) {
     p_.grainSizeUm = std::max(0.05f, p_.grainSizeUm);
@@ -32,18 +82,7 @@ float PhysicalGrain::radiusPx(int64_t imageWidth) const {
 }
 
 int PhysicalGrain::lumaMarginFor(int64_t imageWidth) const {
-    const float mu = radiusPx(imageWidth);
-    const float sigma = p_.sizeVariation * mu;
-    float rm = mu;
-    if (sigma > 0.0f) {
-        const float sv = std::sqrt(std::log(1.0f + (sigma * sigma) /
-                                                       (mu * mu)));
-        const float m = std::log(mu) - 0.5f * sv * sv;
-        rm = std::exp(m + kZ999 * sv);
-    }
-    // The Gaussian the field is viewed through reaches ~3 sigma (output px),
-    // and a grain up to rm away (input px) can still cover the sample point.
-    return static_cast<int>(std::ceil(3.0f * p_.filterSigma + rm)) + 2;
+    return physicalGrainLumaMargin(p_, imageWidth);
 }
 
 void PhysicalGrain::render(const RenderRegion& r, const float* lumaEnc,
@@ -72,19 +111,24 @@ void PhysicalGrain::render(const RenderRegion& r, const float* lumaEnc,
     const int m = r.lumaMargin;
     const int stride = r.lumaStride > 0 ? r.lumaStride : w;
 
-    // Encoded luma at a point given in region-raster coordinates, clamped
-    // into the padded plane.
-    auto lumaRegion = [&](float rx, float ry) {
-        int xi = static_cast<int>(std::lround(rx));
-        int yi = static_cast<int>(std::lround(ry));
-        xi = std::clamp(xi, -m, w - 1 + m);
-        yi = std::clamp(yi, -m, h - 1 + m);
-        return lumaEnc[static_cast<size_t>(yi + m) * stride + (xi + m)];
+    // Read a globally rounded output-raster pixel.  True image edges clamp,
+    // while a missing tile-context pixel is a contract violation rather than
+    // a silent tile-edge clamp.
+    auto lumaGlobal = [&](int64_t gx, int64_t gy) {
+        gx = std::clamp<int64_t>(gx, 0, r.imageWidth - 1);
+        gy = std::clamp<int64_t>(gy, 0, r.imageHeight - 1);
+        const int64_t lx = gx - r.x0;
+        const int64_t ly = gy - r.y0;
+        if (lx < -m || lx > static_cast<int64_t>(w - 1 + m) ||
+            ly < -m || ly > static_cast<int64_t>(h - 1 + m))
+            throw std::logic_error("Physical Grain luma context is incomplete");
+        return lumaEnc[static_cast<size_t>(ly + m) * stride +
+                       static_cast<size_t>(lx + m)];
     };
     // ...and at a point given in full-resolution input coordinates.
-    auto lumaInput = [&](float ix, float iy) {
-        return lumaRegion(ix * s - static_cast<float>(r.x0),
-                          iy * s - static_cast<float>(r.y0));
+    auto lumaInput = [&](double ix, double iy) {
+        return lumaGlobal(physicalGrainNearestGlobalPixel(ix, s),
+                          physicalGrainNearestGlobalPixel(iy, s));
     };
 
     // Is the continuous point (px, py) — input coordinates — covered by any
@@ -144,8 +188,7 @@ void PhysicalGrain::render(const RenderRegion& r, const float* lumaEnc,
             // signed, zero-mean layer. Coverage probability equals the local
             // tone by construction, so the difference is the grain alone.
             const float v = static_cast<float>(hits) * invN;
-            const float u0 = std::clamp(lumaRegion(static_cast<float>(x),
-                                                   static_cast<float>(y)),
+            const float u0 = std::clamp(lumaGlobal(gx, gy),
                                         0.0f, 1.0f);
             const float g = (v - u0) * p_.amplitude;
             const size_t o = (static_cast<size_t>(y) * w + x) * 3;

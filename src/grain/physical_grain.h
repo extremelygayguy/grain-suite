@@ -51,6 +51,15 @@ struct PhysicalGrainParams {
     uint64_t seed = 1;
 };
 
+// Pure helpers shared by the renderer and its coordinate/support assertions.
+// The nearest-pixel helper rounds in the global output-raster coordinate
+// system; callers subtract a tile origin only after this operation.
+int64_t physicalGrainNearestGlobalPixel(double inputCoordinate,
+                                        double renderScale);
+int physicalGrainLumaMargin(const PhysicalGrainParams& params,
+                            int64_t imageWidth,
+                            double renderScale = 1.0);
+
 class PhysicalGrain final : public GrainModel {
 public:
     explicit PhysicalGrain(PhysicalGrainParams p);

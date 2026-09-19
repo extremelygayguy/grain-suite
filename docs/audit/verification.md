@@ -23,6 +23,8 @@ test's presence in source is never recorded as a passing execution.
 | `git diff --check` for the Task 21 working diff | PASS | No whitespace errors in the Task 21 patch. |
 | `python3 tools/audit_static.py --repo . --check` | PASS | 190 product source/test/preset files hashed; 23 preset JSON fixtures parsed; required source contracts found. |
 | Native Grain Studio smoke check with **Open Test Target → Small (1600 × 1200)** | PASS | The generated 16-bit, three-channel target loaded, rendered, and reached `pixel-perfect (full-res)` without an error dialog or crash. |
+| `cmake --build build --target grain_tests -j4` after Task 15 | PASS | Physical Grain support/coordinate helpers and assertions compiled and linked. |
+| `./build/grain_tests` after Task 15 | PASS | Printed `all tests passed`, including the new finite-support and global-rounding assertions. |
 
 These are local macOS results, not a cross-platform bit-identity claim.
 
@@ -30,7 +32,7 @@ These are local macOS results, not a cross-platform bit-identity claim.
 
 `python3 tools/audit_static.py --repo . --check` completed successfully.
 The recorded source digest was
-`e1f4cd1ca7e6115276709f65144bba48e55791c5e982737ae73db79d5c6869ef`.
+`a9dba4beb80019ab26d9e688eb91d844adc134d29711566a4233b5986baf106a`.
 The digest is evidence of the inspected checkout, not a substitute for test
 execution or a cross-platform reproducibility claim.
 

@@ -51,6 +51,7 @@
 #include "grain/halation.h"
 #include "grain/blur_layer.h"
 #include "grain/film_grain.h"
+#include "grain/physical_grain.h"
 
 #include "grain/high_pass.h"
 #include "grain/voronoi_global.h"
@@ -3697,6 +3698,39 @@ void testPhysicalGrain() {
     CHECK(worst < 0.05);
 }
 
+void testTask15PhysicalGrainSupportAndRounding() {
+    // Round in the global raster before subtracting an arbitrary tile origin.
+    const int64_t positive = physicalGrainNearestGlobalPixel(0.5, 1.0);
+    CHECK(positive == 1);
+    CHECK(positive - 0 == 1);
+    CHECK(positive - 1 == 0);
+    const int64_t negative = physicalGrainNearestGlobalPixel(-0.5, 1.0);
+    CHECK(negative == -1);
+    CHECK(negative - (-2) == 1);
+    CHECK(negative - (-1) == 0);
+    CHECK(physicalGrainNearestGlobalPixel(2.5, 1.0) == 3);
+    CHECK(physicalGrainNearestGlobalPixel(-2.5, 1.0) == -3);
+    CHECK(physicalGrainNearestGlobalPixel(5.0, 0.5) == 3);
+
+    PhysicalGrainParams p;
+    p.grainSizeUm = 64.0f;
+    p.sizeVariation = 0.95f;
+    p.filterSigma = 4.0f;
+    const int64_t wide = 40000;
+    const double mu = static_cast<double>(p.grainSizeUm) * wide / 72000.0;
+    const double sigma = static_cast<double>(p.sizeVariation) * mu;
+    const double sv = std::sqrt(std::log(1.0 + sigma * sigma / (mu * mu)));
+    const double rm = std::exp(std::log(mu) - 0.5 * sv * sv +
+                               3.0902323 * sv);
+    const double delta = 1.0 / std::ceil(1.0 / mu);
+    const double required = 6.0 * p.filterSigma + rm + 0.5 * delta + 0.5;
+    CHECK(physicalGrainLumaMargin(p, wide) >=
+          static_cast<int>(std::ceil(required)));
+    CHECK(physicalGrainLumaMargin(p, wide, 0.25) >=
+          static_cast<int>(std::ceil(6.0 * p.filterSigma +
+                                     (rm + 0.5 * delta) * 0.25 + 0.5)));
+}
+
 // Shared harness: render a stack over the standard ramp at two tile sizes.
 std::vector<float> renderTwice(const char* js, bool& invariant) {
     auto run = [&](int tile) {
@@ -6194,6 +6228,7 @@ int main() {
     testRawRedevelop();
     testDocumentSnapshot();
     testSaltPepper();
+    testTask15PhysicalGrainSupportAndRounding();
     testPhysicalGrain();
     testWaveletNoise();
     testGaborNoise();

@@ -21,7 +21,7 @@ contract whose implementation or focused assertion is still absent.
 | 12 | SOURCE CHECKED | `testTask12PlanExecutor`: stage routing, tile sizes and bounded fake scratch stores. |
 | 13 | SOURCE CHECKED | `testTask13HaloBudget`: declared support, refusal, and no silent context clipping. |
 | 14 | SOURCE CHECKED | `testTask14KernelSupport`: each convolution consumes its own declared support. |
-| 15 | BLOCKED | No focused assertion proves Physical Grain's finite sampling bound plus global half-coordinate rounding contract. |
+| 15 | SOURCE CHECKED | `testTask15PhysicalGrainSupportAndRounding` covers the finite six-sigma support bound, wide-image arithmetic, render-scale conversion, and global half-coordinate rounding; varying-luma tile invariance remains covered by `testPhysicalGrain`. |
 | 16 | SOURCE CHECKED | `testTask16VoronoiSolver`: extracted arithmetic and deterministic solver behavior. |
 | 17 | SOURCE CHECKED | `testVoronoiStateStore` and padding/budget fixtures: bounded paged generations. |
 | 18 | SOURCE CHECKED | Global Voronoi requested-iteration, tile-invariance, legacy-match, negative-control, refusal and key-mismatch fixtures. |
