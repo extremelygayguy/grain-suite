@@ -1147,22 +1147,46 @@ void testNumericControlMigration() {
     const std::string src = readSourceFile("src/gui/main_window.cpp");
     CHECK(!src.empty());
 
-    // Every addNumeric(label, "model", "key"[, "variant"...]) call site.
+    // Every descriptor-driven call site, whichever helper builds it:
+    //   addNumeric(label, "model", "key"[, "variant"...])      params-backed
+    //   addNumericField(label, "model", "key", value, commit)   field-backed
+    //   addTint / addChannelGain(label, "tint.r" / "channelGain.r")
+    //   addBase(form, label, "key")                              base JSON path
     struct Call { std::string model, key, variant, text; };
     std::vector<Call> calls;
-    const std::regex head(R"re(^\(\s*QStringLiteral\("[^"]*"\)\s*,\s*"(\w+)"\s*,\s*"([\w.]+)"(?:\s*,\s*"(\w*)")?)re");
-    for (size_t pos = 0; (pos = src.find("addNumeric(", pos)) != std::string::npos; pos += 11) {
-        std::string text = balancedCall(src, pos + 10);
-        std::smatch m;
-        if (!std::regex_search(text, m, head)) continue; // the lambda definition itself
-        calls.push_back({m[1], m[2], m[3].matched ? std::string(m[3]) : std::string(), text});
+    const std::string kLabel = R"re((?:QStringLiteral\("[^"]*"\)|\w+))re";
+    struct Form { const char* name; std::regex re; const char* fixedModel; };
+    const std::vector<Form> forms = {
+        {"addNumeric(", std::regex("^\\(\\s*" + kLabel + R"re(\s*,\s*"(\w+)"\s*,\s*"([\w.]+)"(?:\s*,\s*"(\w*)")?)re"), nullptr},
+        {"addNumericField(", std::regex("^\\(\\s*" + kLabel + R"re(\s*,\s*"(\w+)"\s*,\s*"([\w.]+)")re"), nullptr},
+        {"addTint(", std::regex("^\\(\\s*" + kLabel + R"re(\s*,\s*"([\w.]+)")re"), "halation"},
+        {"addChannelGain(", std::regex("^\\(\\s*" + kLabel + R"re(\s*,\s*"([\w.]+)")re"), "layer"},
+        {"addBase(", std::regex(R"re(^\(\s*\w+\s*,\s*)re" + kLabel + R"re(\s*,\s*"([\w.]+)")re"), "base"},
+    };
+    for (const Form& f : forms) {
+        const size_t n = std::strlen(f.name);
+        for (size_t pos = 0; (pos = src.find(f.name, pos)) != std::string::npos; pos += n) {
+            std::string text = balancedCall(src, pos + n - 1);
+            std::smatch m;
+            if (!std::regex_search(text, m, f.re)) continue; // a lambda definition / helper-internal call
+            if (f.fixedModel)
+                calls.push_back({f.fixedModel, m[1], "", text});
+            else
+                calls.push_back({m[1], m[2], (m.size() > 3 && m[3].matched) ? std::string(m[3]) : std::string(), text});
+        }
     }
     CHECK(!calls.empty());
 
-    // Every call names a real descriptor, and passes NO literal
-    // min/max/decimals/default (all of that comes from the ParameterSpec).
+    // Every call names a real descriptor (a call whose variant is computed,
+    // like the blur radius mode, needs at least one variant of that key), and
+    // passes NO literal min/max/decimals/default - all of that comes from the
+    // ParameterSpec.
     for (const Call& c : calls) {
-        CHECK(findParameterSpec(c.model, c.key, c.variant) != nullptr);
+        bool exists = findParameterSpec(c.model, c.key, c.variant) != nullptr;
+        if (!exists && c.variant.empty())
+            for (const ParameterSpec* s : parameterSpecsForModel(c.model)) exists = exists || c.key == s->key;
+        CHECK(exists);
+        if (!exists) std::printf("  no descriptor for %s.%s\n", c.model.c_str(), c.key.c_str());
         std::string bare = std::regex_replace(c.text, std::regex("\"[^\"]*\""), "\"\"");
         CHECK(!std::regex_search(bare, std::regex("[0-9]")));
     }
@@ -1218,6 +1242,49 @@ void testNumericControlMigration() {
     CHECK(marks.find("sliderRow(") == std::string::npos);
     // Legacy pointillist "warp" is only the displayed fallback, not Reset.
     CHECK(src.find("std::nullopt, legacyWarp") != std::string::npos);
+
+    // Task 44 closes the checklist: EVERY descriptor in the table has exactly
+    // one call site (blur radius's per-mode variants share one), except export
+    // DPI, which is a QSpinBox with a "none" special value and was never a
+    // sliderRow. And no sliderRow is left anywhere in this file (Tile Studio
+    // still uses the shared sliderRow(), just not from here).
+    std::vector<std::pair<std::string, std::string>> pairs;
+    for (const ParameterSpec& s : parameterSpecs()) {
+        std::pair<std::string, std::string> pr{s.model, s.key};
+        if (std::find(pairs.begin(), pairs.end(), pr) == pairs.end()) pairs.push_back(pr);
+    }
+    int checked = 0;
+    for (const auto& pr : pairs) {
+        if (pr.first == "export" && pr.second == "dpi") continue;
+        int n = 0;
+        for (const Call& c : calls) n += (c.model == pr.first && c.key == pr.second) ? 1 : 0;
+        CHECK(n == 1);
+        if (n != 1) std::printf("  %s.%s has %d call sites\n", pr.first.c_str(), pr.second.c_str(), n);
+        ++checked;
+    }
+    CHECK(checked == static_cast<int>(pairs.size()) - 1);
+    CHECK(calls.size() == static_cast<size_t>(checked)); // no call without a descriptor pair
+    CHECK(src.find("sliderRow(") == std::string::npos);
+    CHECK(src.find("addOpacity();") != std::string::npos);
+    { // the common Opacity row is one helper used by the four adjustment branches + the common section
+        int uses = 0;
+        for (size_t p = 0; (p = src.find("addOpacity();", p)) != std::string::npos; p += 13) ++uses;
+        CHECK(uses == 5);
+    }
+    // Blur bounds come from the descriptor variants now, not hand-coded literals.
+    CHECK(src.find("radMin") == std::string::npos && src.find("radDecimals") == std::string::npos);
+    CHECK(src.find("effectiveBlurRadius(") != std::string::npos);
+    // Blur display rule: a stored radius the engine will not use as-is is shown
+    // as the effective value; an ordinary in-range one is left exactly alone.
+    CHECK(effectiveBlurRadius(BlurMode::Kuwahara, 40.0f) == 16.0f);
+    CHECK(effectiveBlurRadius(BlurMode::Kuwahara, 6.4f) == 7.0f);
+    CHECK(effectiveBlurRadius(BlurMode::Kuwahara, 7.0f) == 7.0f);
+    CHECK(effectiveBlurRadius(BlurMode::Surface, 40.0f) == 16.0f);
+    { const float stored = static_cast<float>(6.123456789);
+      CHECK(effectiveBlurRadius(BlurMode::Surface, stored) == stored); }
+    // Kuwahara radius is a count: JSON integer; the others stay numbers.
+    CHECK(parameterJsonValue(*findParameterSpec("blur", "radius", "kuwahara"), 7.0).is_number_integer());
+    CHECK(parameterJsonValue(*findParameterSpec("blur", "radius", "gaussian"), 7.0).is_number_float());
     // Commit-only: the migrated controls never connect valueLive to a rebuild.
     CHECK(src.find("valueLive") == std::string::npos);
     CHECK(src.find("&NumericControl::valueCommitted") != std::string::npos);

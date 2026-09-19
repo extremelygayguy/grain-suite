@@ -1,6 +1,7 @@
 #include "gui/main_window.h"
 
 #include "gui/blendif_bar.h"
+#include "grain/blur_layer.h"
 #include "core/param_json.h"
 #include "gui/numeric_control.h"
 
@@ -8,6 +9,8 @@
 #include <QCheckBox>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <functional>
 #include <optional>
 
 #include <QActionGroup>
@@ -1063,13 +1066,6 @@ void MainWindow::rebuildEditor() {
     auto* form = new QFormLayout(box);
     form->setLabelAlignment(Qt::AlignRight);
 
-    auto set = [this, &l](const char* key) {
-        return [this, &l, key](double v) {
-            l.params[key] = v;
-            rebuildStack();
-        };
-    };
-
     // Descriptor-driven numeric row. The control is built from the model's
     // ParameterSpec (range, precision, step, reset value), shows the exact
     // stored value (the effective default when the key is absent - never
@@ -1080,7 +1076,8 @@ void MainWindow::rebuildEditor() {
     auto addNumeric = [this, &l, form](const QString& label, const char* model,
                                        const char* key, const char* variant = "",
                                        std::optional<double> effectiveDefault = std::nullopt,
-                                       std::optional<double> absentValue = std::nullopt) {
+                                       std::optional<double> absentValue = std::nullopt,
+                                       std::optional<double> shownValue = std::nullopt) {
         const ParameterSpec* found = findParameterSpec(model, key, variant);
         if (!found) {
             qWarning("no ParameterSpec for %s.%s[%s]", model, key, variant);
@@ -1089,15 +1086,54 @@ void MainWindow::rebuildEditor() {
         ParameterSpec spec = *found;
         if (effectiveDefault) spec.def = *effectiveDefault;
         // `absentValue` is what is SHOWN when the key is not stored (a legacy
-        // fallback); Reset still goes to spec.def.
+        // fallback); Reset still goes to spec.def. `shownValue`, when given,
+        // replaces the stored value in the DISPLAY only (the value the engine
+        // will actually use); nothing is written until the user commits.
         auto* control = new NumericControl(
-            spec, pval(l.params, key, absentValue.value_or(spec.def)));
+            spec, shownValue ? *shownValue
+                             : pval(l.params, key, absentValue.value_or(spec.def)));
         connect(control, &NumericControl::valueCommitted, this,
                 [this, &l, key, spec](double v) {
                     l.params[key] = parameterJsonValue(spec, v);
                     rebuildStack();
                 });
         form->addRow(label, control);
+    };
+
+    // Numeric row whose value lives outside l.params (a layer field or a
+    // computed component). The control comes from the descriptor; the caller
+    // supplies the current value and the existing commit callback, which
+    // writes the value and rebuilds exactly as the old sliderRow onChange did.
+    auto addNumericField = [this, form](const QString& label, const char* model,
+                                        const char* key, double value,
+                                        std::function<void(double)> onCommit) {
+        const ParameterSpec* spec = findParameterSpec(model, key);
+        if (!spec) {
+            qWarning("no ParameterSpec for %s.%s", model, key);
+            return;
+        }
+        auto* control = new NumericControl(*spec, value);
+        connect(control, &NumericControl::valueCommitted, this,
+                [onCommit](double v) { onCommit(v); });
+        form->addRow(label, control);
+    };
+    // The common Opacity row (adjustment layers show it in their own branch).
+    auto addOpacity = [this, &l, &addNumericField]() {
+        addNumericField(QStringLiteral("Opacity"), "layer", "opacity", l.opacity,
+                        [this, &l](double v) {
+                            l.opacity = v;
+                            rebuildStack();
+                        });
+    };
+    // Per-channel grain gain: the descriptor key's last letter picks the channel.
+    auto addChannelGain = [this, &l, &addNumericField](const QString& label,
+                                                        const char* key) {
+        const char suffix = key[std::strlen("channelGain.")];
+        const int c = suffix == 'r' ? 0 : suffix == 'g' ? 1 : 2;
+        addNumericField(label, "layer", key, l.chGain[c], [this, &l, c](double v) {
+            l.chGain[c] = v;
+            rebuildStack();
+        });
     };
 
     if (l.type == "filmGrain") {
@@ -1538,87 +1574,60 @@ void MainWindow::rebuildEditor() {
                                : bm == QStringLiteral("zoom")
                                      ? QStringLiteral("Reach (%)")
                                      : QStringLiteral("Radius (px)");
-        // Displayed range/precision must match what BlurLayer actually
-        // consumes (grain/blur_layer.cpp effectiveBlurRadius): Surface and
-        // Kuwahara cap at 16, not 64, and Kuwahara's radius only ever
-        // resolves to an integer quadrant window, so it gets an integer
-        // control rather than a continuous one that silently rounds.
-        bool isKuwahara = bm == QStringLiteral("kuwahara");
-        bool cappedAt16 = isKuwahara || bm == QStringLiteral("surface");
-        double radMin = isKuwahara ? 1.0 : 0.5;
-        double radMax = cappedAt16 ? 16.0 : 64.0;
-        int radDecimals = isKuwahara ? 0 : 1;
-        form->addRow(radLabel,
-                     sliderRow(radMin, radMax, radDecimals,
-                               pval(l.params, "radius", 6), 6, set("radius")));
+        // The radius means (and is bounded) differently per algorithm, so the
+        // descriptor VARIANT is the mode; ranges, precision and the integer
+        // Kuwahara window all come from it. An unknown stored mode (which the
+        // engine rejects anyway) falls back to the gaussian descriptor.
+        std::string mode = bm.toStdString();
+        if (!findParameterSpec("blur", "radius", mode)) mode = "gaussian";
+        // Surface and Kuwahara cap the radius at 16 (Kuwahara also rounds it up
+        // to an integer window). A stored value the engine would not use as-is
+        // - e.g. 40 carried over from Gaussian - is SHOWN as the effective
+        // value; an ordinary in-range value stays exactly as stored.
+        std::optional<double> shownRadius;
+        if (mode == "surface" || mode == "kuwahara") {
+            const double stored = pval(l.params, "radius",
+                                       findParameterSpec("blur", "radius", mode)->def);
+            const float effective = effectiveBlurRadius(blurModeFromString(mode),
+                                                        static_cast<float>(stored));
+            if (effective != static_cast<float>(stored)) shownRadius = effective;
+        }
+        addNumeric(radLabel, "blur", "radius", mode.c_str(), std::nullopt,
+                   std::nullopt, shownRadius);
         if (bm == QStringLiteral("motion"))
-            form->addRow(QStringLiteral("Angle (°)"),
-                         sliderRow(0, 180, 0, pval(l.params, "angle", 0), 0,
-                                   set("angle")));
+            addNumeric(QStringLiteral("Angle (°)"), "blur", "angle", "motion");
         if (bm == QStringLiteral("surface"))
-            form->addRow(QStringLiteral("Edge threshold"),
-                         sliderRow(0.01, 1, 2, pval(l.params, "threshold", 0.15),
-                                   0.15, set("threshold")));
+            addNumeric(QStringLiteral("Edge threshold"), "blur", "threshold", "surface");
         if (bm == QStringLiteral("bokeh"))
-            form->addRow(QStringLiteral("Highlight boost"),
-                         sliderRow(1, 3, 2, pval(l.params, "highlightBoost", 1),
-                                   1, set("highlightBoost")));
+            addNumeric(QStringLiteral("Highlight boost"), "blur", "highlightBoost", "bokeh");
     } else if (l.type == "blackWhite") {
         // Photoshop-style per-hue tonal remapping of everything below this
         // layer. 3 washes a hue to white; -2 crushes it to black.
-        static const struct { const char* key; const char* name; double def; }
-            kBw[] = {{"reds", "Reds", 0.40},       {"yellows", "Yellows", 0.60},
-                     {"greens", "Greens", 0.40},   {"cyans", "Cyans", 0.60},
-                     {"blues", "Blues", 0.20},     {"magentas", "Magentas", 0.80}};
-        for (const auto& row : kBw)
-            form->addRow(QString::fromUtf8(row.name),
-                         sliderRow(-2, 3, 2, pval(l.params, row.key, row.def),
-                                   row.def, set(row.key)));
-        form->addRow(QStringLiteral("Opacity"),
-                     sliderRow(0, 1, 2, l.opacity, 1.0, [this, &l](double v) {
-                         l.opacity = v;
-                         rebuildStack();
-                     }));
+        addNumeric(QStringLiteral("Reds"), "blackWhite", "reds");
+        addNumeric(QStringLiteral("Yellows"), "blackWhite", "yellows");
+        addNumeric(QStringLiteral("Greens"), "blackWhite", "greens");
+        addNumeric(QStringLiteral("Cyans"), "blackWhite", "cyans");
+        addNumeric(QStringLiteral("Blues"), "blackWhite", "blues");
+        addNumeric(QStringLiteral("Magentas"), "blackWhite", "magentas");
+        addOpacity();
         editorLayout_->addWidget(box);
         editorLayout_->addStretch(1);
         return; // no blend/seed/grain-response rows for adjustments
     } else if (l.type == "highPass") {
-        form->addRow(QStringLiteral("Radius (px)"),
-                     sliderRow(0.5, 60, 1, pval(l.params, "radius", 8), 8,
-                               set("radius")));
-        form->addRow(QStringLiteral("Amount"),
-                     sliderRow(0, 4, 2, pval(l.params, "amount", 1), 1,
-                               set("amount")));
+        addNumeric(QStringLiteral("Radius (px)"), "highPass", "radius");
+        addNumeric(QStringLiteral("Amount"), "highPass", "amount");
     } else if (l.type == "invert") {
-        form->addRow(QStringLiteral("Amount"),
-                     sliderRow(0, 1, 2, pval(l.params, "amount", 1), 1,
-                               set("amount")));
-        form->addRow(QStringLiteral("Opacity"),
-                     sliderRow(0, 1, 2, l.opacity, 1.0, [this, &l](double v) {
-                         l.opacity = v;
-                         rebuildStack();
-                     }));
+        addNumeric(QStringLiteral("Amount"), "invert", "amount");
+        addOpacity();
         editorLayout_->addWidget(box);
         editorLayout_->addStretch(1);
         return; // adjustments: no blend/seed/grain-response rows
     } else if (l.type == "hueSat") {
-        form->addRow(QStringLiteral("Hue"),
-                     sliderRow(-180, 180, 0, pval(l.params, "hue", 0), 0,
-                               set("hue")));
-        form->addRow(QStringLiteral("Saturation"),
-                     sliderRow(-1, 1, 2, pval(l.params, "saturation", 0), 0,
-                               set("saturation")));
-        form->addRow(QStringLiteral("Vibrancy"),
-                     sliderRow(-1, 1, 2, pval(l.params, "vibrancy", 0), 0,
-                               set("vibrancy")));
-        form->addRow(QStringLiteral("Lightness"),
-                     sliderRow(-1, 1, 2, pval(l.params, "lightness", 0), 0,
-                               set("lightness")));
-        form->addRow(QStringLiteral("Opacity"),
-                     sliderRow(0, 1, 2, l.opacity, 1.0, [this, &l](double v) {
-                         l.opacity = v;
-                         rebuildStack();
-                     }));
+        addNumeric(QStringLiteral("Hue"), "hueSat", "hue");
+        addNumeric(QStringLiteral("Saturation"), "hueSat", "saturation");
+        addNumeric(QStringLiteral("Vibrancy"), "hueSat", "vibrancy");
+        addNumeric(QStringLiteral("Lightness"), "hueSat", "lightness");
+        addOpacity();
         editorLayout_->addWidget(box);
         editorLayout_->addStretch(1);
         return;
@@ -1662,57 +1671,49 @@ void MainWindow::rebuildEditor() {
         colorRow("shadowColor", 0.0, 0.0, 0.0, QStringLiteral("Shadows"));
         colorRow("midColor", 0.5, 0.5, 0.5, QStringLiteral("Midtones"));
         colorRow("highColor", 1.0, 1.0, 1.0, QStringLiteral("Highlights"));
-        form->addRow(QStringLiteral("Mid position"),
-                     sliderRow(0.05, 0.95, 2, pval(l.params, "midPos", 0.5),
-                               0.5, set("midPos")));
-        form->addRow(QStringLiteral("Opacity"),
-                     sliderRow(0, 1, 2, l.opacity, 1.0, [this, &l](double v) {
-                         l.opacity = v;
-                         rebuildStack();
-                     }));
+        addNumeric(QStringLiteral("Mid position"), "gradientMap", "midPos");
+        addOpacity();
         editorLayout_->addWidget(box);
         editorLayout_->addStretch(1);
         return;
     } else if (l.type == "halation") {
-        form->addRow(QStringLiteral("Threshold"),
-                     sliderRow(0, 0.99, 2, pval(l.params, "threshold", 0.65), 0.65,
-                               set("threshold")));
-        form->addRow(QStringLiteral("Radius (µm)"),
-                     sliderRow(20, 2000, 0, pval(l.params, "radius", 600), 600,
-                               set("radius")));
-        form->addRow(QStringLiteral("Strength"),
-                     sliderRow(0, 2, 2, pval(l.params, "strength", 0.6), 0.6,
-                               set("strength")));
-        // tint stored as [r,g,b]; expose as three sliders
-        auto tint = [&l](int i, double def) {
+        addNumeric(QStringLiteral("Threshold"), "halation", "threshold");
+        addNumeric(QStringLiteral("Radius (µm)"), "halation", "radius");
+        addNumeric(QStringLiteral("Strength"), "halation", "strength");
+        // tint stored as [r,g,b]; expose as three controls. A missing component
+        // falls back to its descriptor default.
+        static const char* const kTintKeys[3] = {"tint.r", "tint.g", "tint.b"};
+        auto tintDefault = [](int i) {
+            const ParameterSpec* s = findParameterSpec("halation", kTintKeys[i]);
+            return s ? s->def : 0.0;
+        };
+        auto tint = [&l, tintDefault](int i) {
             if (l.params.contains("tint") && l.params["tint"].is_array() &&
                 l.params["tint"].size() == 3 && l.params["tint"][i].is_number())
                 return l.params["tint"][i].get<double>();
-            return def;
+            return tintDefault(i);
         };
         auto setTint = [this, &l, tint](int i) {
             return [this, &l, tint, i](double v) {
-                json t = json::array(
-                    {tint(0, 1.0), tint(1, 0.30), tint(2, 0.12)});
+                json t = json::array({tint(0), tint(1), tint(2)});
                 t[i] = v;
                 l.params["tint"] = t;
                 rebuildStack();
             };
         };
-        form->addRow(QStringLiteral("Tint red"),
-                     sliderRow(0, 1, 2, tint(0, 1.0), 1.0, setTint(0)));
-        form->addRow(QStringLiteral("Tint green"),
-                     sliderRow(0, 1, 2, tint(1, 0.30), 0.30, setTint(1)));
-        form->addRow(QStringLiteral("Tint blue"),
-                     sliderRow(0, 1, 2, tint(2, 0.12), 0.12, setTint(2)));
+        auto addTint = [&tint, &setTint, &addNumericField](const QString& label,
+                                                          const char* key) {
+            const char suffix = key[std::strlen("tint.")];
+            const int i = suffix == 'r' ? 0 : suffix == 'g' ? 1 : 2;
+            addNumericField(label, "halation", key, tint(i), setTint(i));
+        };
+        addTint(QStringLiteral("Tint red"), "tint.r");
+        addTint(QStringLiteral("Tint green"), "tint.g");
+        addTint(QStringLiteral("Tint blue"), "tint.b");
     }
 
     // common controls
-    form->addRow(QStringLiteral("Opacity"),
-                 sliderRow(0, 1, 2, l.opacity, 1.0, [this, &l](double v) {
-                     l.opacity = v;
-                     rebuildStack();
-                 }));
+    addOpacity();
     auto* blendCombo = new QComboBox;
     for (const char* b : kBlendNames) blendCombo->addItem(QString::fromUtf8(b));
     blendCombo->setCurrentText(QString::fromStdString(l.blendMode));
@@ -1777,23 +1778,19 @@ void MainWindow::rebuildEditor() {
         l.type == "pointillist" || l.type == "inkStipple" ||
         l.type == "voronoiStipple";
     if (!replacementStyle) {
-    form->addRow(QStringLiteral("Shadow grain"),
-                 sliderRow(0, 2, 2, l.shadows, 1.0, [this, &l](double v) {
-                     l.shadows = v;
-                     rebuildStack();
-                 }));
-    form->addRow(QStringLiteral("Highlight grain"),
-                 sliderRow(0, 2, 2, l.highlights, 1.0, [this, &l](double v) {
-                     l.highlights = v;
-                     rebuildStack();
-                 }));
-    static const char* chName[3] = {"Red grain", "Green grain", "Blue grain"};
-    for (int c = 0; c < 3; ++c)
-        form->addRow(QString::fromUtf8(chName[c]),
-                     sliderRow(0, 2, 2, l.chGain[c], 1.0, [this, &l, c](double v) {
-                         l.chGain[c] = v;
-                         rebuildStack();
-                     }));
+    addNumericField(QStringLiteral("Shadow grain"), "layer", "shadows", l.shadows,
+                    [this, &l](double v) {
+                        l.shadows = v;
+                        rebuildStack();
+                    });
+    addNumericField(QStringLiteral("Highlight grain"), "layer", "highlights", l.highlights,
+                    [this, &l](double v) {
+                        l.highlights = v;
+                        rebuildStack();
+                    });
+    addChannelGain(QStringLiteral("Red grain"), "channelGain.r");
+    addChannelGain(QStringLiteral("Green grain"), "channelGain.g");
+    addChannelGain(QStringLiteral("Blue grain"), "channelGain.b");
     }
 
     auto* seedHost = new QWidget;
@@ -1824,17 +1821,32 @@ void MainWindow::rebuildBaseEditor() {
         delete it;
     }
 
-    // Helpers reading/writing nested keys of baseJson_.
-    auto get = [this](std::initializer_list<const char*> path, double def) {
+    // Helpers reading/writing nested keys of baseJson_ by dotted path
+    // ("clarity.amount" is baseJson_["clarity"]["amount"]); the descriptor key
+    // IS that path.
+    auto splitPath = [](const std::string& dotted) {
+        std::vector<std::string> keys;
+        size_t start = 0;
+        for (;;) {
+            size_t dot = dotted.find('.', start);
+            keys.push_back(dotted.substr(start, dot == std::string::npos
+                                                    ? std::string::npos
+                                                    : dot - start));
+            if (dot == std::string::npos) break;
+            start = dot + 1;
+        }
+        return keys;
+    };
+    auto get = [this, splitPath](const std::string& dotted, double def) {
         const json* j = &baseJson_;
-        for (const char* k : path) {
+        for (const std::string& k : splitPath(dotted)) {
             if (!j->is_object() || !j->contains(k)) return def;
             j = &(*j)[k];
         }
         return j->is_number() ? j->get<double>() : def;
     };
-    auto setp = [this](std::initializer_list<const char*> path) {
-        std::vector<std::string> keys(path.begin(), path.end());
+    auto setp = [this, splitPath](const std::string& dotted) {
+        std::vector<std::string> keys = splitPath(dotted);
         return [this, keys](double v) {
             json* j = &baseJson_;
             for (size_t i = 0; i + 1 < keys.size(); ++i)
@@ -1842,6 +1854,21 @@ void MainWindow::rebuildBaseEditor() {
             (*j)[keys.back()] = v;
             rebuildStack();
         };
+    };
+    // Descriptor-driven base row: shows the stored value (the descriptor
+    // default when absent, never pre-rounded) and writes on commit only.
+    auto addBase = [this, &get, &setp](QFormLayout* f, const QString& label,
+                                       const char* key) {
+        const ParameterSpec* spec = findParameterSpec("base", key);
+        if (!spec) {
+            qWarning("no ParameterSpec for base.%s", key);
+            return;
+        }
+        auto* control = new NumericControl(*spec, get(key, spec->def));
+        auto commit = setp(key);
+        connect(control, &NumericControl::valueCommitted, this,
+                [commit](double v) { commit(v); });
+        f->addRow(label, control);
     };
 
     if (doc_ &&
@@ -1871,21 +1898,12 @@ void MainWindow::rebuildBaseEditor() {
     }
     auto* tone = new QGroupBox(QStringLiteral("TONE"));
     auto* tf = new QFormLayout(tone);
-    tf->addRow(QStringLiteral("Gamma"),
-               sliderRow(0.2, 3, 2, get({"gamma"}, 1.0), 1.0, setp({"gamma"})));
-    tf->addRow(QStringLiteral("Brightness"),
-               sliderRow(-1, 1, 2, get({"brightness"}, 0.0), 0.0, setp({"brightness"})));
-    tf->addRow(QStringLiteral("Contrast"),
-               sliderRow(-1, 1, 2, get({"contrast"}, 0.0), 0.0, setp({"contrast"})));
-    tf->addRow(QStringLiteral("Highlights"),
-               sliderRow(-1, 1, 2, get({"highlights"}, 0.0), 0.0,
-                         setp({"highlights"})));
-    tf->addRow(QStringLiteral("Shadows"),
-               sliderRow(-1, 1, 2, get({"shadows"}, 0.0), 0.0,
-                         setp({"shadows"})));
-    tf->addRow(QStringLiteral("Clarity"),
-               sliderRow(-1, 1, 2, get({"clarity", "amount"}, 0.0), 0.0,
-                         setp({"clarity", "amount"})));
+    addBase(tf, QStringLiteral("Gamma"), "gamma");
+    addBase(tf, QStringLiteral("Brightness"), "brightness");
+    addBase(tf, QStringLiteral("Contrast"), "contrast");
+    addBase(tf, QStringLiteral("Highlights"), "highlights");
+    addBase(tf, QStringLiteral("Shadows"), "shadows");
+    addBase(tf, QStringLiteral("Clarity"), "clarity.amount");
     baseLayout_->addWidget(tone);
 
     // Histogram-backed Levels editor (RGB + per-channel tabs).
@@ -1982,16 +2000,10 @@ void MainWindow::rebuildBaseEditor() {
 
     auto* colorBox = new QGroupBox(QStringLiteral("COLOR"));
     auto* of = new QFormLayout(colorBox);
-    of->addRow(QStringLiteral("Temperature"),
-               sliderRow(-1, 1, 2, get({"whiteBalance", "temp"}, 0.0), 0.0,
-                         setp({"whiteBalance", "temp"})));
-    of->addRow(QStringLiteral("Tint"),
-               sliderRow(-1, 1, 2, get({"whiteBalance", "tint"}, 0.0), 0.0,
-                         setp({"whiteBalance", "tint"})));
-    of->addRow(QStringLiteral("Saturation"),
-               sliderRow(-1, 1, 2, get({"saturation"}, 0.0), 0.0, setp({"saturation"})));
-    of->addRow(QStringLiteral("Vibrancy"),
-               sliderRow(-1, 1, 2, get({"vibrancy"}, 0.0), 0.0, setp({"vibrancy"})));
+    addBase(of, QStringLiteral("Temperature"), "whiteBalance.temp");
+    addBase(of, QStringLiteral("Tint"), "whiteBalance.tint");
+    addBase(of, QStringLiteral("Saturation"), "saturation");
+    addBase(of, QStringLiteral("Vibrancy"), "vibrancy");
     baseLayout_->addWidget(colorBox);
 
 
