@@ -14,6 +14,7 @@
 
 #include "core/base_adjust.h"
 #include "core/blend.h"
+#include "core/blendif_order.h"
 #include "core/color.h"
 #include "core/curve.h"
 #include "core/levels_edit.h"
@@ -869,6 +870,45 @@ void testLevelsEdit() {
     CHECK(rev.outBlack == 0.9 && rev.outWhite == 0.1);
     // Gamma edits stay in the editor range.
     CHECK(editLevel(w, LevelsField::Gamma, 99.0).gamma == kLevelsGammaEditMax);
+}
+
+void testBlendIfOrdering() {
+    // The old forward-only repair left [.1,.2,0,0] after dragging handle 3
+    // to 0 (index 1 still above index 2); pushing must go both ways.
+    const BlendIfRamp start = {0.1f, 0.2f, 0.3f, 0.4f};
+    BlendIfRamp a = moveBlendIfHandle(start, 3, 0.0f);
+    CHECK(a[0] == 0.0f && a[1] == 0.0f && a[2] == 0.0f && a[3] == 0.0f);
+    BlendIfRamp b = moveBlendIfHandle(start, 0, 1.0f);
+    CHECK(b[0] == 1.0f && b[1] == 1.0f && b[2] == 1.0f && b[3] == 1.0f);
+    // Middle handles push only the neighbours they cross.
+    BlendIfRamp c = moveBlendIfHandle(start, 2, 0.0f);
+    CHECK(c[0] == 0.0f && c[1] == 0.0f && c[2] == 0.0f && c[3] == 0.4f);
+    BlendIfRamp d = moveBlendIfHandle(start, 1, 0.35f);
+    CHECK(d[0] == 0.1f && d[1] == 0.35f && d[2] == 0.35f && d[3] == 0.4f);
+    // A drag that crosses nothing changes only the dragged handle.
+    BlendIfRamp e = moveBlendIfHandle(start, 1, 0.25f);
+    CHECK(e[0] == 0.1f && e[1] == 0.25f && e[2] == 0.3f && e[3] == 0.4f);
+    // Every handle, every target on a grid, from several starting ramps:
+    // 0 <= v0 <= v1 <= v2 <= v3 <= 1 always holds, and the dragged handle
+    // lands exactly on the (clamped) target.
+    const BlendIfRamp starts[] = {{0.0f, 0.0f, 1.0f, 1.0f}, start,
+                                  {0.5f, 0.5f, 0.5f, 0.5f}, {0.0f, 1.0f, 1.0f, 1.0f}};
+    for (const BlendIfRamp& s0 : starts)
+        for (int h = 0; h < 4; ++h)
+            for (int g = -2; g <= 12; ++g) {
+                float t = static_cast<float>(g) / 10.0f;
+                BlendIfRamp r = moveBlendIfHandle(s0, h, t);
+                CHECK(r[0] >= 0.0f && r[0] <= r[1] && r[1] <= r[2] &&
+                      r[2] <= r[3] && r[3] <= 1.0f);
+                CHECK(r[static_cast<size_t>(h)] == std::clamp(t, 0.0f, 1.0f));
+            }
+    // No-edit / invalid inputs.
+    BlendIfRamp same = moveBlendIfHandle(start, 4, 0.5f);
+    CHECK(same == start);
+    CHECK(moveBlendIfHandle(start, 1, std::nanf("")) == start);
+    CHECK(sanitizeBlendIf(start) == start); // ordered import is unchanged
+    BlendIfRamp bad = sanitizeBlendIf({0.9f, std::nanf(""), 0.3f, 7.0f});
+    CHECK(bad[0] == 0.9f && bad[1] == 0.9f && bad[2] == 0.9f && bad[3] == 1.0f);
 }
 
 void testSeedExact() {
@@ -2003,6 +2043,7 @@ int main() {
     testBlurLayer();
     testBlurPrecision();
     testLevelsEdit();
+    testBlendIfOrdering();
     testSeedExact();
     testParameterSpecTable();
     testNumericEdit();
