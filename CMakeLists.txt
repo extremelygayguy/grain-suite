@@ -46,6 +46,7 @@ add_library(graincore STATIC
   src/core/parameter_spec.cpp
   src/core/numeric_edit.cpp
   src/core/numeric_control.cpp
+  src/core/source_document.cpp
   src/core/pipeline.cpp
   src/io/tiff_io.cpp
   src/io/png_io.cpp

@@ -2,6 +2,7 @@
 // with different tile sizes must produce bit-identical output, which proves
 // the out-of-core pipeline is seam-free by construction.
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -26,6 +27,7 @@
 #include "core/pipeline.h"
 #include "core/rng.h"
 #include "core/seed_util.h"
+#include "core/source_document.h"
 #include "core/stack.h"
 #include "grain/adjust_layers.h"
 #include "grain/blur_layer.h"
@@ -1591,8 +1593,213 @@ void testCommitOnlyRebuild() {
     // Model reconstruction is not triggered by anything but the paths above:
     // GUI code constructs a stack from JSON in exactly these four places.
     CHECK(count(src, "loadStackFromJson(") == 4);
-    // Histograms are computed on image open only, never per edit.
-    CHECK(count(src, "computeHistograms();") == 1);
+    // Histograms are computed when the SOURCE changes - image open and RAW
+    // redevelopment - never per edit.
+    CHECK(count(src, "computeHistograms();") == 2);
+    {
+        size_t o = src.find("bool MainWindow::openImagePath"), r = src.find("bool MainWindow::redevelopRaw");
+        size_t a = src.find("void MainWindow::addRecentFile");
+        CHECK(o != std::string::npos && r != std::string::npos && a != std::string::npos && o < r && r < a);
+        CHECK(count(src.substr(o, r - o), "computeHistograms();") == 1);
+        CHECK(count(src.substr(r, a - r), "computeHistograms();") == 1);
+    }
+}
+
+// A stand-in for the RAW reader: like the real RawReader it consults the
+// global RawDevelopOptions when it is constructed, so changing the option
+// really changes the decoded pixels. Every pixel of one decode carries the
+// same mode "block" (value / 40 == mode + 1), which makes a torn or mixed
+// snapshot detectable.
+class MockRawReader final : public ImageReader {
+public:
+    explicit MockRawReader(int w = 8, int h = 6, bool throwMidRead = false)
+        : mode_(rawDevelopOptions().highlightMode), throwMidRead_(throwMidRead) {
+        info_.width = w;
+        info_.height = h;
+        info_.channels = 3;
+        info_.bitDepth = 16;
+    }
+    const ImageInfo& info() const override { return info_; }
+    void readRows(int count, float* dst) override {
+        if (throwMidRead_) throw std::runtime_error("read failed part-way");
+        for (int r = 0; r < count; ++r, ++row_)
+            for (int x = 0; x < info_.width; ++x)
+                for (int c = 0; c < 3; ++c)
+                    *dst++ = static_cast<float>((mode_ + 1) * 40 + (x + row_ + c) % 16) / 255.0f;
+    }
+private:
+    ImageInfo info_;
+    int mode_;
+    bool throwMidRead_;
+    int row_ = 0;
+};
+
+void testRawRedevelop() {
+    const RawDevelopOptions savedOptions = rawDevelopOptions();
+    const ReaderFactory mock = [](const std::string&) {
+        return std::unique_ptr<ImageReader>(new MockRawReader());
+    };
+    const ReaderFactory failing = [](const std::string&) -> std::unique_ptr<ImageReader> {
+        throw std::runtime_error("cannot decode this file");
+    };
+    const ReaderFactory failsMidRead = [](const std::string&) {
+        return std::unique_ptr<ImageReader>(new MockRawReader(8, 6, true));
+    };
+    const ReaderFactory otherGeometry = [](const std::string&) {
+        return std::unique_ptr<ImageReader>(new MockRawReader(9, 6));
+    };
+    const ReaderFactory tooBig = [](const std::string&) {
+        return std::unique_ptr<ImageReader>(new MockRawReader(20000, 10000));
+    };
+    auto block = [](uint16_t px) { return (px / 257) / 40; }; // == mode + 1
+
+    // The Grain Studio session state that must ride out a redevelopment.
+    const std::string stackJson = kPresetJson;
+    const size_t layerCount = loadStackFromJson(stackJson).layers.size();
+
+    SourceDocument doc;
+    const SourceDocument* const identity = &doc;
+    std::string err;
+    CHECK(!doc.loaded() && !doc.snapshot() && doc.revision() == 0);
+    CHECK(!doc.redevelop(&err, mock) && !err.empty()); // nothing loaded: nothing to redevelop
+
+    setRawDevelopOptions({2});
+    CHECK(doc.load("/photos/shot.dng", &err, mock));
+    const auto before = doc.snapshot();
+    CHECK(before && doc.revision() == 1 && doc.path() == "/photos/shot.dng");
+    CHECK(block(before->pixels.front()) == 3 && block(before->pixels.back()) == 3);
+
+    // --- changing the RAW option and redeveloping changes the decoded source
+    setRawDevelopOptions({0});
+    CHECK(doc.redevelop(&err, mock));
+    const auto after = doc.snapshot();
+    CHECK(after && after != before && after->pixels != before->pixels);
+    CHECK(block(after->pixels.front()) == 1 && block(after->pixels.back()) == 1);
+    // ...while the document keeps its identity and geometry
+    CHECK(&doc == identity && doc.path() == "/photos/shot.dng" && doc.revision() == 2);
+    CHECK(after->info.width == before->info.width && after->info.height == before->info.height &&
+          after->info.channels == before->info.channels);
+    // A reader holding the OLD snapshot still sees it intact (never mutated).
+    CHECK(block(before->pixels.front()) == 3 && block(before->pixels.back()) == 3);
+    // Session state is not something redevelopment can touch.
+    CHECK(stackJson == kPresetJson && loadStackFromJson(stackJson).layers.size() == layerCount);
+
+    // --- every failure leaves the old decode, path and revision exactly as they were
+    for (const ReaderFactory* bad : {&failing, &failsMidRead, &otherGeometry, &tooBig}) {
+        setRawDevelopOptions({3});
+        err.clear();
+        CHECK(!doc.redevelop(&err, *bad));
+        CHECK(!err.empty());
+        CHECK(doc.snapshot() == after);        // the very same snapshot object
+        CHECK(doc.revision() == 2 && doc.path() == "/photos/shot.dng");
+        CHECK(block(doc.snapshot()->pixels.front()) == 1);
+    }
+    // A failed load of a DIFFERENT file also leaves the loaded document alone.
+    CHECK(!doc.load("/photos/other.dng", &err, failing));
+    CHECK(doc.snapshot() == after && doc.path() == "/photos/shot.dng" && doc.revision() == 2);
+    // A geometry change is reported as such, not swallowed.
+    err.clear();
+    CHECK(!doc.redevelop(&err, otherGeometry) && err.find("geometry") != std::string::npos);
+    // The 150MP preview cap trips before anything is allocated.
+    CHECK(!doc.load("/photos/huge.dng", &err, tooBig) && err.find("150MP") != std::string::npos);
+
+    // --- redevelopment is repeatable and reversible (switching back restores the look)
+    setRawDevelopOptions({2});
+    CHECK(doc.redevelop(&err, mock));
+    CHECK(doc.snapshot()->pixels == before->pixels && doc.revision() == 3);
+
+    // --- render threads read snapshots while redevelopment swaps them: every
+    // snapshot is internally consistent (one mode), never a mix
+    {
+        std::atomic<bool> stop{false};
+        std::atomic<int> torn{0}, reads{0};
+        std::vector<std::thread> readers;
+        for (int i = 0; i < 4; ++i)
+            readers.emplace_back([&] {
+                while (!stop.load()) {
+                    auto s = doc.snapshot();
+                    if (!s) continue;
+                    const int b0 = block(s->pixels.front());
+                    for (uint16_t px : s->pixels)
+                        if (block(px) != b0) ++torn;
+                    if (b0 != 1 && b0 != 3 && b0 != 4) ++torn;
+                    ++reads;
+                }
+            });
+        for (int i = 0; i < 60; ++i) {
+            setRawDevelopOptions({i % 3 == 0 ? 0 : i % 3 == 1 ? 2 : 3});
+            CHECK(doc.redevelop(&err, mock));
+        }
+        stop.store(true);
+        for (auto& th : readers) th.join();
+        CHECK(torn.load() == 0 && reads.load() > 0);
+    }
+    setRawDevelopOptions(savedOptions);
+
+    // --- only RAW documents are redevelopable; every other image never is
+    for (const char* raw : {"/a/IMG_1.dng", "x.CR2", "x.Nef", "/p/q.arw", "x.RAF"})
+        CHECK(isRedevelopablePath(raw));
+    for (const char* other : {"x.tif", "x.tiff", "x.png", "x.jpg", "x.jpeg", "noext",
+                              "/dir.with.dots/photo", "x.dng.tif", ""})
+        CHECK(!isRedevelopablePath(other));
+
+    // --- source assertions: the redevelop path is NOT the new-document path
+    const std::string src = readSourceFile("src/gui/main_window.cpp");
+    auto between = [&](const std::string& s, const char* from, const char* to) {
+        size_t a = s.find(from), b = s.find(to, a == std::string::npos ? 0 : a + 1);
+        return (a == std::string::npos || b == std::string::npos) ? std::string() : s.substr(a, b - a);
+    };
+    const std::string body = between(src, "bool MainWindow::redevelopRaw", "void MainWindow::addRecentFile");
+    CHECK(!body.empty());
+    for (const char* needed : {"isRedevelopablePath(", "doc_->redevelop(", "setRawDevelopOptions(previous)",
+                               "discardLock(", "computeHistograms()", "++stackRev_",
+                               "renderGen_.fetch_add", "previewCache_.clear()", "lastReqView_",
+                               "schedulePreview()"}) {
+        CHECK(body.find(needed) != std::string::npos);
+        if (body.find(needed) == std::string::npos) std::printf("  redevelopRaw is missing %s\n", needed);
+    }
+    // It never runs the full new-document reset, and never touches the layer
+    // stack, edit state, file association, view, or any panel.
+    for (const char* forbidden : {"openImagePath(", "make_shared<ImageDocument>", "doc_ =", "doc_.reset",
+                                  "layers_", "baseJson_", "rebuildStack", "loadStackFromJson", "stackJson",
+                                  "setImageSize", "addRecentFile", "rebuildBaseEditor", "rebuildEditor",
+                                  "refreshLayerList", "selectedLayer_", "flow_", "statusInfo_", "viewport_"}) {
+        CHECK(body.find(forbidden) == std::string::npos);
+        if (body.find(forbidden) != std::string::npos) std::printf("  redevelopRaw must not use %s\n", forbidden);
+    }
+    // Failure restores the previous option BEFORE the choice is persisted, and
+    // the failure branch has its own return (no fallback to another mode).
+    {
+        const size_t restore = body.find("setRawDevelopOptions(previous)");
+        const size_t persist = body.find("QSettings().setValue(QStringLiteral(\"rawHighlight\")");
+        const size_t warn = body.find("QMessageBox::warning");
+        CHECK(restore != std::string::npos && persist != std::string::npos && warn != std::string::npos);
+        CHECK(restore < persist && warn < persist);
+        CHECK(body.find("return false;", restore) < persist);
+    }
+    // The RAW combo goes through redevelopRaw, never a reopen, and persists nothing itself.
+    const std::string combo = between(src, "QPointer<QComboBox> rawCombo", "rrf->addRow(QStringLiteral(\"Highlights\")");
+    CHECK(!combo.empty());
+    CHECK(combo.find("redevelopRaw(") != std::string::npos);
+    CHECK(combo.find("openImagePath(") == std::string::npos);
+    CHECK(combo.find("rawHighlight") == std::string::npos);
+    // The RAW section is only built for RAW documents.
+    {
+        const size_t box = src.find("auto* rawBox = new QGroupBox");
+        CHECK(box != std::string::npos && box > 200);
+        CHECK(src.substr(box - 200, 200).find("isRawExtension(") != std::string::npos);
+    }
+    // A normal open is unchanged: it still applies the saved option and builds a fresh document.
+    const std::string open = between(src, "bool MainWindow::openImagePath", "bool MainWindow::redevelopRaw");
+    CHECK(open.find("setRawDevelopOptions(ro)") != std::string::npos);
+    CHECK(open.find("make_shared<ImageDocument>") != std::string::npos);
+    CHECK(open.find("viewport_->setImageSize") != std::string::npos);
+    // ImageDocument::redevelop delegates to the in-place snapshot swap, not load().
+    const std::string docSrc = readSourceFile("src/gui/image_document.cpp");
+    const std::string docRedevelop = between(docSrc, "bool ImageDocument::redevelop", "ImageInfo ImageDocument::info");
+    CHECK(docRedevelop.find("src_.redevelop(") != std::string::npos && docRedevelop.find("load(") == std::string::npos);
+    // Task 50 is untouched: redevelopment triggers no stack rebuild and adds no live connection.
+    CHECK(src.find("valueLive") == std::string::npos);
 }
 
 void testBwMixer() {
@@ -2145,6 +2352,7 @@ int main() {
     testNumericController();
     testNumericControlMigration();
     testCommitOnlyRebuild();
+    testRawRedevelop();
     testSaltPepper();
     testBlendIf();
     testChainedRouting();

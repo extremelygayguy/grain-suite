@@ -46,12 +46,14 @@
 #include <QRandomGenerator>
 #include <QSlider>
 #include <QScrollArea>
+#include <QPointer>
 #include <QSettings>
 #include <QSpinBox>
 #include <QStandardPaths>
 #include <QSplitter>
 #include <QStatusBar>
 #include <QTabWidget>
+#include <QSignalBlocker>
 #include <QTimer>
 #include <QToolBar>
 #include <QToolButton>
@@ -521,6 +523,50 @@ bool MainWindow::openImagePath(const QString& path) {
     return true;
 }
 
+bool MainWindow::redevelopRaw(int highlightMode) {
+    // Only a loaded RAW document has development options to change; any
+    // other image never reaches this path.
+    if (!doc_ || !doc_->isLoaded() ||
+        !isRedevelopablePath(doc_->path().toStdString()))
+        return false;
+    const RawDevelopOptions previous = rawDevelopOptions();
+    if (previous.highlightMode == highlightMode) return true;
+    RawDevelopOptions next = previous;
+    next.highlightMode = highlightMode;
+
+    // Re-decode the SAME document in place. The option is applied only for
+    // the decode; if it fails the document still holds the previous
+    // development, so the option that produced it is put back - there is no
+    // fallback to a different mode and nothing is half-replaced.
+    setRawDevelopOptions(next);
+    QString err;
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    const bool ok = doc_->redevelop(&err);
+    QApplication::restoreOverrideCursor();
+    if (!ok) {
+        setRawDevelopOptions(previous);
+        QMessageBox::warning(this, QStringLiteral("RAW Development"), err);
+        return false;
+    }
+    // Persist the choice only now that it took effect.
+    QSettings().setValue(QStringLiteral("rawHighlight"), highlightMode);
+
+    // Only what depends on the decoded pixels is refreshed: a render lock was
+    // baked from the old pixels, the histograms describe them, and any preview
+    // still on screen or in flight was rendered from them. The layer stack,
+    // edit state, file association and the current view are untouched.
+    discardLock(QStringLiteral("Render lock discarded — RAW development changed"));
+    computeHistograms();
+    if (levelsW_) levelsW_->setHistograms(histograms_);
+    if (curveW_) curveW_->setHistograms(histograms_);
+    ++stackRev_;             // cached/in-flight previews are now stale
+    renderGen_.fetch_add(1); // ...and an in-flight render must not display
+    previewCache_.clear();
+    lastReqView_ = Viewport::View{}; // force a fresh render at the same view
+    schedulePreview();
+    return true;
+}
+
 void MainWindow::addRecentFile(const QString& path) {
     // The auto-generated target chart lives in app data; keep it out.
     if (path.startsWith(QStandardPaths::writableLocation(
@@ -602,8 +648,10 @@ void MainWindow::maybeOpenDefaultImage() {
 void MainWindow::computeHistograms() {
     for (auto& h : histograms_) h.assign(128, 0.0f);
     if (!doc_ || !doc_->isLoaded()) return;
-    const ImageInfo& info = doc_->info();
-    const auto& px = doc_->pixels();
+    const auto snap = doc_->snapshot();
+    if (!snap) return;
+    const ImageInfo& info = snap->info;
+    const auto& px = snap->pixels;
     const int ch = info.channels;
     const int64_t total = info.width * info.height;
     const int64_t step = std::max<int64_t>(1, total / 500000); // ~500k samples
@@ -1876,12 +1924,18 @@ void MainWindow::rebuildBaseEditor() {
             "Recover clipped highlights during RAW development. Blend "
             "reconstructs them from the unclipped channels; Rebuild is more "
             "aggressive. Changing this re-develops the file."));
-        connect(hl, &QComboBox::currentIndexChanged, this, [this](int i) {
-            int m = i == 0 ? 0 : i == 1 ? 2 : 3;
-            QSettings().setValue(QStringLiteral("rawHighlight"), m);
-            QString rp = doc_ ? doc_->path() : QString();
-            if (!rp.isEmpty())
-                QTimer::singleShot(0, this, [this, rp] { openImagePath(rp); });
+        QPointer<QComboBox> rawCombo(hl);
+        connect(hl, &QComboBox::currentIndexChanged, this, [this, rawCombo](int i) {
+            const int m = i == 0 ? 0 : i == 1 ? 2 : 3;
+            // Deferred: a long decode or a modal error box must not run
+            // inside the combo's own signal.
+            QTimer::singleShot(0, this, [this, rawCombo, m] {
+                if (redevelopRaw(m) || !rawCombo) return;
+                // Failed: show the mode the document really has.
+                const int had = rawDevelopOptions().highlightMode;
+                QSignalBlocker block(rawCombo);
+                rawCombo->setCurrentIndex(had == 0 ? 0 : had == 2 ? 1 : 2);
+            });
         });
         rrf->addRow(QStringLiteral("Highlights"), hl);
         baseLayout_->addWidget(rawBox);
