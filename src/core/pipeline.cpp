@@ -37,7 +37,8 @@ inline float blendIfRamp(const float* r4, float v) {
 }
 
 // One adjustment layer applied to tile [x0, x0+tw) of a band: a per-pixel
-// transform of the running composite (colour images only), opacity-mixed.
+// transform of the running composite, opacity-mixed. Colour adjustments
+// require RGB; explicitly mono-capable adjustments use their scalar path.
 // Shared by the legacy per-band path (processBand) and the plan executor so
 // the arithmetic exists once.
 void applyAdjustmentToTile(const GrainLayer& layer, float* band, int64_t width,
@@ -48,6 +49,17 @@ void applyAdjustmentToTile(const GrainLayer& layer, float* band, int64_t width,
                      (static_cast<int64_t>(yy) * width + x0) * channels;
         for (int xx = 0; xx < tw; ++xx) {
             float* px = row + static_cast<int64_t>(xx) * channels;
+            if (channels == 1) {
+                float adj = px[0];
+                layer.adjustment->applyMonochrome(adj);
+                float wAll = layer.opacity;
+                if (gated) {
+                    wAll *= blendIfRamp(layer.blendIfUnder, px[0]) *
+                            blendIfRamp(layer.blendIfThis, adj);
+                }
+                px[0] = std::clamp(px[0] + (adj - px[0]) * wAll, 0.0f, 1.0f);
+                continue;
+            }
             float adj[3] = {px[0], px[1], px[2]};
             layer.adjustment->apply(adj);
             float wAll = layer.opacity;
@@ -169,9 +181,9 @@ void processBand(float* band, int64_t width, int bandH, int channels,
             for (const GrainLayer& layer : stack.layers) {
                 if (!layer.enabled || layer.opacity <= 0.0f) continue;
                 if (layer.adjustment) {
-                    // Adjustment layer: per-pixel transform of the running
-                    // composite (color images only), opacity-mixed.
-                    if (channels < 3) continue;
+                    if (channels == 1 &&
+                        !layer.adjustment->supportsMonochrome())
+                        continue;
                     applyAdjustmentToTile(layer, band, width, bandH, x0, tw,
                                           channels);
                     continue;
@@ -906,7 +918,8 @@ void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
                 const GrainLayer& layer = stack.layers[st.layerIndex];
                 if (st.kind == PlanStageKind::Inert) continue;
                 if (st.kind == PlanStageKind::Adjustment) {
-                    if (C < 3) continue; // colour adjustments skip gray images
+                    if (C == 1 && !layer.adjustment->supportsMonochrome())
+                        continue; // explicit unsupported capability
                     runTiles([&](int64_t x0, int tw, std::vector<float>&, std::vector<float>&) {
                         applyAdjustmentToTile(layer, band.data(), W, bh, x0, tw, C);
                     });

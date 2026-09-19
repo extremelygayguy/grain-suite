@@ -25,6 +25,10 @@ public:
         for (int c = 0; c < 3; ++c)
             px[c] = px[c] + ((1.0f - px[c]) - px[c]) * a_;
     }
+    bool supportsMonochrome() const override { return true; }
+    void applyMonochrome(float& gray) const override {
+        gray = gray + ((1.0f - gray) - gray) * a_;
+    }
 
 private:
     float a_;

@@ -2096,6 +2096,49 @@ void testTask26GrainPlateUsesRenderPlan() {
     CHECK(body.find("processBand(") == std::string::npos);
 }
 
+void testTask27MonochromeInvert() {
+    const float inputs[] = {0.0f, 0.25f, 1.0f};
+    const float inverted[] = {1.0f, 0.75f, 0.0f};
+    InvertAdjust full(1.0f);
+    CHECK(full.supportsMonochrome());
+    for (int i = 0; i < 3; ++i) {
+        float v = inputs[i];
+        full.applyMonochrome(v);
+        CHECK(v == inverted[i]);
+    }
+    InvertAdjust none(0.0f);
+    InvertAdjust half(0.5f);
+    for (float input : inputs) {
+        float a = input, b = input;
+        none.applyMonochrome(a);
+        half.applyMonochrome(b);
+        CHECK(a == input);
+        CHECK(b == 0.5f);
+    }
+
+    // The pipeline applies normal layer opacity and Blend If semantics on
+    // the scalar path without ever reading nonexistent colour channels.
+    GrainStack stack = loadStackFromJson(R"({"grainLayers":[
+        {"type":"invert","parameters":{"amount":1},"opacity":0.5}]})");
+    std::vector<float> pixels = {0.0f, 0.25f, 1.0f};
+    RenderRegion region{0, 0, 3, 1, 3, 1};
+    applyGrainToRegion(pixels.data(), region, 1, stack, 64, 1);
+    CHECK(pixels == std::vector<float>({0.5f, 0.5f, 0.5f}));
+
+    GrainStack colorOnly = loadStackFromJson(R"({"grainLayers":[
+        {"type":"hueSat","parameters":{"hue":45}}]})");
+    CHECK(!colorOnly.layers[0].adjustment->supportsMonochrome());
+    float gray = 0.25f;
+    CHECK(throwsException(
+        [&] { colorOnly.layers[0].adjustment->applyMonochrome(gray); }));
+
+    const std::string src = readSourceFile("src/core/pipeline.cpp");
+    CHECK(src.find("supportsMonochrome()") != std::string::npos);
+    CHECK(src.find("layer.adjustment->applyMonochrome(adj)") !=
+          std::string::npos);
+    CHECK(src.find("if (channels < 3) continue") == std::string::npos);
+}
+
 // ---- Task 13: no silent halo clipping ---------------------------------------
 
 // Reader/writer that count how much of the pipeline actually ran.
@@ -6318,6 +6361,7 @@ int main() {
     testRasterStoreSampleSizes();
     testTask12PlanExecutor();
     testTask26GrainPlateUsesRenderPlan();
+    testTask27MonochromeInvert();
     testTask13HaloBudget();
     testTask14KernelSupport();
     testTask16VoronoiSolver();

@@ -1,6 +1,7 @@
 // Grain stack: ordered list of grain layers, loadable from JSON presets.
 #pragma once
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -18,6 +19,14 @@ namespace grain {
 struct PixelAdjustment {
     virtual ~PixelAdjustment() = default;
     virtual void apply(float* rgb) const = 0;
+    // Colour-only adjustments remain explicitly disabled for one-channel
+    // input. Scalar-safe adjustments opt in and implement applyMonochrome;
+    // this avoids fabricating RGB and silently discarding colour output.
+    virtual bool supportsMonochrome() const { return false; }
+    virtual void applyMonochrome(float& /*gray*/) const {
+        throw std::logic_error(
+            "adjustment does not support one-channel input");
+    }
 };
 
 struct GrainLayer {

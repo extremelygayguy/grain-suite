@@ -33,7 +33,7 @@ contract whose implementation or focused assertion is still absent.
 | 24 | SOURCE CHECKED | `LockedBakeKey` binds document, decoder revision/options, snapshot, canonical prefix, colour policy, and look version; unique RAII artifacts cannot alias, and the compatibility checkpoint is used only for profile-free composite-only suffix plans whose first stage requires that exact checkpoint. |
 | 25 | SOURCE CHECKED | `testTask25DecimatedGeometry` covers checked ceiling division, 101×99/step 4 and 40000/step 3, invalid steps, retained source dimensions, and nonempty clipped final cells; viewport and renderer share `DecimatedGeometry`. |
 | 26 | SOURCE CHECKED | `testTask26GrainPlateUsesRenderPlan` compares the procedural mid-gray plate adapter with normal plan execution, checks A(original)/B(composite)/C(original) contexts, proves BasePointOps omission, and verifies tile sizes 64/127. |
-| 27 | BLOCKED | Plan execution currently skips adjustment layers for single-channel images, including Invert. |
+| 27 | SOURCE CHECKED | `testTask27MonochromeInvert` covers scalar values and amounts, layer opacity, safe mono dispatch, and explicit rejection by colour-only adjustments. |
 | 28 | BLOCKED | No focused PNG fixture proves one-time transform setup and explicit interlace rejection. |
 | 29 | BLOCKED | No focused TIFF fixture covers associated/unassociated alpha and channel metadata. |
 | 30 | BLOCKED | No focused orientation fixture proves unsupported orientation is rejected before coordinate interpretation. |
