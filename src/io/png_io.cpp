@@ -5,6 +5,7 @@
 #include <png.h>
 
 #include "io/image_io.h"
+#include "io/writer_fault_injection.h"
 
 namespace grain {
 
@@ -132,11 +133,13 @@ public:
     PngWriter(const std::string& path, int64_t w, int64_t h, int channels,
               const WriterOptions& opt)
         : path_(path), width_(w), channels_(channels), bitDepth_(opt.bitDepth) {
+        try {
         fp_ = std::fopen(path.c_str(), "wb");
         if (!fp_) fail(path, "cannot open for writing");
         png_ = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+        if (!png_) fail(path, "libpng init failed");
         pngInfo_ = png_create_info_struct(png_);
-        if (!png_ || !pngInfo_) fail(path, "libpng init failed");
+        if (!pngInfo_) fail(path, "libpng init failed");
         if (setjmp(png_jmpbuf(png_))) fail(path_, "encode error");
         png_init_io(png_, fp_);
 
@@ -160,11 +163,20 @@ public:
         png_write_info(png_, pngInfo_);
         if (bitDepth_ == 16) png_set_swap(png_);
         rowBuf_.resize(static_cast<size_t>(w) * channels * (bitDepth_ / 8));
+        } catch (...) {
+            cleanupNoThrow();
+            throw;
+        }
     }
 
-    ~PngWriter() override {
+    ~PngWriter() override { cleanupNoThrow(); }
+
+    void cleanupNoThrow() noexcept {
         if (png_) png_destroy_write_struct(&png_, &pngInfo_);
-        if (fp_) std::fclose(fp_);
+        if (fp_) {
+            std::fclose(fp_);
+            fp_ = nullptr;
+        }
     }
 
     void writeRows(int count, const float* src) override {
@@ -188,15 +200,25 @@ public:
 
     void finish() override {
         if (png_) {
-            if (setjmp(png_jmpbuf(png_))) fail(path_, "encode error");
+            if (setjmp(png_jmpbuf(png_))) {
+                cleanupNoThrow();
+                fail(path_, "encode error");
+            }
             png_write_end(png_, nullptr);
             png_destroy_write_struct(&png_, &pngInfo_);
             png_ = nullptr;
             pngInfo_ = nullptr;
         }
         if (fp_) {
-            std::fclose(fp_);
+            const bool flushed = std::fflush(fp_) == 0;
+            const bool injectedFlush = testing::consumeWriterFault(
+                testing::WriterFaultPoint::PngFlush);
+            const int closeResult = std::fclose(fp_);
             fp_ = nullptr;
+            const bool injectedClose = testing::consumeWriterFault(
+                testing::WriterFaultPoint::PngClose);
+            if (!flushed || closeResult != 0 || injectedFlush || injectedClose)
+                fail(path_, "final flush or close failed");
         }
     }
 

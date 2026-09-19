@@ -5,6 +5,7 @@
 #include <tiffio.h>
 
 #include "io/image_io.h"
+#include "io/writer_fault_injection.h"
 
 namespace grain {
 
@@ -146,6 +147,7 @@ public:
                        channels * (bitDepth_ / 8);
         tif_ = TIFFOpen(path.c_str(), bytes > 3.5e9 ? "w8" : "w");
         if (!tif_) fail(path, "cannot open for writing");
+        try {
 
         TIFFSetField(tif_, TIFFTAG_IMAGEWIDTH, static_cast<uint32_t>(w));
         TIFFSetField(tif_, TIFFTAG_IMAGELENGTH, static_cast<uint32_t>(h));
@@ -177,6 +179,11 @@ public:
                          static_cast<uint32_t>(opt.icc.size()), opt.icc.data());
         TIFFSetField(tif_, TIFFTAG_SOFTWARE, "GrainTextureGenerator 0.1");
         scanline_.resize(static_cast<size_t>(width_) * channels * (bitDepth_ / 8));
+        } catch (...) {
+            TIFFClose(tif_);
+            tif_ = nullptr;
+            throw;
+        }
     }
 
     ~TiffWriter() override { if (tif_) TIFFClose(tif_); }
@@ -204,8 +211,12 @@ public:
 
     void finish() override {
         if (tif_) {
+            const bool flushed = TIFFFlush(tif_) == 1;
+            const bool injected = testing::consumeWriterFault(
+                testing::WriterFaultPoint::TiffFlush);
             TIFFClose(tif_);
             tif_ = nullptr;
+            if (!flushed || injected) fail(path_, "final flush failed");
         }
     }
 

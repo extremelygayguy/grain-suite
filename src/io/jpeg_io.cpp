@@ -103,25 +103,21 @@ public:
         }
         jpeg_create_decompress(&cinfo_);
         created_ = true;
+        try {
         jpeg_stdio_src(&cinfo_, fp_);
         jpeg_save_markers(&cinfo_, JPEG_APP0 + 1, 0xFFFF); // EXIF
         jpeg_save_markers(&cinfo_, JPEG_APP0 + 2, 0xFFFF); // ICC markers
         jpeg_read_header(&cinfo_, TRUE);
 
-        try {
-            for (jpeg_saved_marker_ptr marker = cinfo_.marker_list; marker;
-                 marker = marker->next) {
-                if (marker->marker != JPEG_APP0 + 1) continue;
-                const int orientation =
-                    exifOrientation(marker->data, marker->data_length);
-                if (orientation != 1)
-                    throw std::runtime_error(
-                        "JPEG " + path +
-                        ": EXIF orientation requires rotation or mirroring; unsupported");
-            }
-        } catch (...) {
-            cleanup();
-            throw;
+        for (jpeg_saved_marker_ptr marker = cinfo_.marker_list; marker;
+             marker = marker->next) {
+            if (marker->marker != JPEG_APP0 + 1) continue;
+            const int orientation =
+                exifOrientation(marker->data, marker->data_length);
+            if (orientation != 1)
+                throw std::runtime_error(
+                    "JPEG " + path +
+                    ": EXIF orientation requires rotation or mirroring; unsupported");
         }
 
         cinfo_.out_color_space =
@@ -140,6 +136,10 @@ public:
             std::free(iccData);
         }
         rowBuf_.resize(static_cast<size_t>(info_.width) * info_.channels);
+        } catch (...) {
+            cleanup();
+            throw;
+        }
     }
 
     ~JpegReader() override { cleanup(); }

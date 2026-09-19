@@ -20,6 +20,7 @@
 #include "gui/locked_bake.h"
 #include "gui/main_window.h"
 #include "gui/render_job_key.h"
+#include "io/writer_fault_injection.h"
 
 namespace grain {
 struct MainWindowTestAccess {
@@ -240,6 +241,7 @@ int main(int argc, char** argv) {
                 auto writer = openWriter(staged->path().toStdString(), 1, 1, 3, {});
                 writer->writeRows(1, pixels);
                 writer->finish();
+                writer->finish(); // explicit finalization is idempotent
             }
             image.commit();
             check(read(plate) == "previous plate", "image commit never overwrites plate");
@@ -250,6 +252,28 @@ int main(int argc, char** argv) {
                 reader->readRows(1, decoded);
                 check(std::abs(decoded[1] - 0.4f) < 0.001f, "committed image decodes correctly");
             }
+        }
+
+        for (const auto& failure : {
+                 std::pair{QStringLiteral("png"),
+                           testing::WriterFaultPoint::PngFlush},
+                 std::pair{QStringLiteral("png"),
+                           testing::WriterFaultPoint::PngClose},
+                 std::pair{QStringLiteral("tif"),
+                           testing::WriterFaultPoint::TiffFlush}}) {
+            const QString output =
+                dir.filePath(QStringLiteral("finish-failure.") + failure.first);
+            saveFileAtomically(output, "previous destination");
+            StagedImageExport staged(output);
+            auto writer = openWriter(staged.path().toStdString(), 1, 1, 3, {});
+            const float pixels[] = {0.2f, 0.4f, 0.6f};
+            writer->writeRows(1, pixels);
+            testing::failNextWriterOperation(failure.second);
+            mustFail([&] { writer->finish(); },
+                     "final writer failure must propagate");
+            check(read(output) == "previous destination",
+                  "failed finalization preserves previous destination");
+            writer->finish(); // failed finalization still closes exactly once
         }
 
         MainWindow window;

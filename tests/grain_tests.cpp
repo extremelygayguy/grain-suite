@@ -67,6 +67,7 @@
 #include "grain/voronoi_solver.h"
 #include "grain/voronoi_state_store.h"
 #include "grain/voronoi_stipple.h"
+#include "io/writer_fault_injection.h"
 #include "screen/gray_space.h"
 #include "gpu/voronoi_gpu.h"
 #include "screen/gray_space.h"
@@ -2422,6 +2423,35 @@ void testTask30RejectUnhandledOrientation() {
     if (written) TIFFClose(written);
 
     for (const auto& path : paths) std::filesystem::remove(path);
+}
+
+void testTask31WriterFinalization() {
+    const auto stamp = std::chrono::steady_clock::now()
+                           .time_since_epoch()
+                           .count();
+    const auto path = [&](const char* extension) {
+        return std::filesystem::temp_directory_path() /
+               ("grain_task31_" + std::to_string(stamp) + extension);
+    };
+    const float pixel[] = {0.2f, 0.4f, 0.6f};
+    for (const auto& failure : {
+             std::pair{path(".tif"), testing::WriterFaultPoint::TiffFlush},
+             std::pair{path(".png"), testing::WriterFaultPoint::PngFlush},
+             std::pair{path(".png"), testing::WriterFaultPoint::PngClose}}) {
+        auto writer = openWriter(failure.first.string(), 1, 1, 3, {});
+        writer->writeRows(1, pixel);
+        testing::failNextWriterOperation(failure.second);
+        CHECK(throwsException([&] { writer->finish(); }));
+        CHECK(!throwsException([&] { writer->finish(); }));
+        writer.reset();
+        std::filesystem::remove(failure.first);
+    }
+    const std::string tiff = readSourceFile("src/io/tiff_io.cpp");
+    const std::string png = readSourceFile("src/io/png_io.cpp");
+    CHECK(tiff.find("TIFFFlush(tif_) == 1") != std::string::npos);
+    CHECK(png.find("std::fflush(fp_) == 0") != std::string::npos);
+    CHECK(png.find("const int closeResult = std::fclose(fp_)") !=
+          std::string::npos);
 }
 
 void testTask28PngTransformContract() {
@@ -6839,6 +6869,7 @@ int main() {
     testTask28PngTransformContract();
     testTask29TiffAlphaAssociation();
     testTask30RejectUnhandledOrientation();
+    testTask31WriterFinalization();
     testTask13HaloBudget();
     testTask14KernelSupport();
     testTask16VoronoiSolver();

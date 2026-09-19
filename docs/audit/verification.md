@@ -62,6 +62,10 @@ test's presence in source is never recorded as a passing execution.
 | Build `grain_tests`, `GrainStudio`, and `graingen` after Task 30 | PASS | Bounded EXIF parsing and TIFF orientation validation compiled through all image-reading clients. |
 | `./build/grain_tests` after Task 30 | PASS | Printed `all tests passed`; TIFF and little/big-endian JPEG orientations 1–8 accepted only top-left, missing EXIF remained valid, malformed offsets failed safely, and TIFF output stayed top-left. |
 | `git diff --check` and `python3 tools/audit_static.py --repo . --check` after Task 30 | PASS | No whitespace errors; 194 source/text files hashed, 23 preset JSON fixtures parsed, static source checks OK. |
+| Build `grain_tests`, `grain_ui_tests`, `GrainStudio`, and `graingen` after Task 31 | PASS | Checked TIFF/PNG finalization and constructor cleanup compiled through core, staged GUI export, app, and CLI paths. |
+| `./build/grain_tests` after Task 31 | PASS | Printed `all tests passed`; injected TIFF flush and PNG flush/close failures propagated and a second `finish()` remained safe. |
+| `QT_QPA_PLATFORM=offscreen ./build/grain_ui_tests` after Task 31 | PASS | Injected finalization failures prevented staged commit and preserved the complete previous destination. |
+| `git diff --check` and `python3 tools/audit_static.py --repo . --check` after Task 31 | PASS | No whitespace errors; 195 source/text files hashed, 23 preset JSON fixtures parsed, static source checks OK. |
 
 These are local macOS results, not a cross-platform bit-identity claim.
 
@@ -69,7 +73,7 @@ These are local macOS results, not a cross-platform bit-identity claim.
 
 `python3 tools/audit_static.py --repo . --check` completed successfully.
 The recorded source digest was
-`e0d7356c006f7a5a53e3122364229939d4514df073cba6830afa348f499a7438`.
+`1dca4e96ba6447207ee2dd1a4788e6e2b1e3ac3fc76aba819e11aa78b21e2303`.
 The digest is evidence of the inspected checkout, not a substitute for test
 execution or a cross-platform reproducibility claim.
 
