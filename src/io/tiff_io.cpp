@@ -27,6 +27,7 @@ public:
         uint32_t w = 0, h = 0;
         uint16_t spp = 1, bps = 8, photometric = PHOTOMETRIC_MINISBLACK;
         uint16_t planar = PLANARCONFIG_CONTIG, sampleFormat = SAMPLEFORMAT_UINT;
+        uint16_t orientation = ORIENTATION_TOPLEFT;
         TIFFGetField(tif_, TIFFTAG_IMAGEWIDTH, &w);
         TIFFGetField(tif_, TIFFTAG_IMAGELENGTH, &h);
         TIFFGetFieldDefaulted(tif_, TIFFTAG_SAMPLESPERPIXEL, &spp);
@@ -34,8 +35,11 @@ public:
         TIFFGetFieldDefaulted(tif_, TIFFTAG_PHOTOMETRIC, &photometric);
         TIFFGetFieldDefaulted(tif_, TIFFTAG_PLANARCONFIG, &planar);
         TIFFGetFieldDefaulted(tif_, TIFFTAG_SAMPLEFORMAT, &sampleFormat);
+        TIFFGetFieldDefaulted(tif_, TIFFTAG_ORIENTATION, &orientation);
 
         if (planar != PLANARCONFIG_CONTIG) fail(path, "planar TIFF not supported");
+        if (orientation != ORIENTATION_TOPLEFT)
+            fail(path, "orientation requires rotation or mirroring; unsupported");
         if (sampleFormat != SAMPLEFORMAT_UINT) fail(path, "only unsigned integer samples supported");
         if (bps != 8 && bps != 16) fail(path, "only 8/16-bit supported");
         if (spp == 1) {

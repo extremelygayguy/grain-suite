@@ -27,6 +27,7 @@
 
 #include <png.h>
 #include <tiffio.h>
+#include <jpeglib.h>
 #include <zlib.h>
 
 #include "core/base_adjust.h"
@@ -2272,6 +2273,152 @@ void testTask29TiffAlphaAssociation() {
     CHECK(written && TIFFGetField(written, TIFFTAG_EXTRASAMPLES,
                                   &count, &types));
     CHECK(count == 1 && types && types[0] == EXTRASAMPLE_UNASSALPHA);
+    if (written) TIFFClose(written);
+
+    for (const auto& path : paths) std::filesystem::remove(path);
+}
+
+void testTask30RejectUnhandledOrientation() {
+    const auto stamp = std::chrono::steady_clock::now()
+                           .time_since_epoch()
+                           .count();
+    std::vector<std::filesystem::path> paths;
+    const auto pathFor = [&](const std::string& tag, const char* ext) {
+        paths.push_back(std::filesystem::temp_directory_path() /
+                        ("grain_task30_" + tag + "_" +
+                         std::to_string(stamp) + ext));
+        return paths.back();
+    };
+    const auto exif = [](int orientation, bool littleEndian) {
+        std::vector<uint8_t> bytes = {'E', 'x', 'i', 'f', 0, 0};
+        const auto put16 = [&](uint16_t v) {
+            if (littleEndian) {
+                bytes.push_back(static_cast<uint8_t>(v));
+                bytes.push_back(static_cast<uint8_t>(v >> 8));
+            } else {
+                bytes.push_back(static_cast<uint8_t>(v >> 8));
+                bytes.push_back(static_cast<uint8_t>(v));
+            }
+        };
+        const auto put32 = [&](uint32_t v) {
+            if (littleEndian) {
+                bytes.push_back(static_cast<uint8_t>(v));
+                bytes.push_back(static_cast<uint8_t>(v >> 8));
+                bytes.push_back(static_cast<uint8_t>(v >> 16));
+                bytes.push_back(static_cast<uint8_t>(v >> 24));
+            } else {
+                bytes.push_back(static_cast<uint8_t>(v >> 24));
+                bytes.push_back(static_cast<uint8_t>(v >> 16));
+                bytes.push_back(static_cast<uint8_t>(v >> 8));
+                bytes.push_back(static_cast<uint8_t>(v));
+            }
+        };
+        bytes.push_back(littleEndian ? 'I' : 'M');
+        bytes.push_back(littleEndian ? 'I' : 'M');
+        put16(42);
+        put32(8);
+        put16(1);
+        put16(0x0112);
+        put16(3);
+        put32(1);
+        put16(static_cast<uint16_t>(orientation));
+        put16(0);
+        put32(0);
+        return bytes;
+    };
+    const auto writeJpeg = [](const std::filesystem::path& path,
+                              const std::vector<uint8_t>& app1) {
+        FILE* fp = std::fopen(path.string().c_str(), "wb");
+        if (!fp) throw std::runtime_error("cannot create JPEG fixture");
+        jpeg_compress_struct cinfo{};
+        jpeg_error_mgr error{};
+        cinfo.err = jpeg_std_error(&error);
+        jpeg_create_compress(&cinfo);
+        jpeg_stdio_dest(&cinfo, fp);
+        cinfo.image_width = 1;
+        cinfo.image_height = 1;
+        cinfo.input_components = 3;
+        cinfo.in_color_space = JCS_RGB;
+        jpeg_set_defaults(&cinfo);
+        jpeg_start_compress(&cinfo, TRUE);
+        if (!app1.empty())
+            jpeg_write_marker(&cinfo, JPEG_APP0 + 1, app1.data(),
+                              static_cast<unsigned int>(app1.size()));
+        JSAMPLE pixel[3] = {32, 64, 96};
+        JSAMPROW row = pixel;
+        jpeg_write_scanlines(&cinfo, &row, 1);
+        jpeg_finish_compress(&cinfo);
+        jpeg_destroy_compress(&cinfo);
+        std::fclose(fp);
+    };
+
+    for (bool littleEndian : {true, false}) {
+        for (int orientation = 1; orientation <= 8; ++orientation) {
+            const auto path = pathFor(
+                std::string(littleEndian ? "le" : "be") +
+                    std::to_string(orientation),
+                ".jpg");
+            writeJpeg(path, exif(orientation, littleEndian));
+            if (orientation == 1) {
+                auto reader = openJpegReader(path.string());
+                float pixel[3] = {};
+                reader->readRows(1, pixel);
+            } else {
+                CHECK(throwsException(
+                    [&] { (void)openJpegReader(path.string()); }));
+            }
+        }
+    }
+    const auto absent = pathFor("absent", ".jpg");
+    writeJpeg(absent, {});
+    CHECK(!throwsException([&] { (void)openJpegReader(absent.string()); }));
+    const auto malformed = pathFor("malformed", ".jpg");
+    std::vector<uint8_t> badExif = exif(1, true);
+    badExif[10] = 0xff;
+    badExif[11] = 0xff;
+    badExif[12] = 0xff;
+    badExif[13] = 0x7f;
+    writeJpeg(malformed, badExif);
+    CHECK(throwsException([&] { (void)openJpegReader(malformed.string()); }));
+
+    for (int orientation = 1; orientation <= 8; ++orientation) {
+        const auto path = pathFor("tiff" + std::to_string(orientation), ".tif");
+        TIFF* tif = TIFFOpen(path.string().c_str(), "w");
+        CHECK(tif != nullptr);
+        if (!tif) continue;
+        TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, uint32_t{1});
+        TIFFSetField(tif, TIFFTAG_IMAGELENGTH, uint32_t{1});
+        TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, uint16_t{1});
+        TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, uint16_t{8});
+        TIFFSetField(tif, TIFFTAG_SAMPLEFORMAT, SAMPLEFORMAT_UINT);
+        TIFFSetField(tif, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+        TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK);
+        TIFFSetField(tif, TIFFTAG_ORIENTATION,
+                     static_cast<uint16_t>(orientation));
+        uint8_t sample = 64;
+        TIFFWriteScanline(tif, &sample, uint32_t{0});
+        TIFFClose(tif);
+        if (orientation == ORIENTATION_TOPLEFT)
+            CHECK(!throwsException(
+                [&] { (void)openTiffReader(path.string()); }));
+        else
+            CHECK(throwsException(
+                [&] { (void)openTiffReader(path.string()); }));
+    }
+
+    const auto output = pathFor("writer", ".tif");
+    WriterOptions options;
+    options.bitDepth = 8;
+    options.compression = "none";
+    auto writer = openTiffWriter(output.string(), 1, 1, 1, options);
+    const float sample = 0.5f;
+    writer->writeRows(1, &sample);
+    writer->finish();
+    TIFF* written = TIFFOpen(output.string().c_str(), "r");
+    uint16_t orientation = 0;
+    CHECK(written && TIFFGetFieldDefaulted(
+                         written, TIFFTAG_ORIENTATION, &orientation));
+    CHECK(orientation == ORIENTATION_TOPLEFT);
     if (written) TIFFClose(written);
 
     for (const auto& path : paths) std::filesystem::remove(path);
@@ -6691,6 +6838,7 @@ int main() {
     testTask27MonochromeInvert();
     testTask28PngTransformContract();
     testTask29TiffAlphaAssociation();
+    testTask30RejectUnhandledOrientation();
     testTask13HaloBudget();
     testTask14KernelSupport();
     testTask16VoronoiSolver();

@@ -36,7 +36,7 @@ contract whose implementation or focused assertion is still absent.
 | 27 | SOURCE CHECKED | `testTask27MonochromeInvert` covers scalar values and amounts, layer opacity, safe mono dispatch, and explicit rejection by colour-only adjustments. |
 | 28 | SOURCE CHECKED | `testTask28PngTransformContract` covers 8/16-bit gray-alpha, gray+tRNS alpha, one update-info call, Adam7 rejection, Gray-ICC refusal on promoted RGBA, and constructor-failure cleanup. |
 | 29 | SOURCE CHECKED | `testTask29TiffAlphaAssociation` covers associated/unassociated RGBA at 8/16-bit, alpha-zero normalization, invalid channel metadata, and straight-alpha writer tagging. |
-| 30 | BLOCKED | No focused orientation fixture proves unsupported orientation is rejected before coordinate interpretation. |
+| 30 | SOURCE CHECKED | `testTask30RejectUnhandledOrientation` covers TIFF and little/big-endian JPEG EXIF orientations 1–8, missing EXIF, malformed bounds, and top-left output metadata. |
 | 31 | BLOCKED | No writer fault-injection assertion proves final flush/close errors prevent staged export commit. |
 | 32 | SOURCE CHECKED | `testGrayscaleExport`, `testGrayAndAlphaChannels`: gamma choices and gray/alpha policy. |
 | 33 | BLOCKED | No focused CLI alias matrix covers source/output and companion-output collisions transactionally. |
