@@ -29,6 +29,9 @@ test's presence in source is never recorded as a passing execution.
 | `./build/grain_tests` after Task 20 | PASS | Printed `all tests passed`, including independent RAW-option reader/snapshot assertions. |
 | `QT_QPA_PLATFORM=offscreen ./build/grain_ui_tests` after Task 20 | PASS | Existing editing-history and file-safety UI coverage remained green. |
 | `graingen apply ... --raw-highlight invalid` | PASS (rejected) | Returned an error naming the accepted values and created no output. |
+| `./build/grain_tests` after responsive-load repair | PASS | Printed `all tests passed`; cancellation after one bounded decode band published no partial document. |
+| `QT_QPA_PLATFORM=offscreen ./build/grain_ui_tests` after responsive-load repair | PASS | Existing GUI assertions remained green. |
+| Native 100 MP target load and Cancel | PASS | A modal progress sheet appeared while snapshot I/O ran off-thread; Cancel returned to the responsive main window without publishing the partial source. |
 
 These are local macOS results, not a cross-platform bit-identity claim.
 
@@ -36,7 +39,7 @@ These are local macOS results, not a cross-platform bit-identity claim.
 
 `python3 tools/audit_static.py --repo . --check` completed successfully.
 The recorded source digest was
-`2adb0487580db7b1755ece42ebeedf5cddef8995d74abcf8915e8ec10409a078`.
+`1110f0da58574b89987ddd36fb008e9bbb44bbc2f74ac82127aee37c548cd800`.
 The digest is evidence of the inspected checkout, not a substitute for test
 execution or a cross-platform reproducibility claim.
 

@@ -11,9 +11,9 @@ bool ImageDocument::load(const QString& path, QString* error) {
 }
 
 bool ImageDocument::load(const QString& path, const ReaderOptions& options,
-                         QString* error) {
+                         QString* error, const DecodeProgress& progress) {
     std::string err;
-    if (src_.load(path.toStdString(), &err, options)) {
+    if (src_.load(path.toStdString(), &err, options, {}, {}, progress)) {
         path_ = path;
         return true;
     }

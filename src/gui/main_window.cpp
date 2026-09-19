@@ -11,6 +11,7 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QColorSpace>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -28,6 +29,8 @@
 #include <QDoubleSpinBox>
 #include <QDragEnterEvent>
 #include <QDropEvent>
+#include <QEventLoop>
+#include <QFile>
 #include <QMimeData>
 #include <QFileDialog>
 #include <QDateTime>
@@ -45,6 +48,7 @@
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QProgressBar>
+#include <QProgressDialog>
 #include <QPushButton>
 #include <QRandomGenerator>
 #include <QSlider>
@@ -75,6 +79,73 @@
 #include "io/test_chart.h"
 
 namespace grain {
+
+namespace {
+
+struct ModalJobResult {
+    bool ok = false;
+    bool cancelled = false;
+    QString error;
+};
+
+// Runs bounded source/chart I/O off the GUI thread while preserving the
+// existing synchronous call contract.  The nested modal event loop keeps the
+// application responsive, and cancellation is observed between bounded rows
+// or decode bands.
+ModalJobResult runModalIoJob(
+    QWidget* parent, const QString& title, const QString& label,
+    const std::function<bool(const DecodeProgress&, QString*)>& task) {
+    std::atomic<bool> cancel{false};
+    std::atomic<bool> finished{false};
+    std::atomic<int64_t> doneRows{0};
+    std::atomic<int64_t> totalRows{1};
+    ModalJobResult result;
+
+    std::jthread worker([&] {
+        const DecodeProgress progress = [&](int64_t done, int64_t total) {
+            doneRows.store(done, std::memory_order_relaxed);
+            totalRows.store(std::max<int64_t>(1, total),
+                            std::memory_order_relaxed);
+            return !cancel.load(std::memory_order_relaxed);
+        };
+        try {
+            result.ok = task(progress, &result.error);
+        } catch (const std::exception& e) {
+            result.error = QString::fromUtf8(e.what());
+            result.ok = false;
+        }
+        finished.store(true, std::memory_order_release);
+    });
+
+    QProgressDialog dialog(label, QStringLiteral("Cancel"), 0, 1000, parent);
+    dialog.setWindowTitle(title);
+    dialog.setWindowModality(Qt::WindowModal);
+    dialog.setMinimumDuration(250);
+    dialog.setAutoClose(false);
+    dialog.setAutoReset(false);
+    QObject::connect(&dialog, &QProgressDialog::canceled, [&] {
+        cancel.store(true, std::memory_order_relaxed);
+        dialog.setLabelText(QStringLiteral("Cancelling…"));
+    });
+
+    QEventLoop loop;
+    QTimer poll;
+    QObject::connect(&poll, &QTimer::timeout, [&] {
+        const int64_t total = totalRows.load(std::memory_order_relaxed);
+        const int64_t done = doneRows.load(std::memory_order_relaxed);
+        dialog.setValue(static_cast<int>(std::clamp<int64_t>(
+            done * 1000 / std::max<int64_t>(1, total), 0, 999)));
+        if (finished.load(std::memory_order_acquire)) loop.quit();
+    });
+    poll.start(40);
+    if (!finished.load(std::memory_order_acquire)) loop.exec();
+    worker.join();
+    dialog.close();
+    result.cancelled = cancel.load(std::memory_order_relaxed);
+    return result;
+}
+
+} // namespace
 
 class MainWindow::EditCommand : public QUndoCommand {
 public:
@@ -810,12 +881,18 @@ bool MainWindow::openImagePath(const QString& path) {
     readerOptions.raw.highlightMode =
         QSettings().value(QStringLiteral("rawHighlight"), 2).toInt();
     auto doc = std::make_shared<ImageDocument>();
-    QString err;
-    QApplication::setOverrideCursor(Qt::WaitCursor);
-    bool ok = doc->load(path, readerOptions, &err);
-    QApplication::restoreOverrideCursor();
-    if (!ok) {
-        QMessageBox::warning(this, QStringLiteral("Open Image"), err);
+    const ModalJobResult load = runModalIoJob(
+        this, QStringLiteral("Open Image"),
+        QStringLiteral("Loading and snapshotting %1…")
+            .arg(QFileInfo(path).fileName()),
+        [doc, path, readerOptions](const DecodeProgress& progress,
+                                   QString* error) {
+            return doc->load(path, readerOptions, error, progress);
+        });
+    if (!load.ok) {
+        if (!load.cancelled)
+            QMessageBox::warning(this, QStringLiteral("Open Image"),
+                                 load.error);
         return false;
     }
     doc_ = std::move(doc);
@@ -960,14 +1037,31 @@ void MainWindow::openTestTarget(int64_t w, int64_t h,
     QDir().mkpath(dir);
     QString chart = dir + QStringLiteral("/") + cacheName;
     if (!QFileInfo::exists(chart)) {
-        QApplication::setOverrideCursor(Qt::WaitCursor);
-        try {
-            writeTestChart(chart.toStdString(), w, h);
-        } catch (const std::exception&) {
-            QApplication::restoreOverrideCursor();
+        // Preserve a supported extension so the writer dispatch remains the
+        // same while the incomplete file stays distinct from the cache key.
+        const QString partial = chart + QStringLiteral(".part.png");
+        QFile::remove(partial);
+        const ModalJobResult generated = runModalIoJob(
+            this, QStringLiteral("Create Test Target"),
+            QStringLiteral("Generating %1 × %2 test target…").arg(w).arg(h),
+            [partial, w, h](const DecodeProgress& progress, QString*) {
+                writeTestChart(partial.toStdString(), w, h, progress);
+                return true;
+            });
+        if (!generated.ok) {
+            QFile::remove(partial);
+            if (!generated.cancelled)
+                QMessageBox::warning(this, QStringLiteral("Create Test Target"),
+                                     generated.error);
             return;
         }
-        QApplication::restoreOverrideCursor();
+        if (!QFile::rename(partial, chart)) {
+            QFile::remove(partial);
+            QMessageBox::warning(
+                this, QStringLiteral("Create Test Target"),
+                QStringLiteral("Could not publish the generated test target."));
+            return;
+        }
     }
     openImagePath(chart);
 }

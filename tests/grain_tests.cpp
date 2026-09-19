@@ -4970,6 +4970,28 @@ void testDocumentSnapshot() {
         return out;
     };
 
+    // --- a cancelled bounded decode publishes no partial document
+    {
+        SourceDocument doc;
+        std::string err;
+        int progressCalls = 0;
+        const ReaderFactory tall = [](const std::string&,
+                                      const ReaderOptions& o) {
+            return std::unique_ptr<ImageReader>(
+                new MockRawReader(8, 1200, false, o.raw.highlightMode));
+        };
+        const DecodeProgress cancelAfterFirstBand =
+            [&](int64_t done, int64_t total) {
+                ++progressCalls;
+                CHECK(done == 512 && total == 1200);
+                return false;
+            };
+        CHECK(!doc.load("/photos/cancel.dng", &err, ReaderOptions{{2}}, tall,
+                        fakeStores, cancelAfterFirstBand));
+        CHECK(progressCalls == 1 && err.find("cancelled") != std::string::npos);
+        CHECK(!doc.loaded() && !doc.snapshot() && doc.revision() == 0);
+    }
+
     // --- 8-bit sources promote exactly as value*257; 16-bit round-trips
     {
         struct GradientReader final : public ImageReader {

@@ -24,7 +24,8 @@ decodeSourceImage(ImageReader& reader, const StoreBackendFactory& backend) {
 
 std::shared_ptr<const SourceImage>
 decodeSourceImage(ImageReader& reader, const ReaderOptions& options,
-                  const StoreBackendFactory& backend) {
+                  const StoreBackendFactory& backend,
+                  const DecodeProgress& progress) {
     const ImageInfo& info = reader.info();
     if (info.width <= 0 || info.height <= 0 || info.channels <= 0)
         throw std::runtime_error("cannot decode an image with non-positive dimensions");
@@ -57,6 +58,8 @@ decodeSourceImage(ImageReader& reader, const ReaderOptions& options,
             encoded[i] = static_cast<uint16_t>(
                 std::llround(std::clamp(rows[i], 0.0f, 1.0f) * 65535.0));
         store->writeRows(n, encoded.data());
+        if (progress && !progress(y + n, info.height))
+            throw std::runtime_error("image load cancelled");
     }
     auto img = std::make_shared<SourceImage>();
     img->info = info;
@@ -78,11 +81,12 @@ namespace {
 std::shared_ptr<const SourceImage> decode(const std::string& path,
                                           const ReaderOptions& options,
                                           const ReaderFactory& open,
-                                          const StoreBackendFactory& backend) {
+                                          const StoreBackendFactory& backend,
+                                          const DecodeProgress& progress) {
     std::unique_ptr<ImageReader> reader =
         open ? open(path, options) : openReader(path, options);
     if (!reader) throw std::runtime_error("cannot open " + path);
-    return decodeSourceImage(*reader, options, backend);
+    return decodeSourceImage(*reader, options, backend, progress);
 }
 
 // Sequential float reader over one immutable snapshot store.
@@ -126,15 +130,16 @@ bool SourceDocument::load(const std::string& path, std::string* error,
                           const StoreBackendFactory& backend) {
     ReaderOptions options;
     options.raw = rawDevelopOptions(); // legacy adapter: capture once
-    return load(path, error, options, open, backend);
+    return load(path, error, options, open, backend, {});
 }
 
 bool SourceDocument::load(const std::string& path, std::string* error,
                           const ReaderOptions& options,
                           const ReaderFactory& open,
-                          const StoreBackendFactory& backend) {
+                          const StoreBackendFactory& backend,
+                          const DecodeProgress& progress) {
     try {
-        auto img = decode(path, options, open, backend);
+        auto img = decode(path, options, open, backend, progress);
         std::lock_guard<std::mutex> lk(mu_);
         img_ = std::move(img);
         path_ = path;
@@ -173,7 +178,7 @@ bool SourceDocument::redevelop(std::string* error,
         return false;
     }
     try {
-        auto img = decode(path, options, open, backend);
+        auto img = decode(path, options, open, backend, {});
         if (img->info.width != before->info.width ||
             img->info.height != before->info.height ||
             img->info.channels != before->info.channels)

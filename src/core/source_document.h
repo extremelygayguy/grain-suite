@@ -52,6 +52,9 @@ using ReaderFactory =
 using StoreBackendFactory =
     std::function<std::unique_ptr<RasterStoreBackend>()>;
 
+// Return false to cancel decoding after the current bounded band.
+using DecodeProgress = std::function<bool(int64_t doneRows, int64_t totalRows)>;
+
 // Decodes every row of `reader` into the snapshot store (8-bit sources
 // promote exactly as value*257). Throws std::runtime_error (e.g. for an
 // image over the 150 MP preview cap, before allocating) or whatever the
@@ -61,7 +64,8 @@ decodeSourceImage(ImageReader& reader,
                   const StoreBackendFactory& backend = {});
 std::shared_ptr<const SourceImage>
 decodeSourceImage(ImageReader& reader, const ReaderOptions& options,
-                  const StoreBackendFactory& backend = {});
+                  const StoreBackendFactory& backend = {},
+                  const DecodeProgress& progress = {});
 
 // Sequential reader over one immutable snapshot: rows flow through the
 // store's paged cache as float [0,1]. Holds the snapshot, so a concurrent
@@ -84,7 +88,8 @@ public:
               const StoreBackendFactory& backend = {});
     bool load(const std::string& path, std::string* error,
               const ReaderOptions& options, const ReaderFactory& open = {},
-              const StoreBackendFactory& backend = {});
+              const StoreBackendFactory& backend = {},
+              const DecodeProgress& progress = {});
 
     // Re-decodes the currently loaded path in place. Identity (this object and
     // its path) is preserved and the revision advances; the new decode must

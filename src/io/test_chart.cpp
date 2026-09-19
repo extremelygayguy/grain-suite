@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 #include <vector>
 
 #include "io/image_io.h"
@@ -28,7 +29,9 @@ inline float barPattern(int64_t local, int barW, int64_t span) {
 
 } // namespace
 
-void writeTestChart(const std::string& path, int64_t width, int64_t height) {
+void writeTestChart(
+    const std::string& path, int64_t width, int64_t height,
+    const std::function<bool(int64_t, int64_t)>& progress) {
     WriterOptions wopt;
     wopt.bitDepth = 16;
     auto writer = openWriter(path, width, height, 3, wopt);
@@ -73,6 +76,8 @@ void writeTestChart(const std::string& path, int64_t width, int64_t height) {
             row[static_cast<size_t>(x) * 3 + 2] = b;
         }
         writer->writeRows(1, row.data());
+        if (progress && !progress(y + 1, height))
+            throw std::runtime_error("test chart generation cancelled");
     }
     writer->finish();
 }

@@ -23,7 +23,8 @@ namespace grain {
 class ImageDocument {
 public:
     bool load(const QString& path, QString* error);
-    bool load(const QString& path, const ReaderOptions& options, QString* error);
+    bool load(const QString& path, const ReaderOptions& options, QString* error,
+              const DecodeProgress& progress = {});
 
     // Re-decodes the SAME file in place (e.g. after a RAW development option
     // changed). All-or-nothing: on failure the previous pixels are untouched.
