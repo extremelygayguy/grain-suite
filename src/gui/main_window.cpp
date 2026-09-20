@@ -523,9 +523,20 @@ MainWindow::MainWindow() {
     auto* addLay = new QHBoxLayout(addRow);
     addLay->setContentsMargins(0, 0, 0, 0);
     addLay->setSpacing(4);
-    addLay->addWidget(grainBtn);
-    addLay->addWidget(fxBtn);
-    addLay->addWidget(adjBtn);
+    // One "Add layer" pulldown with a submenu per category. Reparenting a
+    // QMenu must keep its window flags, or it loses Qt::Popup and the
+    // submenu no longer opens.
+    auto* addLayerBtn = makeAddBtn(QStringLiteral("＋ Add layer"));
+    for (auto* category : {grainBtn, fxBtn, adjBtn}) {
+        auto* menu = category->menu();
+        menu->setTitle(category == grainBtn ? QStringLiteral("Grain")
+                       : category == fxBtn ? QStringLiteral("Effects")
+                                           : QStringLiteral("Adjustments"));
+        menu->setParent(addLayerBtn->menu(), menu->windowFlags());
+        addLayerBtn->menu()->addMenu(menu);
+        delete category;
+    }
+    addLay->addWidget(addLayerBtn);
     addLay->addStretch(1);
     rightLay->addWidget(addRow);
 
