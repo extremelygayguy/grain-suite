@@ -8,3 +8,6 @@ dist/
 # history.  The manifest and instructions remain tracked.
 benchmarks/images/local/*
 !benchmarks/images/local/.gitkeep
+
+# Local hand-off builds (macdeployqt output + zip).
+pkg/
