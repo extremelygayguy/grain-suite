@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 
 #include <png.h>
@@ -11,8 +12,34 @@ namespace grain {
 
 namespace {
 
+// libpng's default error handling prints "filename: message" to stderr and
+// longjmps. In a GUI app that output is nowhere, and on the CLI it lands
+// between unrelated messages; the throw carries the cause instead. The
+// default warning handler is kept, so recoverable or informational
+// warnings still reach stderr.
+struct PngErrorContext {
+    char message[256];
+};
+
+void pngErrorToContext(png_structp png, png_const_charp text) {
+    auto* ctx = static_cast<PngErrorContext*>(png_get_error_ptr(png));
+    if (ctx && text) {
+        std::snprintf(ctx->message, sizeof(ctx->message), "%s", text);
+    }
+    png_longjmp(png, 1);
+}
+
 [[noreturn]] void fail(const std::string& path, const std::string& msg) {
     throw std::runtime_error("PNG " + path + ": " + msg);
+}
+
+// After setjmp has caught libpng, fail with libpng's own reason when it
+// recorded one, so "decode error" becomes "Not a PNG file".
+[[noreturn]] void failDecode(const std::string& path, const char* fallback,
+                             char* libpngMessage = nullptr) {
+    if (libpngMessage && libpngMessage[0] != '\0')
+        fail(path, libpngMessage);
+    fail(path, fallback);
 }
 
 class PngReader final : public ImageReader {
@@ -21,12 +48,14 @@ public:
         try {
             fp_ = std::fopen(path.c_str(), "rb");
             if (!fp_) fail(path, "cannot open");
-            png_ = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr,
-                                          nullptr, nullptr);
+            err_.message[0] = '\0';
+            png_ = png_create_read_struct(PNG_LIBPNG_VER_STRING, &err_,
+                                          pngErrorToContext, nullptr);
             if (!png_) fail(path, "libpng init failed");
             pngInfo_ = png_create_info_struct(png_);
             if (!pngInfo_) fail(path, "libpng init failed");
-            if (setjmp(png_jmpbuf(png_))) fail(path_, "decode error");
+            if (setjmp(png_jmpbuf(png_)))
+                failDecode(path_, "decode error", err_.message);
             png_init_io(png_, fp_);
             png_read_info(png_, pngInfo_);
 
@@ -103,7 +132,8 @@ public:
     const ImageInfo& info() const override { return info_; }
 
     void readRows(int count, float* dst) override {
-        if (setjmp(png_jmpbuf(png_))) fail(path_, "decode error");
+        if (setjmp(png_jmpbuf(png_)))
+            failDecode(path_, "decode error", err_.message);
         const int64_t rowVals = info_.width * info_.channels;
         for (int i = 0; i < count; ++i) {
             png_read_row(png_, rowBuf_.data(), nullptr);
@@ -121,6 +151,7 @@ public:
 
 private:
     std::string path_;
+    PngErrorContext err_;
     FILE* fp_ = nullptr;
     png_structp png_ = nullptr;
     png_infop pngInfo_ = nullptr;
@@ -140,7 +171,8 @@ public:
         if (!png_) fail(path, "libpng init failed");
         pngInfo_ = png_create_info_struct(png_);
         if (!pngInfo_) fail(path, "libpng init failed");
-        if (setjmp(png_jmpbuf(png_))) fail(path_, "encode error");
+        if (setjmp(png_jmpbuf(png_)))
+            failDecode(path_, "encode error", err_.message);
         png_init_io(png_, fp_);
 
         int colorType = channels == 1 ? PNG_COLOR_TYPE_GRAY
@@ -180,7 +212,8 @@ public:
     }
 
     void writeRows(int count, const float* src) override {
-        if (setjmp(png_jmpbuf(png_))) fail(path_, "encode error");
+        if (setjmp(png_jmpbuf(png_)))
+            failDecode(path_, "encode error", err_.message);
         const int64_t rowVals = width_ * channels_;
         for (int i = 0; i < count; ++i) {
             const float* in = src + static_cast<int64_t>(i) * rowVals;
@@ -202,7 +235,7 @@ public:
         if (png_) {
             if (setjmp(png_jmpbuf(png_))) {
                 cleanupNoThrow();
-                fail(path_, "encode error");
+                failDecode(path_, "encode error", err_.message);
             }
             png_write_end(png_, nullptr);
             png_destroy_write_struct(&png_, &pngInfo_);
@@ -224,6 +257,7 @@ public:
 
 private:
     std::string path_;
+    PngErrorContext err_;
     FILE* fp_ = nullptr;
     png_structp png_ = nullptr;
     png_infop pngInfo_ = nullptr;
