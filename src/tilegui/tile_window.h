@@ -76,7 +76,9 @@ public:
     // id on success and the error text on failure; it is never shown by
     // this function (the caller owns its own error surface).
     bool submitPdf(const QString& pdfPath, int copies,
-                   const QString& pageRanges, QString& outMsg);
+                   const QString& pageRanges, bool landscape,
+                   double paperWmm, double paperHmm, int dpi,
+                   QString& outMsg);
 
     // The only supported way to create a PrintSettingsForm: it binds the
     // form to THIS window's app-wide print members and QSettings keys, so

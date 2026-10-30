@@ -100,6 +100,13 @@ target_link_libraries(graincore PUBLIC
   TIFF::TIFF PNG::PNG JPEG::JPEG ZLIB::ZLIB nlohmann_json::nlohmann_json
   ${FFTWF_LIBRARY} ${LCMS2_LIBRARY} ${LIBRAW_LIBRARY}
 )
+if(APPLE)
+  # Link the system print framework without FindCups' SDK include directory:
+  # adding that directory explicitly after libc++ breaks the standard header
+  # search order on current Xcode toolchains.
+  target_link_libraries(graincore PUBLIC cups)
+  target_compile_definitions(graincore PUBLIC GRAIN_HAS_CUPS)
+endif()
 
 if(APPLE)
   target_sources(graincore PRIVATE src/gpu/voronoi_metal.mm)

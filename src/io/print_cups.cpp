@@ -4,9 +4,30 @@
 #include <cstdio>
 #include <sstream>
 
+#ifdef GRAIN_HAS_CUPS
+#include <cups/cups.h>
+#endif
+
 namespace grain {
 
 namespace {
+
+// GUI apps launched by Finder receive a deliberately small PATH.  Use the
+// stable macOS locations for the CUPS command-line tools so printing does not
+// depend on the user's shell environment.
+#ifdef __APPLE__
+#ifndef GRAIN_HAS_CUPS
+constexpr const char* kLp = "/usr/bin/lp";
+#endif
+constexpr const char* kLpstat = "/usr/bin/lpstat";
+constexpr const char* kLpoptions = "/usr/bin/lpoptions";
+#else
+#ifndef GRAIN_HAS_CUPS
+constexpr const char* kLp = "lp";
+#endif
+constexpr const char* kLpstat = "lpstat";
+constexpr const char* kLpoptions = "lpoptions";
+#endif
 
 // Run a command, capture stdout+stderr. Returns "" on spawn failure.
 std::string run(const std::string& cmd) {
@@ -51,11 +72,11 @@ std::vector<PrinterInfo> listPrinters() {
     std::vector<PrinterInfo> out;
     std::string dflt;
     {
-        const std::string d = run("lpstat -d");
+        const std::string d = run(std::string(kLpstat) + " -d");
         const size_t i = d.find(": ");
         if (i != std::string::npos) dflt = trim(d.substr(i + 2));
     }
-    std::istringstream ss(run("lpstat -p"));
+    std::istringstream ss(run(std::string(kLpstat) + " -p"));
     std::string line;
     while (std::getline(ss, line)) {
         // "printer NAME is idle.  enabled since ..."
@@ -72,7 +93,8 @@ std::vector<PrinterInfo> listPrinters() {
     }
     // Best-effort state reasons (offline / toner) per queue.
     for (PrinterInfo& pi : out) {
-        const std::string r = run("lpstat -l -p " + sq(pi.name));
+        const std::string r =
+            run(std::string(kLpstat) + " -l -p " + sq(pi.name));
         const size_t i = r.find("reasons");
         (void)i; // lpstat phrasing varies; reasons stay optional
     }
@@ -81,7 +103,8 @@ std::vector<PrinterInfo> listPrinters() {
 
 PrinterCaps queryPrinterCaps(const std::string& queue) {
     PrinterCaps caps;
-    std::istringstream ss(run("lpoptions -p " + sq(queue) + " -l"));
+    std::istringstream ss(
+        run(std::string(kLpoptions) + " -p " + sq(queue) + " -l"));
     std::string line;
     while (std::getline(ss, line)) {
         // "Key/Label: c1 c2 *default c3"
@@ -111,7 +134,25 @@ bool submitPrintJob(
     const std::string& queue, const std::string& filePath,
     const std::vector<std::pair<std::string, std::string>>& opts,
     std::string& outMsg) {
-    std::string cmd = "lp -d " + sq(queue);
+#ifdef GRAIN_HAS_CUPS
+    cups_option_t* cupsOpts = nullptr;
+    int numOpts = 0;
+    for (const auto& kv : opts)
+        numOpts = cupsAddOption(kv.first.c_str(), kv.second.c_str(), numOpts,
+                                &cupsOpts);
+
+    const int jobId = cupsPrintFile(queue.c_str(), filePath.c_str(),
+                                    "Laser Raster Engine", numOpts, cupsOpts);
+    cupsFreeOptions(numOpts, cupsOpts);
+    if (jobId > 0) {
+        outMsg = "request id is " + queue + "-" + std::to_string(jobId);
+        return true;
+    }
+    const char* error = cupsLastErrorString();
+    outMsg = error ? error : "CUPS rejected the print job";
+    return false;
+#else
+    std::string cmd = std::string(kLp) + " -d " + sq(queue);
     for (const auto& kv : opts)
         cmd += " -o " + sq(kv.first + "=" + kv.second);
     cmd += " " + sq(filePath);
@@ -119,6 +160,7 @@ bool submitPrintJob(
     outMsg = result;
     // Success looks like: "request id is Brother_..._series-123 (1 file(s))".
     return result.find("request id is") != std::string::npos;
+#endif
 }
 
 } // namespace grain

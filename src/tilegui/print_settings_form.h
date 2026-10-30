@@ -89,6 +89,11 @@ public:
     // at a chosen dpi should compare against this before submitting.
     int selectedDpi() const;
 
+    // Select the queue quality whose PPD resolution exactly matches `dpi`.
+    // Returns false when the queue exposes no exact mapping. This is used by
+    // the print path to prevent a pre-screened plane being resampled.
+    bool selectDpi(int dpi);
+
 signals:
     // Any value edited AND already written through to the model + QSettings,
     // so a handler may re-read the model immediately. Not emitted for the

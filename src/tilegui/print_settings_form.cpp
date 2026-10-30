@@ -347,6 +347,24 @@ int PrintSettingsForm::selectedDpi() const {
     return it == qres.end() ? 0 : it->second.x;
 }
 
+bool PrintSettingsForm::selectDpi(int dpi) {
+    const QualityMap& qres = qualityResFor(*m_.queue);
+    for (int i = 0; i < qualityBox_->count(); ++i) {
+        const QString kw = qualityBox_->itemData(i).toString();
+        const auto it = qres.find(kw);
+        if (it == qres.end() || it->second.x != dpi || it->second.y != dpi)
+            continue;
+        if (*m_.quality == kw) return true;
+        *m_.quality = kw;
+        refreshChoices();
+        if (persist_) persist_();
+        notifyPeers();
+        emit changed();
+        return true;
+    }
+    return false;
+}
+
 void PrintSettingsForm::setBusy(bool busy) {
     busy_ = busy;
     if (printerBox_ && printerBox_->count() > 0 &&

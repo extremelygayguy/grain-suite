@@ -49,6 +49,7 @@
 #include <QUrl>
 
 #include <fstream>
+#include <cmath>
 #include <iterator>
 #include <nlohmann/json.hpp>
 #include <optional>
@@ -3035,6 +3036,21 @@ void TileWindow::exportAllPdfsTo(const QString& dir) {
 
 void TileWindow::printPoster() {
     if (imagePath_.isEmpty() || !layoutValid_ || exporting_) return;
+    // A pre-screened bitmap must reach the engine at the resolution it was
+    // rendered for. Silently sending a 600 dpi plane through the 1200 dpi
+    // quality mode changes its dots, so make the printer follow the layout.
+    if (outputForm_ && outputForm_->selectedDpi() > 0 &&
+        outputForm_->selectedDpi() != lo_.dpi) {
+        if (!outputForm_->selectDpi(lo_.dpi)) {
+            QMessageBox::warning(
+                this, QStringLiteral("Resolution mismatch"),
+                QStringLiteral("This layout is %1 dpi, but the selected "
+                               "printer mode has no matching resolution. "
+                               "Printing was stopped to avoid rescaling.")
+                    .arg(lo_.dpi));
+            return;
+        }
+    }
     if (!resultCurrent()) { // render first, then re-enter
         pendingPrint_ = true;
         renderPreflight();
@@ -3055,7 +3071,10 @@ void TileWindow::printPoster() {
     if (!exportPdfTo(tmp)) return;
 
     QString msg;
-    const bool ok = submitPdf(tmp, printCopies_, printSheets_.trimmed(), msg);
+    const bool ok = submitPdf(tmp, printCopies_, printSheets_.trimmed(),
+                              lo_.paperWmm > lo_.paperHmm,
+                              spec_.sheet.paperW, spec_.sheet.paperH,
+                              lo_.dpi, msg);
     if (ok)
         statusBar()->showMessage(
             QStringLiteral("Sent to %1 — %2").arg(printQueue_, msg), 8000);
@@ -3069,7 +3088,9 @@ void TileWindow::printPoster() {
 // That equality IS the calibration — a sheet measured under different
 // options would linearize the wrong machine state.
 bool TileWindow::submitPdf(const QString& pdfPath, int copies,
-                           const QString& pageRanges, QString& outMsg) {
+                           const QString& pageRanges, bool landscape,
+                           double paperWmm, double paperHmm, int dpi,
+                           QString& outMsg) {
     if (printQueue_.isEmpty()) {
         outMsg = QStringLiteral(
             "No CUPS print queue selected. Choose one in the OUTPUT panel.");
@@ -3080,6 +3101,33 @@ bool TileWindow::submitPdf(const QString& pdfPath, int copies,
 
     std::vector<std::pair<std::string, std::string>> opts;
     opts.emplace_back("print-scaling", "none"); // 1:1, never resample
+    opts.emplace_back("fit-to-page", "false");
+    // IPP printers default orientation-requested to portrait even when a PDF's
+    // MediaBox is wider than it is tall.  State it explicitly so AirPrint does
+    // not rotate an already-laid-out poster to the queue default.
+    opts.emplace_back("orientation-requested", landscape ? "4" : "3");
+    // A landscape PDF still uses the same physical A4/Letter sheet. Bind the
+    // medium explicitly so the driver cannot choose a different ready size
+    // and fit the page to it.
+    const auto close = [](double a, double b) {
+        return std::abs(a - b) < 0.05;
+    };
+    const double shortMm = std::min(paperWmm, paperHmm);
+    const double longMm = std::max(paperWmm, paperHmm);
+    if (close(shortMm, 210.0) && close(longMm, 297.0)) {
+        opts.emplace_back("media", "iso_a4_210x297mm");
+        opts.emplace_back("PageSize", "A4");
+    } else if (close(shortMm, 215.9) && close(longMm, 279.4)) {
+        opts.emplace_back("media", "na_letter_8.5x11in");
+        opts.emplace_back("PageSize", "Letter");
+    } else {
+        outMsg = QStringLiteral(
+            "Exact-size printing is not yet available for this custom paper "
+            "size. Choose A4 or Letter; the job was not sent.");
+        return false;
+    }
+    if (dpi > 0)
+        opts.emplace_back("printer-resolution", std::to_string(dpi) + "dpi");
     opts.emplace_back("ColorModel", "Gray");
     // Only send an option the queue actually advertises.
     const auto add = [&](const char* key, const QString& val) {

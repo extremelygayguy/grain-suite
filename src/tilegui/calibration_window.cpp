@@ -1261,7 +1261,9 @@ void CalibrationWindow::printTargetSheet() {
     if (printOut_) printOut_->setBusy(true);
     if (printBtn_) printBtn_->setEnabled(false);
     QString msg;
-    const bool ok = owner_->submitPdf(sheetPdfPath(), 1, QString(), msg);
+    const bool ok = owner_->submitPdf(
+        sheetPdfPath(), 1, QString(), true, owner_->spec_.sheet.paperW,
+        owner_->spec_.sheet.paperH, owner_->sp_.dpi, msg);
     if (output_) output_->setBusy(false);
     if (printOut_) printOut_->setBusy(false);
     if (printBtn_) printBtn_->setEnabled(true);
@@ -1996,7 +1998,10 @@ QWidget* CalibrationWindow::buildDecide() {
             return;
         }
         QString msg;
-        if (owner_->submitPdf(proofPdfPath(), 1, QString(), msg))
+        if (owner_->submitPdf(
+                proofPdfPath(), 1, QString(), true,
+                owner_->spec_.sheet.paperW, owner_->spec_.sheet.paperH,
+                owner_->sp_.dpi, msg))
             setStatusLight(statusPill_, StatusLight::Green,
                            QStringLiteral("Proof sheet submitted (%1).")
                                .arg(msg));
