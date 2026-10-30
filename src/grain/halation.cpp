@@ -52,44 +52,56 @@ void Halation::render(const RenderRegion& r, const float* lumaEnc,
     }
     for (float& k : kernel) k /= ksum;
 
+    // Only the K-pixel support around the region is read, even when the
+    // shared pass margin m is larger (another layer's context).
+    const int pw = w + 2 * K, ph = h + 2 * K;
+    const int off = m - K; // padded-plane offset of the support's corner
+
     // Highlight excess above the threshold, soft knee.
-    const int pw = w + 2 * m, ph = h + 2 * m;
     float invRange = 1.0f / (1.0f - p_.threshold);
+    const bool linearKnee = p_.knee == 1.0f; // pow(x, 1) == x exactly
     std::vector<float> excess(static_cast<size_t>(pw) * ph);
     for (int y = 0; y < ph; ++y) {
-        const float* lrow = lumaEnc + static_cast<size_t>(y) * stride;
+        const float* lrow = lumaEnc + static_cast<size_t>(y + off) * stride + off;
         float* erow = excess.data() + static_cast<size_t>(y) * pw;
         for (int x = 0; x < pw; ++x) {
             float e = (lrow[x] - p_.threshold) * invRange;
-            erow[x] = e <= 0.0f ? 0.0f : std::pow(std::min(e, 1.0f), p_.knee);
+            erow[x] = e <= 0.0f ? 0.0f
+                    : linearKnee ? std::min(e, 1.0f)
+                                 : std::pow(std::min(e, 1.0f), p_.knee);
         }
     }
 
-    // Separable Gaussian. Horizontal over all padded rows (central columns
-    // only), then vertical down to the region.
+    // Separable Gaussian: horizontal over the support rows (central columns
+    // only), then vertical down to the region. Every tap lies inside the
+    // support, so there is no clamping, and the tap loop runs outside the
+    // pixel loop so the pixel loop vectorises. Each pixel still sums its
+    // taps in the same order.
     std::vector<float> hpass(static_cast<size_t>(w) * ph);
     for (int y = 0; y < ph; ++y) {
-        const float* erow = excess.data() + static_cast<size_t>(y) * pw;
+        const float* erow = excess.data() + static_cast<size_t>(y) * pw + K;
         float* hrow = hpass.data() + static_cast<size_t>(y) * w;
-        for (int x = 0; x < w; ++x) {
-            int cx = x + m;
-            float acc = kernel[0] * erow[cx];
-            for (int i = 1; i <= K; ++i)
-                acc += kernel[static_cast<size_t>(i)] *
-                       (erow[std::max(cx - i, 0)] +
-                        erow[std::min(cx + i, pw - 1)]);
-            hrow[x] = acc;
+        for (int x = 0; x < w; ++x) hrow[x] = kernel[0] * erow[x];
+        for (int i = 1; i <= K; ++i) {
+            const float k = kernel[static_cast<size_t>(i)];
+            const float* left = erow - i;
+            const float* right = erow + i;
+            for (int x = 0; x < w; ++x) hrow[x] += k * (left[x] + right[x]);
         }
     }
+    std::vector<float> acc(static_cast<size_t>(w));
     for (int y = 0; y < h; ++y) {
+        const float* centre = hpass.data() + static_cast<size_t>(y + K) * w;
+        for (int x = 0; x < w; ++x) acc[static_cast<size_t>(x)] = kernel[0] * centre[x];
+        for (int i = 1; i <= K; ++i) {
+            const float k = kernel[static_cast<size_t>(i)];
+            const float* up = centre - static_cast<size_t>(i) * w;
+            const float* down = centre + static_cast<size_t>(i) * w;
+            for (int x = 0; x < w; ++x)
+                acc[static_cast<size_t>(x)] += k * (up[x] + down[x]);
+        }
         for (int x = 0; x < w; ++x) {
-            int cy = y + m;
-            float acc = kernel[0] * hpass[static_cast<size_t>(cy) * w + x];
-            for (int i = 1; i <= K; ++i)
-                acc += kernel[static_cast<size_t>(i)] *
-                       (hpass[static_cast<size_t>(std::max(cy - i, 0)) * w + x] +
-                        hpass[static_cast<size_t>(std::min(cy + i, ph - 1)) * w + x]);
-            float glow = p_.strength * acc;
+            float glow = p_.strength * acc[static_cast<size_t>(x)];
             size_t o = (static_cast<size_t>(y) * w + x) * 3;
             out[o + 0] = glow * p_.tintR;
             out[o + 1] = glow * p_.tintG;
