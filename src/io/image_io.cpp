@@ -42,9 +42,20 @@ std::unique_ptr<ImageWriter> openWriter(const std::string& path, int64_t width,
     validateImageShape(width, height, channels);
     validateWriterOptions(opt);
 
-    if (opt.grayscale && channels >= 3) {
+    if (opt.grayscale && channels == 4) {
+        // No matte/alpha-channel policy exists yet for a grayscale export
+        // of a source that carries transparency: fail before any
+        // destination file is created rather than silently discard alpha
+        // inside the RGB-to-gray adapter.
+        throw std::runtime_error(
+            "grayscale export has no transparency policy for an RGBA "
+            "source: flatten against a matte, or export RGBA colour, "
+            "before requesting a greyscale file");
+    }
+    if (opt.grayscale && (channels == 1 || channels == 3)) {
         // Open the real file as 1-channel tagged with the gray profile,
-        // then wrap it so the RGB pipeline output is reduced to gray.
+        // then wrap it so the pipeline output (already-mono or RGB alike)
+        // is routed through the same requested-gamma conversion.
         WriterOptions inner = opt;
         inner.grayscale = false;
         inner.icc = screen::grayProfileIcc(opt.grayGamma);

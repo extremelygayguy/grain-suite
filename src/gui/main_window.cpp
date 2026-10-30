@@ -979,8 +979,8 @@ bool MainWindow::openImagePath(const QString& path) {
     lastReqView_ = Viewport::View{}; // new image: force a fresh render
     previewCache_.clear();
     addRecentFile(path);
-    computeHistograms();
     buildHistProxy();
+    computeHistograms();
     // Rebuild the base panel so the RAW DEVELOPMENT section appears (or
     // disappears) to match whether the freshly opened file is a RAW; it also
     // pushes the chained Levels / Curves / Output backdrops for the new image.
@@ -1019,8 +1019,8 @@ bool MainWindow::redevelopRaw(int highlightMode) {
     // still on screen or in flight was rendered from them. The layer stack,
     // edit state, file association and the current view are untouched.
     discardLock(QStringLiteral("Render lock discarded — RAW development changed"));
-    computeHistograms();
     buildHistProxy();
+    computeHistograms();
     computeStagedHistograms();
     ++stackRev_;             // cached/in-flight previews are now stale
     renderGen_.fetch_add(1); // ...and an in-flight render must not display
@@ -1125,48 +1125,15 @@ void MainWindow::maybeOpenDefaultImage() {
     openTestTarget(1600, 1200, QStringLiteral("target_small.png"));
 }
 
+// Bins the ~500k-sample proxy buildHistProxy() already converted to working
+// sRGB, so a load reads and colour-converts the source once, not twice (and
+// never runs the profile transform over every pixel).
 void MainWindow::computeHistograms() {
-    for (auto& h : histograms_) h.assign(128, 0.0f);
-    if (!doc_ || !doc_->isLoaded()) return;
-    const auto snap = doc_->snapshot();
-    if (!snap || !snap->store) return;
-    const ImageInfo& info = snap->info;
-    const int ch = info.channels;
-    const int64_t W = info.width;
-    const int64_t total = W * info.height;
-    const int64_t step = std::max<int64_t>(1, total / 500000); // ~500k samples
-    // Same flat-stride sample set as before, streamed one row at a time
-    // through the store's bounded page cache.
-    ColorManager cm(info.icc, ch);
-    std::vector<uint16_t> encoded(static_cast<size_t>(W) * ch);
-    std::vector<float> row(static_cast<size_t>(W) * ch);
-    for (int64_t y = 0; y < info.height; ++y) {
-        snap->store->readRect(Rect64{0, y, W, 1}, EdgePolicy::Clamp,
-                              encoded.data());
-        dequantizeWorkingRow(encoded.data(), row.data(), row.size());
-        toWorkingEncoded(cm, row.data(), static_cast<int>(W), ch);
-        for (int64_t x = 0; x < W; ++x) {
-            if ((y * W + x) % step != 0) continue;
-            const float* p = row.data() + x * ch;
-            if (ch >= 3) {
-                float yy = 0.2126f * p[0] + 0.7152f * p[1] + 0.0722f * p[2];
-                histograms_[0][std::min<size_t>(127, static_cast<size_t>(yy * 128.0f))] += 1.0f;
-                for (int c = 0; c < 3; ++c)
-                    histograms_[static_cast<size_t>(c) + 1][std::min<size_t>(
-                        127, static_cast<size_t>(std::clamp(p[c], 0.0f, 1.0f) * 128.0f))] += 1.0f;
-            } else {
-                size_t bin = std::min<size_t>(
-                    127, static_cast<size_t>(std::clamp(p[0], 0.0f, 1.0f) * 128.0f));
-                for (auto& h : histograms_) h[bin] += 1.0f;
-            }
-        }
+    if (histProxy_.empty() || histProxyN_ == 0) {
+        for (auto& h : histograms_) h.assign(128, 0.0f);
+        return;
     }
-    // sqrt scaling reads better than linear for spiky histograms
-    for (auto& h : histograms_) {
-        float mx = 1e-6f;
-        for (float v : h) mx = std::max(mx, v);
-        for (float& v : h) v = std::sqrt(v / mx);
-    }
+    binHistograms(histProxy_.data(), histProxyN_, histProxyCh_, histograms_);
 }
 
 // Snapshot a float [0,1] proxy of the source (~500k samples) once per load;
@@ -1190,8 +1157,8 @@ void MainWindow::buildHistProxy() {
     for (int64_t y = 0; y < info.height; ++y) {
         snap->store->readRect(Rect64{0, y, W, 1}, EdgePolicy::Clamp,
                               row.data());
-        for (int64_t x = 0; x < W; ++x) {
-            if ((y * W + x) % step != 0) continue;
+        // First sample index at or after this row's start, then every step.
+        for (int64_t x = (step - (y * W) % step) % step; x < W; x += step) {
             const uint16_t* s = row.data() + x * ch;
             float* d = histProxy_.data() + k * ch;
             for (int c = 0; c < ch; ++c) d[c] = s[c] / 65535.0f;
@@ -3521,6 +3488,18 @@ void MainWindow::exportImage() {
     connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
     form->addRow(bb);
     if (dlg.exec() != QDialog::Accepted) return;
+
+    // No transparency policy exists for a greyscale export of a source
+    // that carries alpha: refuse before any destination file is touched,
+    // matching openWriter's own refusal so the two can never disagree.
+    if (colour->currentIndex() == 1 && doc_->info().channels == 4) {
+        QMessageBox::warning(this, QStringLiteral("Export"),
+            QStringLiteral(
+                "Greyscale export has no transparency policy for this "
+                "image's alpha channel.\n\nFlatten against a matte, or "
+                "export in colour, before requesting a greyscale file."));
+        return;
+    }
 
     QString path = pathEdit->text().trimmed();
     if (path.isEmpty()) return;

@@ -2454,6 +2454,119 @@ void testTask31WriterFinalization() {
           std::string::npos);
 }
 
+// Task 32: openWriter's grayscale wrap previously fired only for
+// channels>=3, so an already-mono source ignored the requested gray
+// gamma entirely (the writer kept whatever ICC bytes it was handed and
+// never ran GrayConverter). It must now be invoked for channels==1 too,
+// embedding the REQUESTED output gray profile and actually converting a
+// tagged mono source through it. Separately, an RGBA source has no
+// defined transparency policy for a greyscale export and must refuse
+// before any destination file is created.
+void testTask32GrayscaleMonoAndAlphaPolicy() {
+    const auto stamp = std::chrono::steady_clock::now()
+                           .time_since_epoch()
+                           .count();
+    const auto tempPath = [&](const std::string& tag) {
+        return std::filesystem::temp_directory_path() /
+               ("grain_task32_" + tag + "_" + std::to_string(stamp) + ".tif");
+    };
+
+    // A mono source explicitly tagged at gray-gamma 2.2 (the Photoshop
+    // "Gray Gamma 2.2" convention), holding one non-trivial mid-gray
+    // sample so an actual transform is distinguishable from a pass-through.
+    const std::vector<uint8_t> srcGrayIcc = makeTestGrayIcc(2.2);
+    const float midGray = 0.5f;
+
+    const double gammas[] = {1.0, 1.8, 2.2};
+    std::vector<std::vector<uint8_t>> outIcc;
+    std::vector<float> outPixel;
+    for (double gamma : gammas) {
+        const auto path = tempPath("g" + std::to_string(gamma));
+        WriterOptions wopt;
+        wopt.bitDepth = 16;
+        wopt.compression = "none";
+        wopt.icc = srcGrayIcc; // already-mono source, ICC-tagged
+        wopt.grayscale = true;
+        wopt.grayGamma = gamma;
+        auto writer = openWriter(path.string(), 1, 1, 1, wopt);
+        writer->writeRows(1, &midGray);
+        writer->finish();
+        writer.reset();
+
+        auto reader = openTiffReader(path.string());
+        CHECK(reader->info().channels == 1);
+        outIcc.push_back(reader->info().icc);
+        // The embedded profile is the REQUESTED output gamma, not
+        // whatever was passed in as the source ICC — the previous bug
+        // left the writer's original opt.icc untouched for channels==1.
+        CHECK(reader->info().icc == screen::grayProfileIcc(gamma));
+        float px = -1.0f;
+        reader->readRows(1, &px);
+        outPixel.push_back(px);
+        reader.reset();
+        std::filesystem::remove(path);
+    }
+    CHECK(outIcc[0] != outIcc[1]);
+    CHECK(outIcc[1] != outIcc[2]);
+    // A tagged mono source actually runs the LCMS gray->gray transform
+    // (not a pass-through): re-encoding the same linear sample at gamma
+    // 1.0 vs. 2.2 must land far apart, not merely relabel the profile.
+    CHECK(std::abs(outPixel[0] - outPixel[2]) > 0.01f);
+
+    // An untagged mono source ("already IS working gray") still must not
+    // be skipped: the writer adapter still runs, still embeds the
+    // requested profile, and leaves the untransformed pass-through value
+    // intact by the documented policy.
+    for (double gamma : gammas) {
+        const auto path = tempPath("untagged_g" + std::to_string(gamma));
+        WriterOptions wopt;
+        wopt.bitDepth = 16;
+        wopt.compression = "none";
+        wopt.grayscale = true;
+        wopt.grayGamma = gamma;
+        auto writer = openWriter(path.string(), 1, 1, 1, wopt);
+        writer->writeRows(1, &midGray);
+        writer->finish();
+        writer.reset();
+        auto reader = openTiffReader(path.string());
+        CHECK(reader->info().icc == screen::grayProfileIcc(gamma));
+        float px = -1.0f;
+        reader->readRows(1, &px);
+        CHECK(std::abs(px - midGray) < 1e-3f);
+        reader.reset();
+        std::filesystem::remove(path);
+    }
+
+    // RGBA + grayscale must fail before any destination file is created:
+    // no alpha-dropping loop may silently proceed.
+    {
+        const auto rgbaPath = tempPath("rgba");
+        WriterOptions wopt;
+        wopt.grayscale = true;
+        wopt.grayGamma = 2.2;
+        CHECK(throwsException(
+            [&] { (void)openWriter(rgbaPath.string(), 1, 1, 4, wopt); }));
+        CHECK(!std::filesystem::exists(rgbaPath));
+    }
+    // RGB (channels==3) and RGBA-without-grayscale must remain unaffected.
+    {
+        const auto rgbPath = tempPath("rgb_still_ok");
+        WriterOptions wopt;
+        wopt.grayscale = true;
+        wopt.grayGamma = 2.2;
+        CHECK(!throwsException(
+            [&] { (void)openWriter(rgbPath.string(), 1, 1, 3, wopt); }));
+        std::filesystem::remove(rgbPath);
+        const auto rgbaColourPath = tempPath("rgba_colour_still_ok");
+        WriterOptions rgbaOpt;
+        rgbaOpt.grayscale = false;
+        CHECK(!throwsException([&] {
+            (void)openWriter(rgbaColourPath.string(), 1, 1, 4, rgbaOpt);
+        }));
+        std::filesystem::remove(rgbaColourPath);
+    }
+}
+
 void testTask28PngTransformContract() {
     const auto stamp = std::chrono::steady_clock::now()
                            .time_since_epoch()
@@ -3916,15 +4029,20 @@ void testTask21ExactSnapshotRegion() {
                             dst);
             }
             CHECK(got == want);
+            CHECK(regionStats.regionOnly);
             CHECK(regionStats.passesExecuted == exportStats.passesExecuted);
             CHECK(regionStats.checkpointsApplied ==
                   exportStats.checkpointsApplied);
             if (c.icc.empty()) {
                 CHECK(regionCm.toCalls == 0 && regionCm.fromCalls == 0);
             } else {
+                // Both boundaries still run, but only over what the region
+                // depends on (zero-margin layers: the region itself).
+                const int64_t area = region.width * region.height;
                 CHECK(regionCm.toCalls > 0 && regionCm.fromCalls > 0);
-                CHECK(regionCm.toPixels == exportCm.toPixels);
-                CHECK(regionCm.fromPixels == exportCm.fromPixels);
+                CHECK(regionCm.toPixels == area);
+                CHECK(regionCm.fromPixels == area);
+                CHECK(exportCm.toPixels == W * H);
             }
         }
     }
@@ -3942,6 +4060,139 @@ void testTask21ExactSnapshotRegion() {
             fakeStoreOptions(64), nullptr, &cm);
         CHECK(!got.empty());
         CHECK(cm.toCalls == 0 && cm.fromCalls == 0);
+    }
+}
+
+// The preview's exact path renders only what the region depends on. With
+// real neighbourhood models, original/composite routing, checkpoints, ICC
+// and base ops, every region — interior, touching each edge, a single
+// pixel — must equal the same rows of a full export bit for bit.
+void testRegionalSnapshotMatchesExport() {
+    constexpr int64_t W = 320, H = 240;
+    class TextureReader final : public ImageReader {
+    public:
+        TextureReader(int ch, std::vector<uint8_t> icc) {
+            info_.width = W;
+            info_.height = H;
+            info_.channels = ch;
+            info_.bitDepth = 16;
+            info_.icc = std::move(icc);
+            data_.resize(static_cast<size_t>(W) * H * ch);
+            for (int64_t y = 0; y < H; ++y)
+                for (int64_t x = 0; x < W; ++x)
+                    for (int c = 0; c < ch; ++c) {
+                        // Smooth ramps plus a hashed texture and a bright
+                        // blob, so halation/threshold models have work.
+                        const float ramp = static_cast<float>(x + 2 * y + 40 * c) /
+                                           static_cast<float>(W + 2 * H + 80);
+                        const uint32_t hsh = (static_cast<uint32_t>(x) * 2654435761u) ^
+                                             (static_cast<uint32_t>(y) * 40503u + c);
+                        const float tex = static_cast<float>(hsh % 997u) / 997.0f;
+                        const float dx = static_cast<float>(x - 200), dy = static_cast<float>(y - 70);
+                        const float blob = dx * dx + dy * dy < 900.0f ? 0.4f : 0.0f;
+                        const float v = std::clamp(0.6f * ramp + 0.2f * tex + blob, 0.0f, 1.0f);
+                        data_[(static_cast<size_t>(y) * W + x) * ch + c] =
+                            std::round(v * 65535.0f) / 65535.0f;
+                    }
+        }
+        const ImageInfo& info() const override { return info_; }
+        void readRows(int count, float* dst) override {
+            const size_t n = static_cast<size_t>(count) * W * info_.channels;
+            std::copy_n(data_.data() + pos_, n, dst);
+            pos_ += n;
+        }
+    private:
+        ImageInfo info_;
+        std::vector<float> data_;
+        size_t pos_ = 0;
+    };
+
+    // Default routing (every layer reads the original) and alternating
+    // composite routing (multi-pass: checkpoints, and later passes reading
+    // the retained original). Clarity's radius is shrunk so the grown
+    // source stays small enough for the regional path at this image size.
+    json single = json::parse(kPresetJson);
+    single["base"]["clarity"]["radius"] = 24;
+    json multi = single;
+    for (size_t i = 0; i < multi["grainLayers"].size(); ++i)
+        if (i % 2 == 1) multi["grainLayers"][i]["input"] = "composite";
+
+    const StoreBackendFactory stores = [] {
+        return std::unique_ptr<RasterStoreBackend>(new FakeMemoryBackend());
+    };
+    const std::vector<Rect64> regions = {
+        {140, 100, 40, 30},  // interior
+        {0, 0, 25, 20},      // top-left corner
+        {W - 31, H - 17, 31, 17}, // bottom-right corner
+        {0, 118, 12, 9},     // left edge
+        {150, 0, 20, 6},     // top edge
+        {197, 69, 1, 1},     // one pixel inside the bright blob
+    };
+    struct Case { int channels; std::vector<uint8_t> icc; };
+    const std::vector<Case> cases = {{3, {}}, {3, makeWideGamutRgbIcc()},
+                                     {1, makeTestGrayIcc(2.2)}};
+
+    for (const json* preset : {&single, &multi}) {
+        const GrainStack stack = loadStackFromJson(preset->dump());
+        const RenderPlan plan = makeRenderPlan(stack);
+        if (preset == &multi) CHECK(plan.passes.size() > 1);
+        for (const Case& c : cases) {
+            TextureReader decoded(c.channels, c.icc);
+            const auto snapshot = decodeSourceImage(decoded, stores);
+            const RenderExecutionOptions ro = fakeStoreOptions(64);
+
+            auto reader = openSnapshotReader(snapshot);
+            MemWriter full;
+            full.rowVals = static_cast<size_t>(W) * c.channels;
+            ColorManager cm(c.icc, c.channels);
+            executeRenderPlan(plan, stack, *reader, full, cm, ro);
+
+            int regionalRuns = 0;
+            for (const Rect64& r : regions) {
+                RenderExecutionStats st;
+                const std::vector<float> got =
+                    renderSnapshotRegion(snapshot, plan, stack, r, ro, &st);
+                bool equal = got.size() ==
+                             static_cast<size_t>(r.width * r.height * c.channels);
+                for (int64_t y = 0; y < r.height && equal; ++y) {
+                    const float* want = full.data.data() +
+                        ((r.y + y) * W + r.x) * c.channels;
+                    equal = std::equal(want, want + r.width * c.channels,
+                                       got.data() + y * r.width * c.channels);
+                }
+                CHECK(equal);
+                if (st.regionOnly) ++regionalRuns;
+            }
+            // The small regions really took the regional path.
+            CHECK(regionalRuns >= 4);
+        }
+    }
+
+    // A whole-image model still sees the whole image: the full plan runs.
+    {
+        GrainStack stack = loadStackFromJson(R"({"grainLayers":[
+            {"type":"voronoiStipple","parameters":{"spacing":8.0,"seed":3}}]})");
+        TextureReader decoded(3, {});
+        const auto snapshot = decodeSourceImage(decoded, stores);
+        const RenderPlan plan = makeRenderPlan(stack);
+        const RenderExecutionOptions ro = fakeStoreOptions(64);
+        auto reader = openSnapshotReader(snapshot);
+        MemWriter full;
+        full.rowVals = static_cast<size_t>(W) * 3;
+        ColorManager cm({}, 3);
+        executeRenderPlan(plan, stack, *reader, full, cm, ro);
+        const Rect64 r{100, 90, 30, 20};
+        RenderExecutionStats st;
+        const auto got = renderSnapshotRegion(snapshot, plan, stack, r, ro, &st);
+        CHECK(!st.regionOnly);
+        CHECK(st.globalSolvesExecuted == 1);
+        bool equal = true;
+        for (int64_t y = 0; y < r.height && equal; ++y) {
+            const float* want = full.data.data() + ((r.y + y) * W + r.x) * 3;
+            equal = std::equal(want, want + r.width * 3,
+                               got.data() + y * r.width * 3);
+        }
+        CHECK(equal);
     }
 }
 
@@ -6870,6 +7121,7 @@ int main() {
     testTask29TiffAlphaAssociation();
     testTask30RejectUnhandledOrientation();
     testTask31WriterFinalization();
+    testTask32GrayscaleMonoAndAlphaPolicy();
     testTask13HaloBudget();
     testTask14KernelSupport();
     testTask16VoronoiSolver();
@@ -6889,6 +7141,7 @@ int main() {
     testDeterminismAndTileInvariance();
     testRegionMatchesPipeline();
     testTask21ExactSnapshotRegion();
+    testRegionalSnapshotMatchesExport();
     testBasePointOps();
     testHighlightShadowRecovery();
     testHdrToning();

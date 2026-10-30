@@ -442,24 +442,33 @@ public:
 
 // A completely written RasterStore as a float plane. UNorm16 stores are
 // dequantized through Task 9's row helper; Float32 stores are read as-is.
+// The store holds the image rectangle whose top-left is (ox, oy); requests
+// are in image coordinates. For a whole-image store the store's own edge
+// clamp is the image clamp. For a regional store it is the same clamp as
+// long as every request stays inside the rectangle's context halo, which
+// regionalPassRects guarantees: a request can only fall outside the
+// rectangle past an image edge, where the rectangle itself ends.
 class StorePlane final : public PlaneSource {
 public:
-    explicit StorePlane(const RasterStore& s) : s_(s) {}
+    explicit StorePlane(const RasterStore& s, int64_t ox = 0, int64_t oy = 0)
+        : s_(s), ox_(ox), oy_(oy) {}
     void readRect(const Rect64& rect, float* dst) override {
         if (rect.width <= 0 || rect.height <= 0) return;
+        const Rect64 local{rect.x - ox_, rect.y - oy_, rect.width, rect.height};
         if (s_.format() == SampleFormat::Float32) {
-            s_.readRect(rect, EdgePolicy::Clamp, dst);
+            s_.readRect(local, EdgePolicy::Clamp, dst);
             return;
         }
         const size_t n = static_cast<size_t>(rect.width) * rect.height *
                          s_.channels();
         tmp_.resize(n);
-        s_.readRect(rect, EdgePolicy::Clamp, tmp_.data());
+        s_.readRect(local, EdgePolicy::Clamp, tmp_.data());
         dequantizeWorkingRow(tmp_.data(), dst, n);
     }
 
 private:
     const RasterStore& s_;
+    int64_t ox_, oy_;
     std::vector<uint16_t> tmp_;
 };
 
@@ -530,8 +539,10 @@ private:
 };
 
 // Padded luma (and optionally RGB) planes of one context image for one
-// band: rows y0-m .. y1+m, columns -m .. W+m, edge-clamped. Column 0 of the
-// plane is global column -m, so a tile's padded origin is plane column x0.
+// band of the pass rectangle [x0, x0+W): rows y0-m .. y1+m, columns
+// x0-m .. x0+W+m, edge-clamped. Column 0 of the plane is global column
+// x0-m, so a tile at global column tx has its padded origin at plane
+// column tx-x0.
 struct ContextPlanes {
     PlaneSource* plane = nullptr;
     bool built = false;
@@ -588,14 +599,14 @@ private:
 };
 
 void buildContextPlanes(ContextPlanes& cp, int m, bool wantColor, int64_t y0,
-                        int bh, int64_t W, int C) {
+                        int bh, int64_t x0, int64_t W, int C) {
     const size_t ps = static_cast<size_t>(W) + 2 * static_cast<size_t>(m);
     const size_t rows = static_cast<size_t>(bh) + 2 * static_cast<size_t>(m);
     cp.luma.resize(ps * rows);
     if (wantColor) cp.color.resize(ps * rows * 3);
     std::vector<float> rowbuf(ps * static_cast<size_t>(C));
     for (size_t r = 0; r < rows; ++r) {
-        cp.plane->readRect(Rect64{-m, y0 - m + static_cast<int64_t>(r),
+        cp.plane->readRect(Rect64{x0 - m, y0 - m + static_cast<int64_t>(r),
                                   static_cast<int64_t>(ps), 1},
                            rowbuf.data());
         float* ld = cp.luma.data() + r * ps;
@@ -740,28 +751,75 @@ void preflightApplyGrain(const GrainStack& stack, const ImageInfo& info,
                         info.channels, ro);
 }
 
-void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
-                       ImageReader& source, ImageWriter& dest,
-                       const ColorManager& cm, const RenderExecutionOptions& ro,
-                       RenderExecutionStats* stats) {
-    const PipelineOptions& opt = ro.pipeline;
-    const ImageInfo& info = source.info();
-    const int64_t W = info.width, H = info.height;
-    const int C = info.channels;
-    // Everything that can fail for lack of context or memory fails HERE,
-    // before the source is read or the destination written.
-    const RenderPreflight pre = preflightRenderPlan(plan, stack, W, H, C, ro);
+namespace {
 
-    RenderExecutionStats local;
-    RenderExecutionStats& S = stats ? *stats : local;
-    S = RenderExecutionStats{};
+bool planHasGlobalSolve(const RenderPlan& plan, const GrainStack& stack) {
+    for (const RenderPlanStage& st : plan.stages) {
+        if (st.kind != PlanStageKind::Model) continue;
+        const GrainLayer& l = stack.layers[st.layerIndex];
+        if (l.model && l.model->needsGlobalSolve()) return true;
+    }
+    return false;
+}
+
+// The image rectangle each pass of a regional execution must produce. The
+// last pass produces `region`; every earlier pass produces exactly what the
+// next one reads — that pass's output grown by its context margin, clipped
+// to the image (an edge-clamped read never leaves the clipped rectangle).
+// The extra final entry is the post-base source rectangle pass 0 reads. The
+// rectangles nest, so the source rectangle also covers every later pass
+// that reads the original.
+std::vector<Rect64> regionalPassRects(const RenderPreflight& pre,
+                                      const Rect64& region, int64_t W,
+                                      int64_t H) {
+    const size_t n = pre.passes.size();
+    std::vector<Rect64> rects(n + 1);
+    Rect64 r = region;
+    for (size_t p = n; p-- > 0;) {
+        rects[p] = r;
+        const int m = pre.passes[p].margin;
+        const int64_t x0 = std::max<int64_t>(0, r.x - m);
+        const int64_t y0 = std::max<int64_t>(0, r.y - m);
+        const int64_t x1 = std::min<int64_t>(W, r.x + r.width + m);
+        const int64_t y1 = std::min<int64_t>(H, r.y + r.height + m);
+        r = Rect64{x0, y0, x1 - x0, y1 - y0};
+    }
+    rects[n] = r;
+    return rects;
+}
+
+// Receives the final composite, `count` complete rows of the last pass
+// rectangle at a time, after the output colour boundary.
+using RowSink = std::function<void(int count, const float* rows)>;
+
+// The executor behind executeRenderPlan and renderSnapshotRegion.
+//
+// Whole-image (rects empty): pass 0 streams the post-base source from
+// `source`, and every pass covers the full image — the export path.
+// Regional (rects from regionalPassRects): `regionSource` already holds the
+// post-base source over rects.back(), and pass p covers only rects[p].
+// Tiles, bands and context planes are laid out from each pass rectangle's
+// origin; models see global coordinates and the full image size either
+// way, so every pixel inside the region is computed from identical inputs.
+void runRenderPlan(const RenderPlan& plan, const GrainStack& stack,
+                   const RenderPreflight& pre, int64_t W, int64_t H, int C,
+                   ImageReader* source,
+                   std::unique_ptr<RasterStore> regionSource,
+                   const std::vector<Rect64>& rects, const RowSink& sink,
+                   const ColorManager& cm, const RenderExecutionOptions& ro,
+                   RenderExecutionStats& S) {
+    const PipelineOptions& opt = ro.pipeline;
+    const bool regional = !rects.empty();
+    const Rect64 fullRect{0, 0, W, H};
+    const Rect64 srcRect = regional ? rects.back() : fullRect;
+
     int liveStores = 0;
-    auto newStore = [&](SampleFormat fmt) {
+    auto newStore = [&](SampleFormat fmt, const Rect64& r) {
         std::unique_ptr<RasterStoreBackend> backend =
             ro.scratchBackend ? ro.scratchBackend()
                               : std::make_unique<TempFileBackend>();
         auto store = std::make_unique<RasterStore>(
-            W, H, C, fmt, std::move(backend), ro.scratchPageRows,
+            r.width, r.height, C, fmt, std::move(backend), ro.scratchPageRows,
             ro.scratchCacheBudgetBytes);
         ++S.storesCreated;
         S.peakLiveStores = std::max(S.peakLiveStores, ++liveStores);
@@ -784,14 +842,27 @@ void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
     const size_t lastSourcePass = pre.lastSourcePass;
 
     std::unique_ptr<RasterStore> sourceStore, inputStore;
-    if (needSourceStore) {
-        sourceStore = newStore(SampleFormat::Float32);
+    std::unique_ptr<StreamPlane> stream;
+    if (regional) {
+        if (!regionSource)
+            throw std::logic_error("executeRenderPlan: regional run without a source");
+        sourceStore = std::move(regionSource);
+        ++S.storesCreated;
+        S.peakLiveStores = std::max(S.peakLiveStores, ++liveStores);
         S.sourceMaterialised = true;
+    } else {
+        if (needSourceStore) {
+            sourceStore = newStore(SampleFormat::Float32, fullRect);
+            S.sourceMaterialised = true;
+        }
+        stream = std::make_unique<StreamPlane>(*source, cm, stack.pointOps,
+                                               sourceStore.get());
     }
-    StreamPlane stream(source, cm, stack.pointOps, sourceStore.get());
+    Rect64 inputRect = fullRect; // the rectangle inputStore holds
 
     for (size_t pass = 0; pass < nPasses; ++pass) {
         const bool last = pass + 1 == nPasses;
+        const Rect64 A = regional ? rects[pass] : fullRect;
         const uint32_t firstStage =
             plan.passes.empty() ? 0 : plan.passes[pass].firstStage;
         const uint32_t stageCount =
@@ -807,13 +878,21 @@ void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
         const int tile = pp.tile;
 
         std::unique_ptr<StorePlane> inStore, srcStore;
-        PlaneSource* inPlane = &stream;
-        PlaneSource* srcPlane = &stream;
+        PlaneSource* inPlane = stream.get();
+        PlaneSource* srcPlane = stream.get();
+        if (regional && pass == 0) {
+            // The materialised source is pass 0's input and its original.
+            srcStore = std::make_unique<StorePlane>(*sourceStore, srcRect.x,
+                                                    srcRect.y);
+            inPlane = srcPlane = srcStore.get();
+        }
         if (pass > 0) {
-            inStore = std::make_unique<StorePlane>(*inputStore);
+            inStore = std::make_unique<StorePlane>(*inputStore, inputRect.x,
+                                                   inputRect.y);
             inPlane = inStore.get();
             if (sourceStore) {
-                srcStore = std::make_unique<StorePlane>(*sourceStore);
+                srcStore = std::make_unique<StorePlane>(*sourceStore, srcRect.x,
+                                                        srcRect.y);
                 srcPlane = srcStore.get();
             }
         }
@@ -838,6 +917,9 @@ void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
                 break;
             }
         }
+        if (passHasGlobal && regional)
+            throw std::logic_error(
+                "executeRenderPlan: a whole-image solve cannot run regionally");
         std::unique_ptr<StorePlane> passStore;
         if (passHasGlobal && pass == 0) {
             if (!sourceStore)
@@ -846,8 +928,8 @@ void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
                     "materialised source");
             for (int64_t y = 0; y < H;) {
                 const int64_t yn = std::min<int64_t>(y + tile, H);
-                stream.extendTo(yn);
-                stream.discardBefore(yn);
+                stream->extendTo(yn);
+                stream->discardBefore(yn);
                 y = yn;
             }
             passStore = std::make_unique<StorePlane>(*sourceStore);
@@ -870,18 +952,23 @@ void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
             ++S.globalSolvesExecuted;
         }
         std::unique_ptr<RasterStore> outStore;
-        if (!last) outStore = newStore(SampleFormat::UNorm16);
+        if (!last) outStore = newStore(SampleFormat::UNorm16, A);
         ++S.passesExecuted;
 
-        std::vector<float> band(static_cast<size_t>(W) * tile * C);
+        // Bands and tiles are laid out from the pass rectangle's origin;
+        // `band` rows are A.width wide and a tile at global column x0 sits
+        // at band column x0 - A.x.
+        const int64_t AW = A.width;
+        std::vector<float> band(static_cast<size_t>(AW) * tile * C);
         std::vector<uint16_t> qrows;
         ContextPlanes ctx[2];
 
-        for (int64_t y0 = 0; y0 < H; y0 += tile) {
-            const int64_t y1 = std::min<int64_t>(y0 + tile, H);
+        const int64_t AEnd = A.y + A.height;
+        for (int64_t y0 = A.y; y0 < AEnd; y0 += tile) {
+            const int64_t y1 = std::min<int64_t>(y0 + tile, AEnd);
             const int bh = static_cast<int>(y1 - y0);
-            if (pass == 0) stream.extendTo(y1 + m);
-            inPlane->readRect(Rect64{0, y0, W, bh}, band.data());
+            if (pass == 0 && stream) stream->extendTo(y1 + m);
+            inPlane->readRect(Rect64{A.x, y0, AW, bh}, band.data());
             ctx[0].built = ctx[1].built = false;
 
             auto planesFor = [&](PlaneSource* plane) -> ContextPlanes& {
@@ -894,21 +981,21 @@ void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
                     slot->plane = plane;
                 }
                 if (!slot->built)
-                    buildContextPlanes(*slot, m, wantColor, y0, bh, W, C);
+                    buildContextPlanes(*slot, m, wantColor, y0, bh, A.x, AW, C);
                 return *slot;
             };
 
             auto runTiles = [&](auto&& body) {
-                const int tilesX = static_cast<int>((W + tile - 1) / tile);
+                const int tilesX = static_cast<int>((AW + tile - 1) / tile);
                 std::atomic<int> next{0};
                 const int n = std::min(pp.workers, tilesX);
                 runWorkers(n, [&](std::stop_token stoken) {
                     std::vector<float> grainBuf, lumaBuf;
                     for (int t = next.fetch_add(1); t < tilesX; t = next.fetch_add(1)) {
                         if (stoken.stop_requested()) return;
-                        const int64_t x0 = static_cast<int64_t>(t) * tile;
-                        const int tw = static_cast<int>(std::min<int64_t>(tile, W - x0));
-                        body(x0, tw, grainBuf, lumaBuf);
+                        const int64_t bx = static_cast<int64_t>(t) * tile;
+                        const int tw = static_cast<int>(std::min<int64_t>(tile, AW - bx));
+                        body(bx, tw, grainBuf, lumaBuf);
                     }
                 });
             };
@@ -920,8 +1007,8 @@ void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
                 if (st.kind == PlanStageKind::Adjustment) {
                     if (C == 1 && !layer.adjustment->supportsMonochrome())
                         continue; // explicit unsupported capability
-                    runTiles([&](int64_t x0, int tw, std::vector<float>&, std::vector<float>&) {
-                        applyAdjustmentToTile(layer, band.data(), W, bh, x0, tw, C);
+                    runTiles([&](int64_t bx, int tw, std::vector<float>&, std::vector<float>&) {
+                        applyAdjustmentToTile(layer, band.data(), AW, bh, bx, tw, C);
                     });
                     continue;
                 }
@@ -935,17 +1022,18 @@ void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
                 const int mm = stageMargin[k];
                 const bool wantsColor = mm > 0 && layer.model->wantsColorContext() &&
                                         !cp.color.empty();
-                const int ps = static_cast<int>(W) + 2 * m;
-                runTiles([&](int64_t x0, int tw, std::vector<float>& grainBuf,
+                const int ps = static_cast<int>(AW) + 2 * m;
+                runTiles([&](int64_t bx, int tw, std::vector<float>& grainBuf,
                              std::vector<float>& lumaBuf) {
                     grainBuf.resize(static_cast<size_t>(tw) * bh * 3);
-                    RenderRegion region{x0, y0, tw, bh, W, H};
+                    // Models always see global coordinates and the full image.
+                    RenderRegion region{A.x + bx, y0, tw, bh, W, H};
                     const float* lumaPtr;
                     if (mm > 0) {
                         region.lumaMargin = m;
                         region.lumaStride = ps;
-                        lumaPtr = cp.luma.data() + x0;
-                        if (wantsColor) region.colorCtx = cp.color.data() + x0 * 3;
+                        lumaPtr = cp.luma.data() + bx;
+                        if (wantsColor) region.colorCtx = cp.color.data() + bx * 3;
                     } else {
                         // Zero-margin model: an unpadded luma tile of the
                         // SELECTED context — never the running composite
@@ -957,7 +1045,7 @@ void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
                             for (int xx = 0; xx < tw; ++xx)
                                 lumaBuf[static_cast<size_t>(yy) * tw + xx] =
                                     cp.luma[static_cast<size_t>(yy + m) * ps +
-                                            static_cast<size_t>(x0 + xx + m)];
+                                            static_cast<size_t>(bx + xx + m)];
                         lumaPtr = lumaBuf.data();
                     }
                     // The adapter contract: never less context than declared.
@@ -972,16 +1060,16 @@ void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
                                                         grainBuf.data());
                     else
                         layer.model->render(region, lumaPtr, grainBuf.data());
-                    blendGrainIntoTile(layer, band.data(), W, bh, x0, tw, C,
+                    blendGrainIntoTile(layer, band.data(), AW, bh, bx, tw, C,
                                        grainBuf.data());
                 });
             }
 
-            const size_t nSamples = static_cast<size_t>(W) * bh * C;
+            const size_t nSamples = static_cast<size_t>(AW) * bh * C;
             if (last) {
                 // The output colour boundary: once, on the final composite.
-                fromWorkingEncoded(cm, band.data(), static_cast<int>(W * bh), C);
-                dest.writeRows(bh, band.data());
+                fromWorkingEncoded(cm, band.data(), static_cast<int>(AW * bh), C);
+                sink(bh, band.data());
             } else {
                 // The checkpoint: quantize on write, dequantize on read
                 // (Task 9's rule) — no profile transform, alpha included.
@@ -992,16 +1080,41 @@ void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
             noteResident(inputStore.get());
             noteResident(sourceStore.get());
             noteResident(outStore.get());
-            if (pass == 0) stream.discardBefore(std::max<int64_t>(0, y1 - m));
-            if (opt.progress) opt.progress(y1, H);
+            if (pass == 0 && stream)
+                stream->discardBefore(std::max<int64_t>(0, y1 - m));
+            if (opt.progress) opt.progress(y1 - A.y, A.height);
         }
 
         // Discard what the plan proves is no longer needed.
         release(inputStore);
         inputStore = std::move(outStore);
+        inputRect = A;
         if (pass >= lastSourcePass) release(sourceStore);
         if (!last) ++S.checkpointsApplied;
     }
+}
+
+} // namespace
+
+void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
+                       ImageReader& source, ImageWriter& dest,
+                       const ColorManager& cm, const RenderExecutionOptions& ro,
+                       RenderExecutionStats* stats) {
+    const ImageInfo& info = source.info();
+    const int64_t W = info.width, H = info.height;
+    const int C = info.channels;
+    // Everything that can fail for lack of context or memory fails HERE,
+    // before the source is read or the destination written.
+    const RenderPreflight pre = preflightRenderPlan(plan, stack, W, H, C, ro);
+
+    RenderExecutionStats local;
+    RenderExecutionStats& S = stats ? *stats : local;
+    S = RenderExecutionStats{};
+    runRenderPlan(plan, stack, pre, W, H, C, &source, nullptr, {},
+                  [&dest](int count, const float* rows) {
+                      dest.writeRows(count, rows);
+                  },
+                  cm, ro, S);
 }
 
 std::vector<float>
@@ -1012,15 +1125,17 @@ renderSnapshotRegion(std::shared_ptr<const SourceImage> snapshot,
                      const ColorManager* colorManager) {
     if (!snapshot || !snapshot->store)
         throw std::invalid_argument("renderSnapshotRegion: no snapshot");
-    const ImageInfo& info = snapshot->info;
+    const ImageInfo info = snapshot->info;
+    const int64_t W = info.width, H = info.height;
+    const int C = info.channels;
     if (region.width <= 0 || region.height <= 0 || region.x < 0 ||
-        region.y < 0 || region.x + region.width > info.width ||
-        region.y + region.height > info.height)
+        region.y < 0 || region.x + region.width > W ||
+        region.y + region.height > H)
         throw std::invalid_argument(
             "renderSnapshotRegion: region is outside the snapshot");
 
     const size_t samples =
-        static_cast<size_t>(region.width) * region.height * info.channels;
+        static_cast<size_t>(region.width) * region.height * C;
     std::vector<float> result(samples);
 
     // The export identity contract bypasses both ICC boundaries. Preserve it
@@ -1033,43 +1148,92 @@ renderSnapshotRegion(std::shared_ptr<const SourceImage> snapshot,
         return result;
     }
 
-    class RegionWriter final : public ImageWriter {
-    public:
-        RegionWriter(const ImageInfo& info, Rect64 region,
-                     std::vector<float>& result)
-            : info_(info), region_(region), result_(result) {}
-
-        void writeRows(int count, const float* src) override {
-            const int C = info_.channels;
-            for (int r = 0; r < count; ++r) {
-                const int64_t y = row_ + r;
-                if (y < region_.y || y >= region_.y + region_.height) continue;
-                const float* s =
-                    src + (static_cast<size_t>(r) * info_.width + region_.x) * C;
-                float* d = result_.data() +
-                           static_cast<size_t>(y - region_.y) * region_.width * C;
-                std::copy_n(s, static_cast<size_t>(region_.width) * C, d);
-            }
-            row_ += count;
-        }
-        void finish() override {}
-        int64_t rowsWritten() const { return row_; }
-
-    private:
-        ImageInfo info_;
-        Rect64 region_;
-        std::vector<float>& result_;
-        int64_t row_ = 0;
-    } writer(info, region, result);
-
-    auto reader = openSnapshotReader(std::move(snapshot));
+    const RenderPreflight pre = preflightRenderPlan(plan, stack, W, H, C, ro);
     std::unique_ptr<ColorManager> owned;
     if (!colorManager) {
-        owned = std::make_unique<ColorManager>(info.icc, info.channels);
+        owned = std::make_unique<ColorManager>(info.icc, C);
         colorManager = owned.get();
     }
-    executeRenderPlan(plan, stack, *reader, writer, *colorManager, ro, stats);
-    if (writer.rowsWritten() != info.height)
+    RenderExecutionStats local;
+    RenderExecutionStats& S = stats ? *stats : local;
+    S = RenderExecutionStats{};
+
+    // Only the pixels the region depends on are rendered: each pass covers
+    // its successor's rectangle grown by the context margin. Whole-image
+    // models need the complete image by definition, and when the grown
+    // source covers most of the image anyway, streaming the whole export is
+    // cheaper than materialising the rectangle — both run the full plan and
+    // keep only the region's rows.
+    std::vector<Rect64> rects;
+    if (!planHasGlobalSolve(plan, stack)) {
+        rects = regionalPassRects(pre, region, W, H);
+        const Rect64& src = rects.back();
+        if (2 * static_cast<double>(src.width) * static_cast<double>(src.height) >
+            static_cast<double>(W) * static_cast<double>(H))
+            rects.clear();
+    }
+
+    if (!rects.empty()) {
+        // The post-base source over the grown rectangle: exactly the sample
+        // conversion of the snapshot reader, the input colour boundary and
+        // BasePointOps, all per-pixel, so each value equals the streamed one.
+        const Rect64 src = rects.back();
+        auto sourceStore = std::make_unique<RasterStore>(
+            src.width, src.height, C, SampleFormat::Float32,
+            ro.scratchBackend ? ro.scratchBackend()
+                              : std::make_unique<TempFileBackend>(),
+            ro.scratchPageRows, ro.scratchCacheBudgetBytes);
+        const int chunk = std::max(1, ro.scratchPageRows);
+        std::vector<uint16_t> encoded;
+        std::vector<float> rows;
+        for (int64_t y = 0; y < src.height; y += chunk) {
+            const int n = static_cast<int>(std::min<int64_t>(chunk, src.height - y));
+            const size_t count = static_cast<size_t>(n) * src.width * C;
+            encoded.resize(count);
+            rows.resize(count);
+            snapshot->store->readRect(Rect64{src.x, src.y + y, src.width, n},
+                                      EdgePolicy::Clamp, encoded.data());
+            for (size_t i = 0; i < count; ++i)
+                rows[i] = encoded[i] * (1.0f / 65535.0f); // == SnapshotReader
+            const int pixels = static_cast<int>(static_cast<int64_t>(n) * src.width);
+            toWorkingEncoded(*colorManager, rows.data(), pixels, C);
+            stack.pointOps.apply(rows.data(), pixels, C);
+            sourceStore->writeRows(n, rows.data());
+        }
+
+        S.regionOnly = true;
+        int64_t row = 0;
+        runRenderPlan(plan, stack, pre, W, H, C, nullptr, std::move(sourceStore),
+                      rects,
+                      [&](int count, const float* rowsOut) {
+                          std::copy_n(rowsOut, static_cast<size_t>(count) * region.width * C,
+                                      result.data() + static_cast<size_t>(row) *
+                                                          region.width * C);
+                          row += count;
+                      },
+                      *colorManager, ro, S);
+        if (row != region.height)
+            throw std::logic_error(
+                "renderSnapshotRegion: executor did not write the full region");
+        return result;
+    }
+
+    auto reader = openSnapshotReader(std::move(snapshot));
+    int64_t row = 0;
+    runRenderPlan(plan, stack, pre, W, H, C, reader.get(), nullptr, {},
+                  [&](int count, const float* rowsOut) {
+                      for (int r = 0; r < count; ++r) {
+                          const int64_t y = row + r;
+                          if (y < region.y || y >= region.y + region.height) continue;
+                          std::copy_n(rowsOut + (static_cast<size_t>(r) * W + region.x) * C,
+                                      static_cast<size_t>(region.width) * C,
+                                      result.data() + static_cast<size_t>(y - region.y) *
+                                                          region.width * C);
+                      }
+                      row += count;
+                  },
+                  *colorManager, ro, S);
+    if (row != H)
         throw std::logic_error(
             "renderSnapshotRegion: executor did not write the full image");
     return result;

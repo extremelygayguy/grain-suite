@@ -38,7 +38,7 @@ contract whose implementation or focused assertion is still absent.
 | 29 | SOURCE CHECKED | `testTask29TiffAlphaAssociation` covers associated/unassociated RGBA at 8/16-bit, alpha-zero normalization, invalid channel metadata, and straight-alpha writer tagging. |
 | 30 | SOURCE CHECKED | `testTask30RejectUnhandledOrientation` covers TIFF and little/big-endian JPEG EXIF orientations 1–8, missing EXIF, malformed bounds, and top-left output metadata. |
 | 31 | SOURCE CHECKED | `testTask31WriterFinalization` plus GUI staged-export fixtures inject TIFF flush and PNG flush/close failures, prove errors propagate, preserve prior destinations, and verify idempotent cleanup. |
-| 32 | SOURCE CHECKED | `testGrayscaleExport`, `testGrayAndAlphaChannels`: gamma choices and gray/alpha policy. |
+| 32 | SOURCE CHECKED, EXECUTED | `testGrayscaleExport`, `testGrayAndAlphaChannels` cover the underlying GrayConverter; `testTask32GrayscaleMonoAndAlphaPolicy` covers the actual defect (openWriter's grayscale wrap previously skipped channels==1): mono export now runs the requested-gamma conversion and embeds the matching profile for grayGamma 1.0/1.8/2.2, tagged and untagged sources, and RGBA+grayscale now refuses before any destination file is created. |
 | 33 | BLOCKED | No focused CLI alias matrix covers source/output and companion-output collisions transactionally. |
 | 34 | BLOCKED | No concurrent LRE handoff fixture proves each request owns a distinct completed immutable artifact. |
 | 35 | BLOCKED | No focused spectral plan/scratch allocation fault-injection assertion. |

@@ -69,6 +69,85 @@ test's presence in source is never recorded as a passing execution.
 
 These are local macOS results, not a cross-platform bit-identity claim.
 
+## Task 32 verification (2026-09-20)
+
+Executed in a disposable Linux (Ubuntu 24.04, x86_64) cloud build, not on
+the native macOS host used for every verification above -- flagged in its
+own section, not folded into the "local macOS results" table above, so it
+is never mistaken for a same-platform re-run.
+
+Two pre-existing, Linux-only portability issues (unrelated to Task 32 and
+outside its file list) blocked configuring `graincore` as shipped:
+`src/core/resource_limits.h`'s `size_t`/`uint64_t` `checkedAdd`/`checkedMul`
+overloads collide on LP64 Linux, where both typedefs name the same
+underlying type (distinct types on Apple's toolchain); `src/screen/screen.h`
+relies on a transitive `<memory>` include that libc++ provides but
+libstdc++ does not. Both were patched **only in a disposable copy of the
+tree used for this one build** (never written back to the repository), so
+the actual Task 32 diff compiled and ran unmodified. Neither file is part
+of Task 32's scope and neither was touched in the repository. Qt6 was not
+installed in this sandbox, so `GrainStudio`, `grain_ui_tests`, and
+`lre_ui_tests` were not built or run here; the GUI-side refusal added to
+`src/gui/main_window.cpp` is source-inspected only for this task.
+
+| Check | Result | Evidence boundary |
+|---|---|---|
+| `cmake -G Ninja ... && ninja grain_tests tile_tests` (disposable Linux copy; Task 32 diff unmodified) | PASS | `graincore`, `grain_tests`, and `tile_tests` compiled and linked; only the two unrelated files above were patched, and only in the disposable copy. |
+| `./tile_tests` | PASS | Printed `tile_tests: all passed`. |
+| `./grain_tests` | PASS | Printed `all tests passed`, including the new `testTask32GrayscaleMonoAndAlphaPolicy`: mono export at grayGamma 1.0/1.8/2.2 (tagged and untagged sources) embedded the requested output profile and, for a tagged source, produced distinct pixel encodings per gamma; RGBA+grayscale threw before any destination file existed on disk; RGB and non-grayscale RGBA export were unaffected. |
+| `git diff --check` (actual repository) | PASS | No whitespace errors in the Task 32 diff. |
+| `python3 tools/audit_static.py --repo . --check` (actual repository) | PASS | 195 source/text files hashed, 23 preset JSON fixtures parsed, static source checks OK. |
+
+The `exportImage()` refusal was not exercised through the live Qt export
+dialog in this run. It is a one-line early-return that mirrors the
+existing validation block immediately above it in the same function
+(the suffix/overwrite checks), and it deliberately matches `openWriter`'s
+own refusal message so GUI and core can never disagree about when
+grayscale+alpha is rejected.
+
+## Regional exact preview (2026-09-24)
+
+Native macOS (arm64, Release). The exact preview refine called
+`renderSnapshotRegion`, which executed the whole plan over the full image
+and discarded rows outside the viewport, so a 1200 × 800 refine of a
+102 MP source cost as much as a full export. It now renders only what the
+region depends on (each pass covers the next pass's rectangle grown by its
+context margin); plans with a whole-image solve, or regions whose grown
+source exceeds half the image, still run the full plan. Load histograms
+now bin the existing ~500k-sample proxy instead of colour-converting every
+source pixel.
+
+| Check | Result | Evidence boundary |
+|---|---|---|
+| Build `grain_tests`, `GrainStudio`, `grain_ui_tests` | PASS | Executor refactor (per-pass rectangles shared by export and preview) compiled across all targets. |
+| `./build/grain_tests` | PASS | Printed `all tests passed`, including new `testRegionalSnapshotMatchesExport`: six regions (interior, corners, edges, one pixel) × default and composite-routed test preset × untagged RGB, wide-gamut RGB ICC and gray ICC matched export rows exactly; a Voronoi global-solve stack fell back to the full plan and matched. |
+| `QT_QPA_PLATFORM=offscreen ./build/grain_ui_tests` | PASS | Existing GUI assertions remained green. |
+| Scratch harness, `fuji-gfx-102mp.raf`, 1200 × 800 centre region | PASS | Portra 400: 9.66 s → 0.24 s. Region output was bit-identical to the same crop of a full render for Portra 400, Cinestill, Bonkers Halation Stip and Silver Halide. |
+| `git diff --check` and `python3 tools/audit_static.py --repo . --check` | PASS | No whitespace errors; static source checks OK. |
+
+Not observed: the live GrainStudio window was not driven for this change.
+Fit-view refines still render every source pixel (as the pre-Task-21 slab
+renderer also did), so they remain proportional to image size.
+
+## Fit-view render speed (2026-09-24)
+
+Native macOS (arm64, Release). Profiling a full-image render showed
+film-grain time dominated by libm `sinf`/`cosf`/`logf` inside Box-Muller,
+and halation by its clamped scalar convolution. `core/rng.h` now uses
+inline log / cos(2πu) approximations (max abs difference from libm
+Box-Muller 5.8e-7 over the full 24-bit input grid); per the owner, old
+presets are not required to reproduce old exports bit-for-bit. Halation
+reads only its own K-pixel support (not the wider shared pass margin),
+skips `pow` for knee 1, and runs a vectorised tap-outer convolution; each
+pixel sums its taps in the original order.
+
+| Check | Result | Evidence boundary |
+|---|---|---|
+| Build all targets | PASS | `rng.h` and `halation.cpp` changes compiled; `-Rpass=loop-vectorize` reports every halation pixel loop vectorised (width 4). |
+| `./build/grain_tests` | PASS | Printed `all tests passed`, including tile invariance and `testRegionalSnapshotMatchesExport`. |
+| `QT_QPA_PLATFORM=offscreen ./build/grain_ui_tests` | PASS | Existing GUI assertions remained green. |
+| Scratch harness, `fuji-gfx-102mp.raf`, full-image render | PASS | Portra 400 10.2 → 4.4 s; Cinestill 25.2 → 7.2 s; Bonkers Halation Stip 29.7 → 16.1 s; Silver Halide 3.4 → 3.5 s (unchanged model). 1200 × 800 region crops remained bit-identical to the full render for all four. |
+
 ## Static closure result
 
 `python3 tools/audit_static.py --repo . --check` completed successfully.

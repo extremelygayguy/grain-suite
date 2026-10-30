@@ -63,6 +63,8 @@ struct RenderExecutionStats {
     int checkpointsApplied = 0;   // pass boundaries (UNorm16 round trips)
     bool sourceMaterialised = false; // post-base source kept for later passes
     int globalSolvesExecuted = 0; // whole-image model solves (Task 18)
+    bool regionOnly = false; // renderSnapshotRegion rendered only what the
+                             // region depends on, not the whole image
 };
 
 // What executing a plan will need, decided before any pixel is touched.
@@ -126,8 +128,12 @@ void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
 // as export, but retains only `region` from the immutable document snapshot.
 // Returned samples are in the source/output encoding (before any display
 // transform), interleaved with snapshot->info.channels values per pixel.
-// The full plan is deliberately executed so whole-image models see the same
-// source and solve state as export; the writer discards rows outside region.
+// Only the pixels the region depends on are rendered: every pass covers
+// the next pass's rectangle grown by its context margin (clipped to the
+// image), so the result is bit-identical to export at a cost proportional
+// to the region. A plan with a whole-image model (global solve), or a region
+// whose grown source covers over half the image, runs the full plan instead
+// and keeps only the region's rows.
 // Tests may supply a ColorManager to observe boundary calls; otherwise one is
 // constructed from the snapshot's embedded profile.
 std::vector<float>
