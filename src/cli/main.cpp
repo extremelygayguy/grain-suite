@@ -32,6 +32,8 @@ Usage:
       --grain-plate <path>  also export the grain alone over mid-gray
       --tile <n>            processing tile size (default 512)
       --threads <n>         worker threads (default: all cores)
+      --memory-budget <MB>  per-stage working-memory budget (default 4096)
+      --scratch-budget <MB> accepted but not yet enforced (see below)
 
   graingen plate -o <out.tif|png> -p <preset.json> --width <n> --height <n>
       Render a standalone grain plate for external compositing.
@@ -43,6 +45,16 @@ Presets are JSON grain stacks; see presets/ for examples. Phase 1 models:
 filmGrain, stochastic, spectral.
 )";
 
+// Whole-token unsigned megabyte count; rejects empty, signs and junk.
+uint64_t parseMegabytes(const std::string& s, const char* name) {
+    if (s.empty() || s.find_first_not_of("0123456789") != std::string::npos)
+        throw std::runtime_error(std::string(name) + " needs a whole number of megabytes");
+    const uint64_t v = std::stoull(s);
+    if (v > (uint64_t(1) << 40))
+        throw std::runtime_error(std::string(name) + " is too large");
+    return v;
+}
+
 struct Args {
     std::string cmd;
     std::string input, output, preset, grainPlate;
@@ -52,6 +64,8 @@ struct Args {
     float opacityScale = 1.0f;
     int tile = 512;
     int threads = 0;
+    uint64_t memoryBudgetMb = 0;  // 0 = pipeline default
+    uint64_t scratchBudgetMb = 0; // 0 = unlimited
     std::string rawHighlight;
     bool gray = false;
     float grayGamma = 2.2f;
@@ -80,6 +94,17 @@ Args parseArgs(int argc, char** argv) {
         else if (k == "--grain-plate") a.grainPlate = need(k.c_str());
         else if (k == "--tile") a.tile = parseStrictInt(need(k.c_str()), "--tile");
         else if (k == "--threads") a.threads = parseStrictInt(need(k.c_str()), "--threads");
+        else if (k == "--memory-budget")
+            a.memoryBudgetMb = parseMegabytes(need(k.c_str()), "--memory-budget");
+        else if (k == "--scratch-budget") {
+            a.scratchBudgetMb = parseMegabytes(need(k.c_str()), "--scratch-budget");
+            // Refusing a flag someone asked for is worse than admitting it
+            // does nothing. The RasterStore backends take a scratch limit
+            // per store and nothing on this path can reach it yet.
+            std::fprintf(stderr,
+                         "note: --scratch-budget is accepted but not yet "
+                         "enforced; scratch files use the pipeline default\n");
+        }
         else if (k == "--raw-highlight") a.rawHighlight = need(k.c_str());
         else if (k == "--gray" || k == "--grayscale") a.gray = true;
         else if (k == "--gray-gamma")
@@ -95,6 +120,11 @@ Args parseArgs(int argc, char** argv) {
     if (a.width < 0) throw std::invalid_argument("--width must not be negative");
     if (a.height < 0) throw std::invalid_argument("--height must not be negative");
     return a;
+}
+
+// The context-memory cap applyGrain honours; 0 keeps the pipeline default.
+uint64_t maxContextBytes(const Args& a) {
+    return a.memoryBudgetMb ? a.memoryBudgetMb << 20 : kDefaultMaxContextBytes;
 }
 
 PipelineOptions pipelineOptions(const Args& a) {
@@ -146,7 +176,7 @@ int cmdApply(const Args& a) {
 
     // Refuse a plan whose declared context cannot fit BEFORE the output file
     // is created or truncated.
-    preflightApplyGrain(stack, info, pipelineOptions(a));
+    preflightApplyGrain(stack, info, pipelineOptions(a), maxContextBytes(a));
 
     WriterOptions wopt;
     wopt.bitDepth = a.bitDepth ? a.bitDepth : info.bitDepth;
@@ -160,7 +190,8 @@ int cmdApply(const Args& a) {
     ColorManager cm(info.icc, info.channels);
 
     auto t0 = std::chrono::steady_clock::now();
-    applyGrain(*reader, *writer, stack, cm, pipelineOptions(a));
+    applyGrain(*reader, *writer, stack, cm, pipelineOptions(a),
+               maxContextBytes(a));
     writer->finish();
     auto dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0);
     std::fprintf(stderr, "wrote %s (%d-bit) in %.1fs\n", a.output.c_str(),

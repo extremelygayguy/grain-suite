@@ -742,11 +742,13 @@ RenderPreflight preflightRenderPlan(const RenderPlan& plan, const GrainStack& st
 }
 
 void preflightApplyGrain(const GrainStack& stack, const ImageInfo& info,
-                         const PipelineOptions& options) {
+                         const PipelineOptions& options,
+                         uint64_t maxContextBytes) {
     validatePipelineOptions(options);
     if (isEffectiveIdentity(stack)) return; // streams straight through: no context
     RenderExecutionOptions ro;
     ro.pipeline = options;
+    ro.maxContextBytes = maxContextBytes;
     preflightRenderPlan(makeRenderPlan(stack), stack, info.width, info.height,
                         info.channels, ro);
 }
@@ -1241,7 +1243,7 @@ renderSnapshotRegion(std::shared_ptr<const SourceImage> snapshot,
 
 void applyGrain(ImageReader& reader, ImageWriter& writer,
                 const GrainStack& stack, const ColorManager& cm,
-                const PipelineOptions& opt) {
+                const PipelineOptions& opt, uint64_t maxContextBytes) {
     // Reject an out-of-domain tileSize/threads before it reaches the
     // std::clamp() bound computation in the executor, whose lower bound is
     // derived from opt.tileSize and can exceed its upper bound.
@@ -1258,6 +1260,7 @@ void applyGrain(ImageReader& reader, ImageWriter& writer,
     // and intermediates live in bounded RasterStores.
     RenderExecutionOptions ro;
     ro.pipeline = opt;
+    ro.maxContextBytes = maxContextBytes;
     executeRenderPlan(makeRenderPlan(stack), stack, reader, writer, cm, ro);
 }
 

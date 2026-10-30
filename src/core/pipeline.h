@@ -98,8 +98,10 @@ RenderPreflight preflightRenderPlan(const RenderPlan& plan, const GrainStack& st
 // preflightRenderPlan for what applyGrain would run (a no-op for a stack
 // that is effectively identity). Callers that open a destination first
 // should call this before creating it.
-void preflightApplyGrain(const GrainStack& stack, const ImageInfo& info,
-                         const PipelineOptions& options);
+void preflightApplyGrain(
+    const GrainStack& stack, const ImageInfo& info,
+    const PipelineOptions& options,
+    uint64_t maxContextBytes = kDefaultMaxContextBytes);
 
 // Executes `plan` (from makeRenderPlan(stack)) over `source`, writing the
 // final composite to `dest`. `stack` supplies the layers the plan indexes.
@@ -150,7 +152,8 @@ renderSnapshotRegion(std::shared_ptr<const SourceImage> snapshot,
 // Does not call writer.finish(); the caller owns writer lifetime.
 void applyGrain(ImageReader& reader, ImageWriter& writer,
                 const GrainStack& stack, const ColorManager& cm,
-                const PipelineOptions& opt = {});
+                const PipelineOptions& opt = {},
+                uint64_t maxContextBytes = kDefaultMaxContextBytes);
 
 // Largest luma margin any layer in the stack requires (0 for stacks of
 // purely per-pixel/procedural models). Neighborhood models such as halation
