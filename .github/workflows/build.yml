@@ -29,9 +29,40 @@ jobs:
         run: |
           cp -R build/GrainStudio.app dist.app
           $(brew --prefix qt)/bin/macdeployqt dist.app || true
-          rm -f dist.app/Contents/PlugIns/imageformats/libqsvg.dylib dist.app/Contents/PlugIns/imageformats/libqpdf.dylib
+          # macdeployqt leaves Homebrew edges behind: QML/virtual-keyboard
+          # plugins reference frameworks it never copies, and its libwebp
+          # chains still resolve libsharpyuv through an @rpath that falls
+          # back to the runner's own Homebrew install.
+          rm -rf dist.app/Contents/PlugIns/iconengines \
+                 dist.app/Contents/PlugIns/platforminputcontexts
+          rm -f dist.app/Contents/PlugIns/imageformats/libqsvg.dylib \
+                dist.app/Contents/PlugIns/imageformats/libqpdf.dylib
+          rm -rf dist.app/Contents/Frameworks/QtQml.framework \
+                 dist.app/Contents/Frameworks/QtQmlMeta.framework \
+                 dist.app/Contents/Frameworks/QtQmlModels.framework \
+                 dist.app/Contents/Frameworks/QtQmlWorkerScript.framework \
+                 dist.app/Contents/Frameworks/QtQuick.framework
+          for f in dist.app/Contents/Frameworks/libwebp{,demux,mux}*.dylib; do
+            install_name_tool -change @rpath/libsharpyuv.0.dylib \
+              @executable_path/../Frameworks/libsharpyuv.0.dylib "$f"
+          done
+          install_name_tool -id @executable_path/../Frameworks/libbrotlicommon.1.dylib \
+            dist.app/Contents/Frameworks/libbrotlicommon.1.dylib
           codesign --force --deep --sign - dist.app
           ditto -c -k --keepParent dist.app GrainStudio-macos.zip
+      # A bundle that still resolves a library out of /opt/homebrew runs
+      # locally and fails on every other machine, so fail the build instead.
+      - name: Verify the bundle is self-contained
+        run: |
+          codesign --verify --deep --strict dist.app
+          leaked=$(for f in dist.app/Contents/MacOS/* \
+                           dist.app/Contents/Frameworks/*; do
+                     [ -f "$f" ] && otool -L "$f" 2>/dev/null
+                   done | awk '$1 ~ /^\/opt\/homebrew/ { print $1 }' | sort -u)
+          if [ -n "$leaked" ]; then
+            echo "Bundle still links Homebrew libraries:"; echo "$leaked"; exit 1
+          fi
+          echo "Bundle is self-contained."
       - uses: actions/upload-artifact@v4
         with:
           name: GrainStudio-macos-arm64
