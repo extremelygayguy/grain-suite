@@ -54,32 +54,20 @@ Qt is only needed for the GUI; without it the build produces the CLI alone.
 
 `build/GrainStudio.app` links Homebrew Qt and image libraries out of
 `/opt/homebrew`, so it only runs on a machine with the same `brew install`.
-To hand the app to someone else, bundle the libraries first:
+To hand the app to someone else, build a self-contained copy:
 
 ```sh
-cmake --build build --target GrainStudio
-cp -R build/GrainStudio.app pkg-run/GrainStudio.app
-$(brew --prefix qt)/bin/macdeployqt pkg-run/GrainStudio.app
-# macdeployqt leaves some Homebrew edges behind; fix them before signing.
-rm -rf pkg-run/GrainStudio.app/Contents/PlugIns/iconengines \
-       pkg-run/GrainStudio.app/Contents/PlugIns/platforminputcontexts \
-       pkg-run/GrainStudio.app/Contents/PlugIns/imageformats/libqsvg.dylib \
-       pkg-run/GrainStudio.app/Contents/PlugIns/imageformats/libqpdf.dylib \
-       pkg-run/GrainStudio.app/Contents/Frameworks/QtQml*.framework \
-       pkg-run/GrainStudio.app/Contents/Frameworks/QtQuick.framework
-for f in pkg-run/GrainStudio.app/Contents/Frameworks/libwebp{,demux,mux}*.dylib; do
-    install_name_tool -change @rpath/libsharpyuv.0.dylib \
-        @executable_path/../Frameworks/libsharpyuv.0.dylib "$f"
-done
-install_name_tool -id @executable_path/../Frameworks/libbrotlicommon.1.dylib \
-    pkg-run/GrainStudio.app/Contents/Frameworks/libbrotlicommon.1.dylib
-codesign --force --deep --sign - pkg-run/GrainStudio.app
-ditto -c -k --keepParent pkg-run/GrainStudio.app GrainStudio-macos.zip
+./tools/package_macos.sh          # add --skip-tests to skip the suites
 ```
 
-Launch it once and confirm no image is still loaded from `/opt/homebrew`
-(`vmmap <pid> | grep /opt/homebrew` should print nothing). The app is
-ad-hoc signed, so the first launch on another Mac needs right-click → Open.
+That builds, runs the suites, bundles Qt and the image libraries into
+`pkg/GrainStudio.app`, strips the Homebrew edges `macdeployqt` leaves behind,
+signs it, and writes `pkg/GrainStudio-macos.zip`. It fails rather than
+shipping a bundle that still links `/opt/homebrew` — such a bundle runs on
+the machine that built it and fails on every other Mac.
+
+The app is ad-hoc signed, so the first launch on another Mac needs
+right-click → Open.
 
 Windows: the code is portable C++20 with cross-platform dependencies
 (libtiff, libpng, FFTW, LCMS2, nlohmann-json via vcpkg); a CI/vcpkg setup is
