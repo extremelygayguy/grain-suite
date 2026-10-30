@@ -52,21 +52,26 @@ ctest --test-dir build
 
 Qt is only needed for the GUI; without it the build produces the CLI alone.
 
-`build/GrainStudio.app` links Homebrew Qt and image libraries out of
-`/opt/homebrew`, so it only runs on a machine with the same `brew install`.
-To hand the app to someone else, build a self-contained copy:
+`build/GrainStudio.app` and `build/LaserRasterEngine.app` link Homebrew Qt
+and image libraries out of `/opt/homebrew`, so they only run on a machine
+with the same `brew install`. To hand the apps to someone else, build
+self-contained copies:
 
 ```sh
 ./tools/package_macos.sh          # add --skip-tests to skip the suites
 ```
 
-That builds, runs the suites, bundles Qt and the image libraries into
-`pkg/GrainStudio.app`, strips the Homebrew edges `macdeployqt` leaves behind,
-signs it, and writes `pkg/GrainStudio-macos.zip`. It fails rather than
-shipping a bundle that still links `/opt/homebrew` — such a bundle runs on
-the machine that built it and fails on every other Mac.
+That builds, runs the suites, bundles Qt and the image libraries into each
+app, strips the Homebrew edges `macdeployqt` leaves behind, signs them, and
+writes `pkg/GrainStudio-and-LRE-macos.zip`. It fails rather than shipping a
+bundle that still links `/opt/homebrew` — such a bundle runs on the machine
+that built it and fails on every other Mac.
 
-The app is ad-hoc signed, so the first launch on another Mac needs
+The zip holds both apps side by side. Keep them together: Grain Studio
+launches Laser Raster Engine from a sibling `LaserRasterEngine.app`, so the
+LRE hand-off only works while they sit in the same folder.
+
+Both apps are ad-hoc signed, so the first launch on another Mac needs
 right-click → Open.
 
 Windows: the code is portable C++20 with cross-platform dependencies
