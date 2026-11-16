@@ -36,26 +36,39 @@ decodeSourceImage(ImageReader& reader, const ReaderOptions& options,
                   const StoreBackendFactory& backend,
                   const DecodeProgress& progress) {
     const ImageInfo& info = reader.info();
-    if (info.width <= 0 || info.height <= 0 || info.channels <= 0)
-        throw std::runtime_error("cannot decode an image with non-positive dimensions");
-    // ~6 bytes/px RGB: 100MP ~= 600MB. Refuse beyond that for preview.
+    if (info.width <= 0 || info.height <= 0 ||
+        (info.channels != 1 && info.channels != 3 && info.channels != 4))
+        throw std::runtime_error("cannot decode an image with invalid dimensions or channels");
+    // Disk-backed snapshots support up to 1 gigapixel. Decode buffers below
+    // are bounded independently of the full image size.
     // Compared in double (exact for these magnitudes): no allocation and
     // no width*height overflow can precede the refusal.
     if (static_cast<double>(info.width) * static_cast<double>(info.height) >
-        150.0 * 1000.0 * 1000.0)
+        1000.0 * 1000.0 * 1000.0)
         throw std::runtime_error(
-            "image exceeds 150MP; interactive preview is capped — "
+            "image exceeds 1GP; interactive preview is capped — "
             "use the graingen CLI for export-only workflows");
 
     auto store = std::make_unique<RasterStore>(
         info.width, info.height, info.channels, SampleFormat::UNorm16,
         backend ? backend() : std::make_unique<TempFileBackend>(),
         /*pageRows=*/64, /*cacheBudgetBytes=*/32ull << 20);
-    const int band = 512;
+    // Float decode and UNorm16 conversion buffers together use at most
+    // 32 MiB, except when a single row itself exceeds that budget.
+    const size_t rowSamples = static_cast<size_t>(info.width) * info.channels;
+    const size_t rowBytes = rowSamples * (sizeof(float) + sizeof(uint16_t));
+    const int band = static_cast<int>(std::max<size_t>(1,
+        std::min<size_t>(512, (32ull << 20) / rowBytes)));
     std::vector<float> rows(static_cast<size_t>(info.width) * band *
                             info.channels);
     std::vector<uint16_t> encoded(static_cast<size_t>(info.width) * band *
                                   info.channels);
+    const int64_t pixels = info.width * info.height;
+    const int64_t histogramStride = std::max<int64_t>(1, pixels / 500000);
+    std::vector<uint16_t> histogramSamples;
+    histogramSamples.reserve(static_cast<size_t>(
+        (pixels + histogramStride - 1) / histogramStride) * info.channels);
+    int64_t nextSample = 0;
     for (int64_t y = 0; y < info.height; y += band) {
         int n = static_cast<int>(std::min<int64_t>(band, info.height - y));
         reader.readRows(n, rows.data());
@@ -67,15 +80,34 @@ decodeSourceImage(ImageReader& reader, const ReaderOptions& options,
         size_t vals = static_cast<size_t>(n) * info.width * info.channels;
         quantizeWorkingRow(rows.data(), encoded.data(), vals);
         store->writeRows(n, encoded.data());
+        const int64_t firstPixel = y * info.width;
+        const int64_t endPixel = (y + n) * info.width;
+        for (; nextSample < endPixel; nextSample += histogramStride) {
+            const uint16_t* px = encoded.data() +
+                static_cast<size_t>(nextSample - firstPixel) * info.channels;
+            histogramSamples.insert(histogramSamples.end(), px, px + info.channels);
+        }
         if (progress && !progress(y + n, info.height))
             throw std::runtime_error("image load cancelled");
     }
     auto img = std::make_shared<SourceImage>();
     img->info = info;
+    img->histogramSamples = std::move(histogramSamples);
     img->store = std::move(store);
     img->snapshotId = nextSnapshotId();
     img->readerOptions = options;
     return img;
+}
+
+std::vector<float> sourceHistogramProxy(const SourceImage& snapshot) {
+    std::vector<float> proxy(snapshot.histogramSamples.size());
+    for (size_t k = 0; k < proxy.size(); ++k)
+        proxy[k] = snapshot.histogramSamples[k] / 65535.0f;
+    ColorManager cm(snapshot.info.icc, snapshot.info.channels);
+    toWorkingEncoded(cm, proxy.data(),
+                     static_cast<int>(proxy.size() / snapshot.info.channels),
+                     snapshot.info.channels);
+    return proxy;
 }
 
 bool isRedevelopablePath(const std::string& path) {

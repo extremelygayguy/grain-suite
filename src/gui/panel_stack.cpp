@@ -10,6 +10,8 @@
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QVBoxLayout>
+#include <QToolButton>
+#include <QResizeEvent>
 #include <algorithm>
 
 namespace grain {
@@ -42,6 +44,40 @@ CollapsiblePanel::CollapsiblePanel(const QString& id, const QString& title,
     connect(anim_, &QPropertyAnimation::finished, this, [this] {
         if (!collapsed_) setMaximumHeight(QWIDGETSIZE_MAX);
     });
+}
+
+void CollapsiblePanel::setResetAction(const QString& label, std::function<void()> action) {
+    if (!resetButton_) {
+        resetButton_ = new QToolButton(this);
+        resetButton_->setObjectName(QStringLiteral("resetSection_") + id_);
+        resetButton_->setAutoRaise(true);
+        resetButton_->setFixedSize(24, 24);
+        resetButton_->setIconSize(QSize(16, 16));
+        resetButton_->setStyleSheet(QStringLiteral("QToolButton { padding:0; border:none; }"));
+        QPixmap image(32, 32);
+        image.fill(Qt::transparent);
+        QPainter painter(&image);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(QPen(QColor(190,190,190), 2.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        painter.drawArc(QRectF(7,7,18,18), 135*16, -300*16);
+        QPolygonF arrow;
+        arrow << QPointF(7,5) << QPointF(7,12) << QPointF(14,12);
+        painter.drawPolyline(arrow);
+        painter.end();
+        resetButton_->setIcon(QIcon(image));
+    }
+    disconnect(resetConnection_);
+    resetButton_->setToolTip(label);
+    resetButton_->setAccessibleName(label);
+    resetButton_->move(width()-50, 1);
+    resetButton_->setVisible(bool(action));
+    if (action) resetConnection_ = connect(resetButton_, &QToolButton::clicked, this,
+                                           [action] { action(); });
+}
+
+void CollapsiblePanel::resizeEvent(QResizeEvent* e) {
+    QWidget::resizeEvent(e);
+    if (resetButton_) resetButton_->move(width()-50, 1);
 }
 
 void CollapsiblePanel::setHovered(bool on) {
@@ -103,7 +139,7 @@ void CollapsiblePanel::paintEvent(QPaintEvent*) {
     f.setPixelSize(15);
     p.setFont(f);
     p.setPen(accent);
-    p.drawText(QRect(24, 0, w - 44, kHeader),
+    p.drawText(QRect(24, 0, w - (resetButton_ && !resetButton_->isHidden() ? 78 : 44), kHeader),
                Qt::AlignVCenter | Qt::AlignLeft, title_);
 
     // Faint drag grip at the right; brighter on hover.

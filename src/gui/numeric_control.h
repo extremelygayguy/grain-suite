@@ -1,5 +1,5 @@
 // Descriptor-driven numeric control for Grain Studio: slider + numeric field
-// + reset button, all driven by a ParameterSpec (core/parameter_spec.h) and
+// driven by a ParameterSpec (core/parameter_spec.h) and
 // the exact integer-tick arithmetic of core/numeric_edit.h. It is additive:
 // style_kit's sliderRow() is unchanged and still serves Tile Studio/LRE.
 //
@@ -14,11 +14,11 @@
 //
 // Interaction: clicking the slider track jumps there, dragging is continuous,
 // and everything clamps to the descriptor's UI range. Up/Down (slider or
-// field) and the visible up/down stepper buttons nudge by the base step;
+// field) nudge by the base step; double-click resets to the neutral default;
 // Shift = x10; Option/Alt = /10 where the quantum permits (never for
 // counts). Typed/pasted text is parsed exactly; invalid text is rejected and
 // the display restored. An imported off-grid value is displayed unchanged and
-// only snapped when the user edits it (including by clicking a stepper).
+// only snapped when the user edits it.
 #pragma once
 #include <QWidget>
 
@@ -28,7 +28,6 @@
 
 class QLineEdit;
 class QSlider;
-class QToolButton;
 
 namespace grain {
 
@@ -38,7 +37,7 @@ class NumericControl : public QWidget {
     Q_OBJECT
 public:
     NumericControl(const ParameterSpec& spec, double value,
-                   QWidget* parent = nullptr);
+                   QWidget* parent = nullptr, bool centerZero = false);
     ~NumericControl() override;
 
     const ParameterSpec& spec() const;
@@ -46,6 +45,7 @@ public:
     double value() const;
     // Programmatic update: exact and silent (no signals, no snapping).
     void setValue(double value);
+    void setDefaultValue(double value);
 
 signals:
     void valueLive(double value);
@@ -54,17 +54,14 @@ signals:
 private:
     void sync();                          // controller -> slider/field text
     void announce(double value);          // live + commit for a discrete edit
-    // The one nudge operation shared by slider keys, field keys and the
-    // stepper buttons: exact integer ticks, live-then-commit, and nothing
+    // The one nudge operation shared by slider and field keys: exact integer ticks, live-then-commit, and nothing
     // at all when the value would not change (e.g. at a bound).
     void nudgeBy(int direction, bool shift, bool option);
 
     std::unique_ptr<NumericController> ctl_;
+    bool centerZero_ = false;
     QSlider* slider_ = nullptr;
     QLineEdit* edit_ = nullptr;
-    QToolButton* stepUp_ = nullptr;
-    QToolButton* stepDown_ = nullptr;
-    QToolButton* reset_ = nullptr;
 };
 
 } // namespace grain

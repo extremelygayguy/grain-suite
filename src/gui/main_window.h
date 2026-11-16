@@ -2,6 +2,7 @@
 // (right), toolbar with presets/zoom/export, status bar with progress.
 #pragma once
 #include <QMainWindow>
+#include <QElapsedTimer>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -210,6 +211,13 @@ private:
 
     void computeHistograms();
     QLabel* statusInfo_ = nullptr;
+    QLabel* renderStatus_ = nullptr;
+    QTimer* diagnosticTimer_ = nullptr;
+    QElapsedTimer previewElapsed_;
+    QString previewStatusText_;
+    int previewStatusPercent_ = -1;
+    qint64 previewDurationMs_ = -1;
+    void refreshDiagnosticLine();
     QProgressBar* progress_ = nullptr;
     QTimer* debounce_ = nullptr;
     // Slider/curve drags update the canonical editor state immediately, but

@@ -816,9 +816,9 @@ json canonicalizeBase(const json& base, const std::string& path,
         if (!hj.is_object()) fail(hp, "must be an object");
         json hdrOut = json::object();
         hdrOut["highlight"] =
-            floatFieldBounded(hj, "highlight", d.hdrHighlight, 0.0f, 1.0f, hp);
+            floatFieldBounded(hj, "highlight", d.hdrHighlight, -1.0f, 1.0f, hp);
         hdrOut["shadow"] =
-            floatFieldBounded(hj, "shadow", d.hdrShadow, 0.0f, 1.0f, hp);
+            floatFieldBounded(hj, "shadow", d.hdrShadow, -1.0f, 1.0f, hp);
         hdrOut["white"] =
             floatFieldBounded(hj, "white", d.hdrWhite, -1.0f, 1.0f, hp);
         hdrOut["black"] =

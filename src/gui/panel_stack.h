@@ -13,9 +13,11 @@
 #include <QStringList>
 #include <QWidget>
 #include <vector>
+#include <functional>
 
 class QVBoxLayout;
 class QPropertyAnimation;
+class QToolButton;
 
 namespace grain {
 
@@ -38,6 +40,7 @@ public:
         title_ = t;
         update();
     }
+    void setResetAction(const QString& label, std::function<void()> action);
     bool isCollapsed() const { return collapsed_; }
     void setCollapsed(bool on, bool animate = true);
     void setHovered(bool on); // the stack marks the panel under a live drag
@@ -54,6 +57,7 @@ signals:
 
 protected:
     void paintEvent(QPaintEvent*) override;
+    void resizeEvent(QResizeEvent*) override;
     void mousePressEvent(QMouseEvent*) override;
     void mouseMoveEvent(QMouseEvent*) override;
     void mouseReleaseEvent(QMouseEvent*) override;
@@ -63,6 +67,8 @@ protected:
 private:
     bool inHeader(const QPoint& p) const { return p.y() < kHeader; }
 
+    QToolButton* resetButton_ = nullptr;
+    QMetaObject::Connection resetConnection_;
     QString id_, title_;
     QWidget* body_ = nullptr;
     PanelStack* stack_ = nullptr;

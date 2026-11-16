@@ -306,3 +306,25 @@ foreach(t graingen lre make_icon make_tile_icon grain_source_benchmark GrainStud
           grain_tests tile_tests lre_ui_tests grain_ui_tests)
   grain_warnings(${t})
 endforeach()
+
+# Real-file preview performance and pixel-equivalence harness.
+add_executable(grain_preview_benchmark benchmarks/preview_benchmark.cpp)
+target_link_libraries(grain_preview_benchmark PRIVATE graincore)
+grain_warnings(grain_preview_benchmark)
+
+target_compile_definitions(grain_preview_benchmark PRIVATE STREAM_PREVIEW)
+
+add_executable(preview_stream_tests tests/preview_stream_tests.cpp)
+target_link_libraries(preview_stream_tests PRIVATE graincore)
+add_test(NAME preview_stream_tests COMMAND preview_stream_tests)
+grain_warnings(preview_stream_tests)
+
+add_executable(color_parallel_tests tests/color_parallel_tests.cpp)
+target_link_libraries(color_parallel_tests PRIVATE graincore)
+add_test(NAME color_parallel_tests COMMAND color_parallel_tests)
+grain_warnings(color_parallel_tests)
+
+add_executable(tone_controls_tests tests/tone_controls_tests.cpp)
+target_link_libraries(tone_controls_tests PRIVATE graincore)
+add_test(NAME tone_controls_tests COMMAND tone_controls_tests)
+grain_warnings(tone_controls_tests)

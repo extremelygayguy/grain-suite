@@ -146,6 +146,27 @@ renderSnapshotRegion(std::shared_ptr<const SourceImage> snapshot,
                      RenderExecutionStats* stats = nullptr,
                      const ColorManager* colorManager = nullptr);
 
+// Same export-equivalent regional execution, delivered as sequential,
+// tightly-packed row bands. The pointer is valid only during the callback;
+// throwing from the callback cancels execution. Global solves run once.
+using SnapshotRowSink = std::function<void(int count, const float* rows)>;
+void streamSnapshotRegion(std::shared_ptr<const SourceImage> snapshot,
+                          const RenderPlan& plan, const GrainStack& stack,
+                          const Rect64& region, const SnapshotRowSink& sink,
+                          const RenderExecutionOptions& options = {},
+                          RenderExecutionStats* stats = nullptr,
+                          const ColorManager* colorManager = nullptr);
+
+// Export-exact box-averaged preview in working-sRGB display encoding.
+// The result is ceil(region.width/step) by ceil(region.height/step).
+// Accumulates rows in original order; memory is viewport-sized plus one
+// source row and the executor's existing bounded buffers/checkpoints.
+std::vector<float> renderSnapshotPreview(
+    std::shared_ptr<const SourceImage> snapshot, const RenderPlan& plan,
+    const GrainStack& stack, const Rect64& region, int step,
+    const RenderExecutionOptions& options = {},
+    RenderExecutionStats* stats = nullptr);
+
 // Streams reader -> linearize -> grain stack -> encode -> writer.
 // An adapter over executeRenderPlan(makeRenderPlan(stack), ...); an
 // effectively-identity stack bypasses the colour round trip entirely.

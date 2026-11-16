@@ -68,8 +68,8 @@ void BasePointOps::apply(float* rows, int pixelCount, int channels) const {
     // offset with a soft toe. Because the soft-clips are not identity at
     // unity, White/Black are blended toward the input by |slider| so the
     // neutral position is bit-exact and there is no jump leaving zero.
-    float hHi = std::clamp(hdrHighlight, 0.0f, 1.0f);
-    float hSh = std::clamp(hdrShadow, 0.0f, 1.0f);
+    float hHi = std::clamp(hdrHighlight, -1.0f, 1.0f);
+    float hSh = std::clamp(hdrShadow, -1.0f, 1.0f);
     float hW = std::clamp(hdrWhite, -1.0f, 1.0f), hWA = std::abs(hW);
     float hBk = std::clamp(hdrBlack, -1.0f, 1.0f), hBA = std::abs(hBk);
     float gW = hW != 0.0f ? 1.0f / (1.0f - 0.375f * hW) : 1.0f;
@@ -104,11 +104,17 @@ void BasePointOps::apply(float* rows, int pixelCount, int channels) const {
         // HDR toning: recover highlights, lift shadows, then set endpoints.
         if (hHi != 0.0f) {
             float d = e - 0.32f;
-            if (d > 0.0f) e -= 0.66f * hHi * d * d;
+            if (d > 0.0f) {
+                if (hHi > 0.0f) e -= 0.66f * hHi * d * d;
+                else e -= 0.66f * hHi * d * d * (1.0f - e) / 0.68f;
+            }
         }
         if (hSh != 0.0f) {
             float d = 0.68f - e;
-            if (d > 0.0f) e += 0.66f * hSh * d * d;
+            if (d > 0.0f) {
+                if (hSh > 0.0f) e += 0.66f * hSh * d * d;
+                else e += 0.66f * hSh * d * d * e / 0.68f;
+            }
         }
         if (hBk != 0.0f) { // black point: offset + soft toe, blended to identity
             float y = (e - blk) / (1.0f - blk);
@@ -196,8 +202,8 @@ void BasePointOps::applyStage(float* rows, int pixelCount, int channels,
     float vib = std::clamp(vibrancy, -1.0f, 1.0f);
     float hi = std::clamp(highlights, -1.0f, 1.0f);
     float sh = std::clamp(shadows, -1.0f, 1.0f);
-    float hHi = std::clamp(hdrHighlight, 0.0f, 1.0f);
-    float hSh = std::clamp(hdrShadow, 0.0f, 1.0f);
+    float hHi = std::clamp(hdrHighlight, -1.0f, 1.0f);
+    float hSh = std::clamp(hdrShadow, -1.0f, 1.0f);
     float hW = std::clamp(hdrWhite, -1.0f, 1.0f), hWA = std::abs(hW);
     float hBk = std::clamp(hdrBlack, -1.0f, 1.0f), hBA = std::abs(hBk);
     float gW = hW != 0.0f ? 1.0f / (1.0f - 0.375f * hW) : 1.0f;
@@ -232,11 +238,17 @@ void BasePointOps::applyStage(float* rows, int pixelCount, int channels,
         if (hi != 0.0f || sh != 0.0f) e = std::clamp(e, 0.0f, 1.0f);
         if (hHi != 0.0f) {
             float d = e - 0.32f;
-            if (d > 0.0f) e -= 0.66f * hHi * d * d;
+            if (d > 0.0f) {
+                if (hHi > 0.0f) e -= 0.66f * hHi * d * d;
+                else e -= 0.66f * hHi * d * d * (1.0f - e) / 0.68f;
+            }
         }
         if (hSh != 0.0f) {
             float d = 0.68f - e;
-            if (d > 0.0f) e += 0.66f * hSh * d * d;
+            if (d > 0.0f) {
+                if (hSh > 0.0f) e += 0.66f * hSh * d * d;
+                else e += 0.66f * hSh * d * d * e / 0.68f;
+            }
         }
         if (hBk != 0.0f) {
             float y = (e - blk) / (1.0f - blk);

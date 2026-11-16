@@ -214,8 +214,8 @@ std::vector<ParameterSpec> buildTable() {
     add(C2("base", "whiteBalance.tint", -1, 1, 0));
     add(C2("base", "saturation", -1, 1, 0));
     add(C2("base", "vibrancy", -1, 1, 0));
-    add(C2("base", "hdr.highlight", 0, 1, 0));
-    add(C2("base", "hdr.shadow", 0, 1, 0));
+    add(C2("base", "hdr.highlight", -1, 1, 0));
+    add(C2("base", "hdr.shadow", -1, 1, 0));
     add(C2("base", "hdr.white", -1, 1, 0));
     add(C2("base", "hdr.black", -1, 1, 0));
 

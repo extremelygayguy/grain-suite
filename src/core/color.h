@@ -61,8 +61,9 @@ public:
     ColorManager& operator=(const ColorManager&) = delete;
 
     // Virtual only so a test can subclass and count transform invocations
-    // (to prove an identity export performs none); called once per band,
-    // never per pixel, so the dispatch cost is immaterial.
+    // (to prove an identity export performs none); called per band or slice,
+    // never per pixel. Large ICC boundaries may invoke these concurrently
+    // on disjoint pixel buffers; overrides must also be thread-safe.
     virtual void toLinear(float* row, int pixelCount) const;
     virtual void fromLinear(float* row, int pixelCount) const;
     bool usingIcc() const { return fwd_ != nullptr; }

@@ -1119,10 +1119,11 @@ void executeRenderPlan(const RenderPlan& plan, const GrainStack& stack,
                   cm, ro, S);
 }
 
-std::vector<float>
-renderSnapshotRegion(std::shared_ptr<const SourceImage> snapshot,
+void
+streamSnapshotRegion(std::shared_ptr<const SourceImage> snapshot,
                      const RenderPlan& plan, const GrainStack& stack,
-                     const Rect64& region, const RenderExecutionOptions& ro,
+                     const Rect64& region, const SnapshotRowSink& sink,
+                     const RenderExecutionOptions& ro,
                      RenderExecutionStats* stats,
                      const ColorManager* colorManager) {
     if (!snapshot || !snapshot->store)
@@ -1131,23 +1132,32 @@ renderSnapshotRegion(std::shared_ptr<const SourceImage> snapshot,
     const int64_t W = info.width, H = info.height;
     const int C = info.channels;
     if (region.width <= 0 || region.height <= 0 || region.x < 0 ||
-        region.y < 0 || region.x + region.width > W ||
-        region.y + region.height > H)
+        region.y < 0 || region.width > W || region.height > H ||
+        region.x > W - region.width || region.y > H - region.height)
         throw std::invalid_argument(
             "renderSnapshotRegion: region is outside the snapshot");
 
-    const size_t samples =
-        static_cast<size_t>(region.width) * region.height * C;
-    std::vector<float> result(samples);
+    if (!sink) throw std::invalid_argument("streamSnapshotRegion: no sink");
 
     // The export identity contract bypasses both ICC boundaries. Preserve it
     // here too, including exact native UNORM16 sample values.
     if (isEffectiveIdentity(stack)) {
-        std::vector<uint16_t> encoded(samples);
-        snapshot->store->readRect(region, EdgePolicy::Clamp, encoded.data());
-        dequantizeWorkingRow(encoded.data(), result.data(), encoded.size());
+        const int chunk = std::max(1, ro.scratchPageRows);
+        std::vector<uint16_t> encoded;
+        std::vector<float> rows;
+        for (int64_t y = 0; y < region.height; y += chunk) {
+            const int n = static_cast<int>(std::min<int64_t>(chunk, region.height - y));
+            const size_t count = static_cast<size_t>(n) * region.width * C;
+            encoded.resize(count);
+            rows.resize(count);
+            snapshot->store->readRect({region.x, region.y + y, region.width, n},
+                                      EdgePolicy::Clamp, encoded.data());
+            dequantizeWorkingRow(encoded.data(), rows.data(), count);
+            sink(n, rows.data());
+            if (ro.pipeline.progress) ro.pipeline.progress(y + n, region.height);
+        }
         if (stats) *stats = RenderExecutionStats{};
-        return result;
+        return;
     }
 
     const RenderPreflight pre = preflightRenderPlan(plan, stack, W, H, C, ro);
@@ -1208,16 +1218,14 @@ renderSnapshotRegion(std::shared_ptr<const SourceImage> snapshot,
         runRenderPlan(plan, stack, pre, W, H, C, nullptr, std::move(sourceStore),
                       rects,
                       [&](int count, const float* rowsOut) {
-                          std::copy_n(rowsOut, static_cast<size_t>(count) * region.width * C,
-                                      result.data() + static_cast<size_t>(row) *
-                                                          region.width * C);
+                          sink(count, rowsOut);
                           row += count;
                       },
                       *colorManager, ro, S);
         if (row != region.height)
             throw std::logic_error(
                 "renderSnapshotRegion: executor did not write the full region");
-        return result;
+        return;
     }
 
     auto reader = openSnapshotReader(std::move(snapshot));
@@ -1227,10 +1235,7 @@ renderSnapshotRegion(std::shared_ptr<const SourceImage> snapshot,
                       for (int r = 0; r < count; ++r) {
                           const int64_t y = row + r;
                           if (y < region.y || y >= region.y + region.height) continue;
-                          std::copy_n(rowsOut + (static_cast<size_t>(r) * W + region.x) * C,
-                                      static_cast<size_t>(region.width) * C,
-                                      result.data() + static_cast<size_t>(y - region.y) *
-                                                          region.width * C);
+                          sink(1, rowsOut + (static_cast<size_t>(r) * W + region.x) * C);
                       }
                       row += count;
                   },
@@ -1238,7 +1243,70 @@ renderSnapshotRegion(std::shared_ptr<const SourceImage> snapshot,
     if (row != H)
         throw std::logic_error(
             "renderSnapshotRegion: executor did not write the full image");
+    return;
+}
+
+std::vector<float>
+renderSnapshotRegion(std::shared_ptr<const SourceImage> snapshot,
+                     const RenderPlan& plan, const GrainStack& stack,
+                     const Rect64& region, const RenderExecutionOptions& ro,
+                     RenderExecutionStats* stats,
+                     const ColorManager* colorManager) {
+    std::vector<float> result;
+    streamSnapshotRegion(snapshot, plan, stack, region,
+        [&](int count, const float* rows) {
+            const size_t rowSamples = static_cast<size_t>(region.width) * snapshot->info.channels;
+            if (result.empty()) result.reserve(rowSamples * region.height);
+            result.insert(result.end(), rows, rows + static_cast<size_t>(count) * rowSamples);
+        }, ro, stats, colorManager);
     return result;
+}
+
+std::vector<float> renderSnapshotPreview(
+    std::shared_ptr<const SourceImage> snapshot, const RenderPlan& plan,
+    const GrainStack& stack, const Rect64& region, int step,
+    const RenderExecutionOptions& ro, RenderExecutionStats* stats) {
+    if (!snapshot || !snapshot->store || step <= 0 ||
+        region.width <= 0 || region.height <= 0 || region.x < 0 || region.y < 0 ||
+        region.width > snapshot->info.width || region.height > snapshot->info.height ||
+        region.x > snapshot->info.width - region.width ||
+        region.y > snapshot->info.height - region.height)
+        throw std::invalid_argument("renderSnapshotPreview: invalid region or step");
+    const int C = snapshot->info.channels;
+    const int64_t ow = (region.width - 1) / step + 1;
+    const int64_t oh = (region.height - 1) / step + 1;
+    const size_t samples = static_cast<size_t>(checkedMul(checkedMul(
+        static_cast<uint64_t>(ow), static_cast<uint64_t>(oh)), static_cast<uint64_t>(C)));
+    std::vector<float> out(samples, 0.0f);
+    std::vector<float> displayRow(static_cast<size_t>(region.width) * C);
+    ColorManager cm(snapshot->info.icc, C);
+    int64_t y = 0;
+    streamSnapshotRegion(snapshot, plan, stack, region,
+        [&](int count, const float* rows) {
+            for (int r = 0; r < count; ++r, ++y) {
+                std::copy_n(rows + static_cast<size_t>(r) * displayRow.size(),
+                            displayRow.size(), displayRow.data());
+                toWorkingEncoded(cm, displayRow.data(), static_cast<int>(region.width), C);
+                const int64_t oy = y / step;
+                float* dst = out.data() + static_cast<size_t>(oy) * ow * C;
+                const int64_t y0 = oy * step;
+                const int64_t yn = std::min<int64_t>(y0 + step, region.height);
+                for (int64_t ox = 0; ox < ow; ++ox) {
+                    const int64_t x0 = ox * step;
+                    const int64_t xn = std::min<int64_t>(x0 + step, region.width);
+                    for (int c = 0; c < C; ++c) {
+                        float acc = dst[ox * C + c];
+                        for (int64_t x = x0; x < xn; ++x) acc += displayRow[x * C + c];
+                        // Match the legacy accumulation order and divide only
+                        // when this output pixel's final source row arrives.
+                        if (y + 1 == yn) acc *= 1.0f / (float(yn - y0) * float(xn - x0));
+                        dst[ox * C + c] = acc;
+                    }
+                }
+            }
+        }, ro, stats);
+    if (y != region.height) throw std::logic_error("preview did not receive the full region");
+    return out;
 }
 
 void applyGrain(ImageReader& reader, ImageWriter& writer,

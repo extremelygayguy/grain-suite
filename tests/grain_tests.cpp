@@ -963,10 +963,10 @@ public:
         fromPixels += n;
         ColorManager::fromLinear(row, n);
     }
-    mutable int toCalls = 0;
-    mutable int fromCalls = 0;
-    mutable int64_t toPixels = 0;   // pixels converted at the input boundary
-    mutable int64_t fromPixels = 0; // ...and at the output boundary
+    mutable std::atomic<int> toCalls{0};
+    mutable std::atomic<int> fromCalls{0};
+    mutable std::atomic<int64_t> toPixels{0};   // pixels converted at the input boundary
+    mutable std::atomic<int64_t> fromPixels{0}; // ...and at the output boundary
 };
 
 // Quantizes to UNORM8 with the TIFF writer's exact formula, so depth
@@ -5350,6 +5350,10 @@ void testNumericControlMigration() {
     struct Form { const char* name; std::regex re; const char* fixedModel; };
     const std::vector<Form> forms = {
         {"addNumeric(", std::regex("^\\(\\s*" + kLabel + R"re(\s*,\s*"(\w+)"\s*,\s*"([\w.]+)"(?:\s*,\s*"(\w*)")?)re"), nullptr},
+        // Film Grain builds a pixel-display adapter from the legacy size
+        // descriptor; its conversion and preset behavior are exercised by
+        // grain_ui_tests rather than an addNumeric() call-site match.
+        {"ParameterSpec pxSpec = *findParameterSpec(", std::regex(R"re(^\(\s*"(\w+)"\s*,\s*"([\w.]+)"\s*\))re"), nullptr},
         {"addNumericField(", std::regex("^\\(\\s*" + kLabel + R"re(\s*,\s*"(\w+)"\s*,\s*"([\w.]+)")re"), nullptr},
         {"addTint(", std::regex("^\\(\\s*" + kLabel + R"re(\s*,\s*"([\w.]+)")re"), "halation"},
         {"addChannelGain(", std::regex("^\\(\\s*" + kLabel + R"re(\s*,\s*"([\w.]+)")re"), "layer"},
@@ -5586,14 +5590,29 @@ void testCommitOnlyRebuild() {
     CHECK(count(src, "&BlendIfBar::valuesCommitted") == 1);
     CHECK(count(src, "&LevelsWidget::valuesCommitted") == 1);
     CHECK(count(src, "&CurveWidget::pointsCommitted") == 1);
-    CHECK(count(src, "&NumericControl::valueCommitted") == 3); // addNumeric, addNumericField, addBase
-    // Each numeric commit handler performs exactly ONE rebuild.
+    // Four handlers write edits (the three shared builders plus pixel size).
+    // The ISO-to-size display refresh must not create an extra edit/rebuild.
+    CHECK(count(src, "&NumericControl::valueCommitted") == 5);
+    int editHandlers = 0, displayHandlers = 0;
+    // Each editing commit handler performs exactly ONE rebuild.
     for (size_t p = 0; (p = src.find("&NumericControl::valueCommitted", p)) != std::string::npos; p += 10) {
         size_t open = src.rfind("connect(", p);
         CHECK(open != std::string::npos);
         std::string call = balancedCall(src, open + 7);
-        CHECK(count(call, "rebuildStack()") == 1);
+        if (call.find("refreshSize") != std::string::npos) {
+            ++displayHandlers;
+            CHECK(count(call, "rebuildStack()") == 0);
+            const size_t begin = src.find("auto refreshSize =");
+            const size_t end = src.find("connect(isoControl", begin);
+            CHECK(begin != std::string::npos && end != std::string::npos);
+            if (begin != std::string::npos && end != std::string::npos)
+                CHECK(count(src.substr(begin, end - begin), "rebuildStack()") == 0);
+        } else {
+            ++editHandlers;
+            CHECK(count(call, "rebuildStack()") == 1);
+        }
     }
+    CHECK(editHandlers == 4 && displayHandlers == 1);
     // ...because the writer callbacks only WRITE: none of them rebuild.
     {
         size_t a = src.find("auto addNumericField ="), b = src.find("if (l.type == \"filmGrain\") {");
@@ -5687,7 +5706,7 @@ void testRawRedevelop() {
                                                               o.raw.highlightMode));
     };
     const ReaderFactory tooBig = [](const std::string&, const ReaderOptions& o) {
-        return std::unique_ptr<ImageReader>(new MockRawReader(20000, 10000, false,
+        return std::unique_ptr<ImageReader>(new MockRawReader(50000, 40000, false,
                                                               o.raw.highlightMode));
     };
     // Store-backed snapshots in tests: hermetic (no temp files) and fast.
@@ -5750,9 +5769,9 @@ void testRawRedevelop() {
     err.clear();
     CHECK(!doc.redevelop(&err, rebuild, otherGeometry, fakeStores) &&
           err.find("geometry") != std::string::npos);
-    // The 150MP preview cap trips before anything is allocated.
+    // The 1GP preview cap trips before anything is allocated.
     CHECK(!doc.load("/photos/huge.dng", &err, rebuild, tooBig, fakeStores) &&
-          err.find("150MP") != std::string::npos);
+          err.find("1GP") != std::string::npos);
 
     // --- redevelopment is repeatable and reversible (switching back restores the look)
     CHECK(doc.redevelop(&err, blend, mock, fakeStores));
@@ -6042,6 +6061,26 @@ void testDocumentSnapshot() {
         for (int x = 0; x < 64 * 3; ++x)
             CHECK(back[x] == static_cast<uint16_t>((x * 31 + 17) & 0xffff));
     }
+    // A 610 MP panorama reaches decoding with bounded buffers, and can
+    // be cancelled after the first band without reading the whole image.
+    {
+        MockRawReader panorama(34944, 17472);
+        bool progressed = false;
+        try {
+            decodeSourceImage(panorama, ReaderOptions{}, fakeStores,
+                [&](int64_t done, int64_t total) {
+                    progressed = true;
+                    CHECK(total == 17472 && done > 0);
+                    CHECK(static_cast<uint64_t>(done) * 34944 * 3 * 6 <=
+                          (32ull << 20));
+                    return false;
+                });
+            CHECK(false);
+        } catch (const std::runtime_error& e) {
+            CHECK(std::string(e.what()) == "image load cancelled");
+        }
+        CHECK(progressed);
+    }
     // --- over-cap decodes refuse before any allocation or read
     {
         struct HugeInfoReader final : public ImageReader {
@@ -6056,7 +6095,7 @@ void testDocumentSnapshot() {
         try {
             decodeSourceImage(huge, fakeStores);
         } catch (const std::runtime_error& e) {
-            CHECK(std::string(e.what()).find("150MP") != std::string::npos);
+            CHECK(std::string(e.what()).find("1GP") != std::string::npos);
         }
     }
 

@@ -9,6 +9,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <cmath>
+#include <algorithm>
 
 namespace grain {
 
@@ -18,11 +19,11 @@ namespace {
 // right and rejoin the spine at a "+" sum; the Blend If gate is a diamond
 // sitting on the spine itself.
 constexpr int kTop = 8;
-constexpr int kRowH = 38;    // per-stage vertical rhythm
+constexpr int kRowH = 40;    // per-stage vertical rhythm
 constexpr int kSpineX = 118; // the signal spine
-constexpr int kBoxW = 132, kBoxH = 24;
+constexpr int kBoxW = 176, kBoxH = 26;
 constexpr int kTapW = 104;   // tap boxes sit right of the spine
-constexpr int kSrcGap = 16;  // source box -> first stage
+constexpr int kSrcGap = 8;  // source box -> first stage
 
 const QColor kRailC(120, 175, 130);
 const QColor kChainC(150, 155, 168);
@@ -101,19 +102,24 @@ QSize FlowDiagram::sizeHint() const {
     return {270, static_cast<int>(y + 16 + kBoxH + 10)};
 }
 
+double FlowDiagram::spineX() const {
+    const bool branches = std::any_of(items_.begin(), items_.end(), sideTap);
+    return branches ? (width() - 270.0) / 2.0 + kSpineX : width() / 2.0;
+}
+
 QRectF FlowDiagram::boxRect(size_t i) const {
     double top = kTop + (sourceInfo_.isEmpty() ? kBoxH : 36) + kSrcGap;
     for (size_t j = 0; j < i && j < items_.size(); ++j)
         top += kRowH + rowExtra(items_[j]);
     const Item& it = items_[i];
     double w = sideTap(it) ? kTapW : it.checkpoint ? kBoxW + 40 : kBoxW;
-    double x = sideTap(it) ? kSpineX + 42 : kSpineX - w / 2.0;
+    double x = sideTap(it) ? spineX() + 42 : spineX() - w / 2.0;
     return {x, top + 10, w, static_cast<double>(kBoxH)};
 }
 
 QRectF FlowDiagram::dotRect(size_t i) const {
     QRectF b = boxRect(i);
-    return {b.left() + 5, b.center().y() - 5, 10, 10};
+    return {b.left() + 7, b.center().y() - 4, 8, 8};
 }
 
 QRectF FlowDiagram::delRect(size_t i) const {
@@ -153,13 +159,13 @@ void FlowDiagram::paintEvent(QPaintEvent*) {
                    bool sel, bool enabled, bool withDot,
                    double rightPad = 4.0) {
         p.setPen(QPen(sel ? kSelC : dim ? edge.darker(180) : edge,
-                      sel ? 2.2 : 1.4));
-        p.setBrush(sel ? QColor(58, 58, 58) : QColor(43, 43, 43));
-        p.drawRoundedRect(r, 5, 5);
+                      sel ? 1.5 : 1.0));
+        p.setBrush(sel ? QColor(49, 49, 49) : QColor(43, 43, 43));
+        p.drawRoundedRect(r, 3, 3);
         if (withDot) {
             p.setPen(QPen(QColor(20, 20, 20), 1));
             p.setBrush(enabled ? QColor(120, 200, 140) : QColor(80, 80, 80));
-            p.drawEllipse(QRectF(r.left() + 5, r.center().y() - 5, 10, 10));
+            p.drawEllipse(QRectF(r.left() + 7, r.center().y() - 4, 8, 8));
         }
         p.setPen(dim ? QColor(120, 120, 120) : QColor(228, 228, 233));
         QFont f = p.font();
@@ -168,7 +174,7 @@ void FlowDiagram::paintEvent(QPaintEvent*) {
         // Plain nodes (source, base adjustments, output) centre their label to
         // match the source box; layer nodes carry a left enable-dot and right
         // controls, so they read better left-aligned after the dot.
-        QRectF textR = r.adjusted(withDot ? 18 : 0, 0, -rightPad, 0);
+        QRectF textR = r.adjusted(withDot ? 22 : 0, 0, -rightPad, 0);
         const auto align =
             (withDot ? Qt::AlignLeft : Qt::AlignHCenter) | Qt::AlignVCenter;
         p.drawText(textR, align,
@@ -178,10 +184,11 @@ void FlowDiagram::paintEvent(QPaintEvent*) {
 
     // Source stage, centered on the spine: file name + vitals when known.
     double srcH = sourceInfo_.isEmpty() ? kBoxH : 36;
-    QRectF src(kSpineX - 106, kTop, 212, srcH);
-    p.setPen(QPen(kRailC, 1.6));
+    const double sourceWidth = std::min(212.0, width() - 16.0);
+    QRectF src(spineX() - sourceWidth / 2, kTop, sourceWidth, srcH);
+    p.setPen(QPen(kRailC, 1.0));
     p.setBrush(QColor(43, 43, 43));
-    p.drawRoundedRect(src, 5, 5);
+    p.drawRoundedRect(src, 3, 3);
     {
         QFont f = p.font();
         f.setPointSizeF(10.5);
@@ -209,9 +216,9 @@ void FlowDiagram::paintEvent(QPaintEvent*) {
     double prevY = src.bottom();
     bool firstSeg = true; // the segment out of the source stays green
     auto spineSeg = [&](double toY, bool arrow) {
-        p.setPen(QPen(firstSeg ? kRailC : kChainC, firstSeg ? 2.0 : 1.6));
-        p.drawLine(QPointF(kSpineX, prevY), QPointF(kSpineX, toY));
-        if (arrow && !firstSeg) arrowHead(p, QPointF(kSpineX, toY), 0, 1);
+        p.setPen(QPen(firstSeg ? kRailC : kChainC, 1.2));
+        p.drawLine(QPointF(spineX(), prevY), QPointF(spineX(), toY));
+        if (arrow && !firstSeg) arrowHead(p, QPointF(spineX(), toY), 0, 1);
         firstSeg = false;
     };
 
@@ -230,25 +237,25 @@ void FlowDiagram::paintEvent(QPaintEvent*) {
             p.setPen(QPen(c, 1.6));
             p.setBrush(Qt::NoBrush);
             // branch out of the spine into the box...
-            QPainterPath outP(QPointF(kSpineX, r.top() - 4));
-            outP.cubicTo(QPointF(kSpineX + 40, r.top() - 6),
+            QPainterPath outP(QPointF(spineX(), r.top() - 4));
+            outP.cubicTo(QPointF(spineX() + 40, r.top() - 6),
                          QPointF(r.left() - 26, cy), QPointF(r.left() - 2, cy));
             p.drawPath(outP);
             arrowHead(p, QPointF(r.left() - 1, cy), 1, 0.25);
             // ...and back down into the "+" rejoin on the spine
             QPainterPath inP(QPointF(r.center().x(), r.bottom() + 1));
             inP.cubicTo(QPointF(r.center().x(), plusY + 4),
-                        QPointF(kSpineX + 34, plusY), QPointF(kSpineX + 8, plusY));
+                        QPointF(spineX() + 34, plusY), QPointF(spineX() + 8, plusY));
             p.drawPath(inP);
-            arrowHead(p, QPointF(kSpineX + 7, plusY), -1, 0.15);
+            arrowHead(p, QPointF(spineX() + 7, plusY), -1, 0.15);
             box(r, it.name, kTapC, !it.enabled, sel, it.enabled,
                 it.layerIndex >= 0,
                 it.layerIndex >= 0 ? (it.lockable ? 34.0 : 18.0) : 4.0);
             p.setPen(QPen(c, 1.4));
             p.setBrush(Qt::NoBrush);
-            p.drawEllipse(QPointF(kSpineX, plusY), 5.5, 5.5);
-            p.drawLine(QPointF(kSpineX - 3, plusY), QPointF(kSpineX + 3, plusY));
-            p.drawLine(QPointF(kSpineX, plusY - 3), QPointF(kSpineX, plusY + 3));
+            p.drawEllipse(QPointF(spineX(), plusY), 5.5, 5.5);
+            p.drawLine(QPointF(spineX() - 3, plusY), QPointF(spineX() + 3, plusY));
+            p.drawLine(QPointF(spineX(), plusY - 3), QPointF(spineX(), plusY + 3));
             if (it.layerIndex >= 0) {
             // Right-side controls, mirroring the enable dot: × removes;
             // the padlock (lockable layers) toggles the bake below.
@@ -275,7 +282,7 @@ void FlowDiagram::paintEvent(QPaintEvent*) {
             }
         }
         if (it.gated) {
-                QPointF g((r.center().x() + kSpineX) / 2.0,
+                QPointF g((r.center().x() + spineX()) / 2.0,
                           (r.bottom() + plusY) / 2.0 + 3);
                 QPainterPath d;
                 d.moveTo(g + QPointF(0, -5));
@@ -329,12 +336,12 @@ void FlowDiagram::paintEvent(QPaintEvent*) {
                 // Blend If gate: diamond on the spine itself.
                 double gy = r.bottom() + 12;
                 p.setPen(QPen(kChainC, 1.6));
-                p.drawLine(QPointF(kSpineX, prevY), QPointF(kSpineX, gy - 6));
+                p.drawLine(QPointF(spineX(), prevY), QPointF(spineX(), gy - 6));
                 QPainterPath d;
-                d.moveTo(QPointF(kSpineX, gy - 6));
-                d.lineTo(QPointF(kSpineX + 6, gy));
-                d.lineTo(QPointF(kSpineX, gy + 6));
-                d.lineTo(QPointF(kSpineX - 6, gy));
+                d.moveTo(QPointF(spineX(), gy - 6));
+                d.lineTo(QPointF(spineX() + 6, gy));
+                d.lineTo(QPointF(spineX(), gy + 6));
+                d.lineTo(QPointF(spineX() - 6, gy));
                 d.closeSubpath();
                 p.setPen(QPen(kGateC, 1.4));
                 p.setBrush(QColor(30, 46, 46));
@@ -343,7 +350,7 @@ void FlowDiagram::paintEvent(QPaintEvent*) {
                 QFont f = p.font();
                 f.setPointSizeF(8.0);
                 p.setFont(f);
-                p.drawText(QPointF(kSpineX + 12, gy + 3),
+                p.drawText(QPointF(spineX() + 12, gy + 3),
                            QStringLiteral("blend if"));
                 prevY = gy + 6;
             }
@@ -354,7 +361,7 @@ void FlowDiagram::paintEvent(QPaintEvent*) {
     // Output stage at the foot of the spine.
     double outTop = prevY + 16;
     spineSeg(outTop, true);
-    box(QRectF(kSpineX - 48, outTop, 96, kBoxH), QStringLiteral("output"),
+    box(QRectF(spineX() - 48, outTop, 96, kBoxH), QStringLiteral("Output"),
         kOutC, false, false, true, false);
 
     // insertion marker while dragging
@@ -376,7 +383,7 @@ void FlowDiagram::paintEvent(QPaintEvent*) {
             QPen pen(kSelC, 2.2);
             pen.setDashPattern({3.0, 2.5});
             p.setPen(pen);
-            p.drawLine(QPointF(kSpineX - kBoxW / 2.0 - 6, my),
+            p.drawLine(QPointF(spineX() - kBoxW / 2.0 - 6, my),
                        QPointF(width() - 12, my));
         }
         // ghost box following the cursor

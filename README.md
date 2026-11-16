@@ -147,11 +147,24 @@ open build/GrainStudio.app            # or pass an image:
   neutrally via LibRaw — as-shot white balance, sRGB primaries and gamma,
   16-bit — then graded with Base Characteristics like any other source
   (expect a several-second decode on large sensors).
-- **Toolbar**: Open Image (⌘O), Load/Save Preset (⌘S) — the same JSON format
+- **File menu**: Open Image (⌘O), Load/Save Preset (⌘S) — the same JSON format
   as the CLI — and Export (⌘E) with bit depth / DPI / compression / grain
   plate options. Export re-streams from disk through the out-of-core
   pipeline with a progress bar, so file size is not limited by preview
-  memory (preview itself is capped at 150MP).
+  memory (preview accepts up to 1GP; source decode buffers are bounded to 32 MiB or one row).
+
+- **Controls**: add layers through **+ Grain**, **+ Adjustment**, or **+ Effect**.
+  Double-click a slider to reset its neutral/default value, or use a section's
+  reset button to reset that section. Keyboard arrows still nudge values.
+  **Gamma offset** is actual gamma minus one: offset 0 means gamma 1, +0.2
+  means gamma 1.2, and −0.2 means gamma 0.8. HDR sliders darken to the left
+  and brighten to the right; existing highlight-recovery presets retain
+  their appearance and display a negative adjustment.
+- **Film Grain size**: displayed in full-resolution source pixels. Legacy
+  physical-size presets are converted for display without rewriting the
+  look; editing the size stores an explicit pixel pitch that stays fixed
+  across image resolutions. Status remains in the floating preview pill;
+  source and render diagnostics occupy one line at the bottom.
 
 ## CLI usage
 

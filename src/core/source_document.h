@@ -36,6 +36,9 @@ struct SourceImage {
     // decode (load or redevelop), stable for the snapshot's lifetime:
     // cache keys change if and only if the source snapshot changes.
     uint64_t snapshotId = 0;
+    // Native UNORM16 samples at the histogram's stable flattened stride.
+    // Collected during decode so histograms never scan the full store again.
+    std::vector<uint16_t> histogramSamples;
     // Immutable decoder options effective for this published decode.
     ReaderOptions readerOptions;
 };
@@ -57,7 +60,7 @@ using DecodeProgress = std::function<bool(int64_t doneRows, int64_t totalRows)>;
 
 // Decodes every row of `reader` into the snapshot store (8-bit sources
 // promote exactly as value*257). Throws std::runtime_error (e.g. for an
-// image over the 150 MP preview cap, before allocating) or whatever the
+// image over the 1 GP preview cap, before allocating) or whatever the
 // reader throws. Allocates only band-sized buffers plus the paged store.
 std::shared_ptr<const SourceImage>
 decodeSourceImage(ImageReader& reader,
@@ -66,6 +69,9 @@ std::shared_ptr<const SourceImage>
 decodeSourceImage(ImageReader& reader, const ReaderOptions& options,
                   const StoreBackendFactory& backend = {},
                   const DecodeProgress& progress = {});
+
+// Encoded working-sRGB histogram samples collected during source decode.
+std::vector<float> sourceHistogramProxy(const SourceImage& snapshot);
 
 // Sequential reader over one immutable snapshot: rows flow through the
 // store's paged cache as float [0,1]. Holds the snapshot, so a concurrent

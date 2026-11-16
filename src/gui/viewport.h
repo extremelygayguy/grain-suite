@@ -49,9 +49,11 @@ public:
     // progress percentage (0..100, -1 = none) joins it for long renders.
     void setStatus(const QColor& dot, const QString& text, int progress = -1);
     void setStatusProgress(int progress);
+    void setStatusPillVisible(bool visible) { statusPillVisible_ = visible; update(); }
 
 signals:
     void viewChanged();
+    void statusChanged(const QString& text, int progress);
     // The zoom pill (top right) was clicked: host shows the zoom menu.
     void zoomPillClicked();
 
@@ -72,6 +74,7 @@ protected:
 
 private:
     void drawStatusPill(QPainter& p);
+    bool statusPillVisible_ = true;
     int64_t imgW_ = 0, imgH_ = 0;
     double zoom_ = 0.0; // 0 = fit
     double centerX_ = 0.0, centerY_ = 0.0; // image coords at widget center

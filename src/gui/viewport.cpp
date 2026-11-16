@@ -127,12 +127,14 @@ void Viewport::setStatus(const QColor& dot, const QString& text,
     statusDot_ = dot;
     statusText_ = text;
     statusPct_ = progress;
+    emit statusChanged(statusText_, statusPct_);
     update();
 }
 
 void Viewport::setStatusProgress(int progress) {
     if (statusPct_ == progress) return;
     statusPct_ = progress;
+    emit statusChanged(statusText_, statusPct_);
     update();
 }
 
@@ -173,7 +175,7 @@ void Viewport::drawZoomPill(QPainter& p) {
 }
 
 void Viewport::drawStatusPill(QPainter& p) {
-    if (statusText_.isEmpty()) return;
+    if (!statusPillVisible_ || statusText_.isEmpty()) return;
     QFont f = p.font();
     f.setPointSizeF(11.0);
     p.setFont(f);

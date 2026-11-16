@@ -61,8 +61,8 @@ struct BasePointOps {
     // the slider magnitude so 0 is bit-exact and there is no jump off zero.
     // Applied per channel (like the bells): recovered highlights desaturate
     // slightly vs a luminance-only variant — consistent with the bells.
-    float hdrHighlight = 0.0f; // 0..1 highlight recovery (pulls highlights down)
-    float hdrShadow = 0.0f;    // 0..1 shadow lift (opens shadows)
+    float hdrHighlight = 0.0f; // -1..1: positive recovery, negative highlight brightening
+    float hdrShadow = 0.0f;    // -1..1: positive shadow lift, negative shadow darkening
     float hdrWhite = 0.0f;     // -1..1 white point: gain + soft shoulder
     float hdrBlack = 0.0f;     // -1..1 black point: offset + soft toe
     Curve curve;             // RGB curve, applied per channel; empty = identity

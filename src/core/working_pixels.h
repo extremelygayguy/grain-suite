@@ -54,7 +54,9 @@ void dequantizeWorkingRow(const uint16_t* src, float* dst, size_t n);
 void legacyWorkingCheckpoint(std::span<float> samples);
 
 // Source ICC -> encoded working domain (no-op for a profile-free source,
-// which is already sRGB-encoded). Alpha is never transformed.
+// which is already sRGB-encoded). Alpha is never transformed. On macOS,
+// large buffers use disjoint pixel slices on the system worker pool; the
+// caller waits for every slice, and the pixel math is unchanged.
 //
 // Known limitation: linearToSrgb() clamps to [0,1], so a colour outside
 // the sRGB gamut (negative or >1 linear components from a wide-gamut

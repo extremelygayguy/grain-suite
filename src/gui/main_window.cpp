@@ -374,6 +374,8 @@ bool openInLaserRasterEngine(const QString& file) {
 // fill the column and elide, shrinking to a small floor instead of pushing.
 void relaxColumnWidth(QWidget* host) {
     if (!host) return;
+    for (auto* spin : host->findChildren<QAbstractSpinBox*>())
+        spin->setButtonSymbols(QAbstractSpinBox::NoButtons);
     for (QComboBox* cb : host->findChildren<QComboBox*>()) {
         cb->setSizeAdjustPolicy(
             QComboBox::AdjustToMinimumContentsLengthWithIcon);
@@ -523,22 +525,26 @@ MainWindow::MainWindow() {
     auto* addLay = new QHBoxLayout(addRow);
     addLay->setContentsMargins(0, 0, 0, 0);
     addLay->setSpacing(4);
-    // One "Add layer" pulldown with a submenu per category. Reparenting a
-    // QMenu must keep its window flags, or it loses Qt::Popup and the
-    // submenu no longer opens.
-    auto* addLayerBtn = makeAddBtn(QStringLiteral("＋ Add layer"));
-    for (auto* category : {grainBtn, fxBtn, adjBtn}) {
-        auto* menu = category->menu();
-        menu->setTitle(category == grainBtn ? QStringLiteral("Grain")
-                       : category == fxBtn ? QStringLiteral("Effects")
-                                           : QStringLiteral("Adjustments"));
-        menu->setParent(addLayerBtn->menu(), menu->windowFlags());
-        addLayerBtn->menu()->addMenu(menu);
-        delete category;
+    // Direct category menus, kept compact above the signal-flow graph.
+    grainBtn->setText(QStringLiteral("+ Grain"));
+    adjBtn->setText(QStringLiteral("+ Adjustment"));
+    fxBtn->setText(QStringLiteral("+ Effect"));
+    grainBtn->setObjectName(QStringLiteral("addGrainMenu"));
+    adjBtn->setObjectName(QStringLiteral("addAdjustmentMenu"));
+    fxBtn->setObjectName(QStringLiteral("addEffectMenu"));
+    for (auto* button : {grainBtn, adjBtn, fxBtn}) {
+        button->setFixedHeight(28);
+        button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        button->setStyleSheet(QStringLiteral(
+            "QToolButton { background:#292929; color:#d8d8dd; border:1px solid #424242;"
+            " border-radius:3px; padding:2px 12px 2px 5px; font-size:13px; }"
+            "QToolButton:hover { background:#303030; border-color:#a26838; color:#ffffff; }"
+            "QToolButton:pressed { background:#35302a; }"
+            "QToolButton:focus { border-color:#f5811f; }"
+            "QToolButton::menu-indicator { subcontrol-origin:padding;"
+            " subcontrol-position:right center; right:4px; width:6px; height:5px; }"));
+        addLay->addWidget(button);
     }
-    addLay->addWidget(addLayerBtn);
-    addLay->addStretch(1);
-    rightLay->addWidget(addRow);
 
     // The Signal Flow diagram IS the stack: click to select, drag to
     // reorder, click the dot to toggle, right-click / Delete to remove.
@@ -548,6 +554,8 @@ MainWindow::MainWindow() {
         QStringLiteral("Drag boxes to reorder · click the dot to enable/disable"));
     auto* flowLay = new QVBoxLayout(flowBox);
     flowLay->setContentsMargins(0, 0, 0, 0);
+    flowLay->setSpacing(2);
+    flowLay->addWidget(addRow);
     flow_ = new FlowDiagram;
     flowLay->addWidget(flow_);
     connect(flow_, &FlowDiagram::layerSelected, this, [this](int idx) {
@@ -735,31 +743,8 @@ MainWindow::MainWindow() {
 
     rebuildBaseEditor();
 
-    // --- toolbar ---
-    auto* tb = addToolBar(QStringLiteral("Main"));
-    tb->setMovable(false);
-    tb->addAction(QStringLiteral("Open Image…"), this, &MainWindow::openImage);
-    tb->addAction(QStringLiteral("Load Preset…"), this, &MainWindow::loadPreset);
-    tb->addAction(QStringLiteral("Save Preset…"), QKeySequence::Save, this,
-                  &MainWindow::savePreset);
-    tb->addSeparator();
-    tb->addAction(QStringLiteral("Export…"), this, &MainWindow::exportImage);
-    tb->addAction(QStringLiteral("→ LRE"), this,
-                  &MainWindow::sendToLaserRasterEngine)
-        ->setToolTip(QStringLiteral(
-            "Send the processed image to the Laser Raster Engine (⌘P)"));
-    tb->addSeparator();
-    auto* previewAct = tb->addAction(QStringLiteral("Preview"));
-    previewAct->setCheckable(true);
-    previewAct->setChecked(true);
-    previewAct->setShortcut(Qt::Key_Space);
-    previewAct->setToolTip(QStringLiteral("Toggle grain preview (Space)"));
-    connect(previewAct, &QAction::toggled, this, [this](bool on) {
-        previewEnabled_ = on;
-        ++stackRev_; // force a re-render despite identical view
-        schedulePreview();
-    });
-
+    // Commands live in the native macOS menu bar.
+    menuBar()->setNativeMenuBar(true);
     // --- file menu: recents ---
     auto* fileMenu = menuBar()->addMenu(QStringLiteral("File"));
     fileMenu->addAction(QStringLiteral("Open Image…"), QKeySequence::Open,
@@ -780,6 +765,11 @@ MainWindow::MainWindow() {
         openTestTarget(12000, 8400, QStringLiteral("target_chart_100mp.png"));
     });
     fileMenu->addSeparator();
+    fileMenu->addAction(QStringLiteral("Load Preset…"),
+                        QKeySequence(QStringLiteral("Ctrl+Shift+O")), this, &MainWindow::loadPreset);
+    fileMenu->addAction(QStringLiteral("Save Preset…"), QKeySequence::Save,
+                        this, &MainWindow::savePreset);
+    fileMenu->addSeparator();
     fileMenu->addAction(QStringLiteral("Export…"),
                         QKeySequence(QStringLiteral("Ctrl+E")), this,
                         &MainWindow::exportImage);
@@ -789,6 +779,17 @@ MainWindow::MainWindow() {
 
     // --- view menu: zoom shortcuts ---
     auto* viewMenu = menuBar()->addMenu(QStringLiteral("View"));
+    auto* previewAct = viewMenu->addAction(QStringLiteral("Preview"));
+    previewAct->setObjectName(QStringLiteral("togglePreview"));
+    previewAct->setCheckable(true);
+    previewAct->setChecked(true);
+    previewAct->setShortcut(Qt::Key_Space);
+    connect(previewAct, &QAction::toggled, this, [this](bool on) {
+        previewEnabled_ = on;
+        ++stackRev_;
+        schedulePreview();
+    });
+    viewMenu->addSeparator();
     viewMenu->addAction(QStringLiteral("Zoom to 100%"),
                         QKeySequence(QStringLiteral("Ctrl+1")), this, [this] {
                             viewport_->setZoom(1.0);
@@ -845,13 +846,39 @@ MainWindow::MainWindow() {
         QSettings().setValue(QStringLiteral("openTargetOnLaunch"), on);
     });
 
-    // --- status bar ---
+    // One quiet row: source metadata on the left, render diagnostics on the right.
     statusInfo_ = new QLabel(QStringLiteral("No image loaded"));
+    statusInfo_->setObjectName(QStringLiteral("sourceDiagnostics"));
+    renderStatus_ = new QLabel;
+    renderStatus_->setObjectName(QStringLiteral("renderDiagnostics"));
+    renderStatus_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    for (QLabel* label : {statusInfo_, renderStatus_}) {
+        label->setWordWrap(false);
+        label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        label->setFixedHeight(18);
+        label->setStyleSheet(QStringLiteral("color:#969696; font-size:11px; padding:0 6px;"));
+    }
+    statusBar()->setObjectName(QStringLiteral("diagnosticBar"));
+    statusBar()->setSizeGripEnabled(false);
+    statusBar()->setFixedHeight(22);
+    statusBar()->setStyleSheet(QStringLiteral(
+        "QStatusBar { border-top:1px solid #333333; } QStatusBar::item { border:none; }"));
+    statusBar()->addWidget(statusInfo_, 3);
+    statusBar()->addPermanentWidget(renderStatus_, 2);
     progress_ = new QProgressBar;
-    progress_->setMaximumWidth(220);
+    progress_->setMaximumWidth(160);
+    progress_->setFixedHeight(12);
     progress_->setVisible(false);
-    statusBar()->addWidget(statusInfo_, 1);
     statusBar()->addPermanentWidget(progress_);
+    diagnosticTimer_ = new QTimer(this);
+    diagnosticTimer_->setInterval(1000);
+    connect(diagnosticTimer_, &QTimer::timeout, this, &MainWindow::refreshDiagnosticLine);
+    connect(viewport_, &Viewport::statusChanged, this, [this](const QString& text, int percent) {
+        previewStatusText_ = text;
+        previewStatusPercent_ = percent;
+        refreshDiagnosticLine();
+    });
+    viewport_->setStatusPillVisible(true);
     setPreviewLight(PreviewLight::Red, QStringLiteral("no image"));
 
     // --- preview machinery ---
@@ -973,6 +1000,7 @@ bool MainWindow::openImagePath(const QString& path) {
                              .arg(info.bitDepth)
                              .arg(info.icc.empty() ? QStringLiteral("")
                                                    : QStringLiteral(" · ICC")));
+    statusInfo_->setToolTip(statusInfo_->text());
     if (flow_) {
         double mp = static_cast<double>(info.width) *
                     static_cast<double>(info.height) / 1e6;
@@ -996,6 +1024,7 @@ bool MainWindow::openImagePath(const QString& path) {
     // disappears) to match whether the freshly opened file is a RAW; it also
     // pushes the chained Levels / Curves / Output backdrops for the new image.
     rebuildBaseEditor();
+    rebuildEditor(); // pixel-sized grain controls depend on source dimensions
     schedulePreview();
     return true;
 }
@@ -1147,8 +1176,8 @@ void MainWindow::computeHistograms() {
     binHistograms(histProxy_.data(), histProxyN_, histProxyCh_, histograms_);
 }
 
-// Snapshot a float [0,1] proxy of the source (~500k samples) once per load;
-// the staged histograms replay the base ops over copies of it.
+// Convert the native samples collected during decode to the display-space
+// histogram proxy; the staged histograms replay base ops over copies of it.
 void MainWindow::buildHistProxy() {
     histProxy_.clear();
     histProxyN_ = 0;
@@ -1158,30 +1187,9 @@ void MainWindow::buildHistProxy() {
     if (!snap || !snap->store) return;
     const ImageInfo& info = snap->info;
     const int ch = info.channels;
-    const int64_t W = info.width;
-    const int64_t total = W * info.height;
-    const int64_t step = std::max<int64_t>(1, total / 500000);
-    const int64_t count = (total + step - 1) / step;
-    histProxy_.resize(static_cast<size_t>(count) * ch);
-    std::vector<uint16_t> row(static_cast<size_t>(W) * ch);
-    int64_t k = 0;
-    for (int64_t y = 0; y < info.height; ++y) {
-        snap->store->readRect(Rect64{0, y, W, 1}, EdgePolicy::Clamp,
-                              row.data());
-        // First sample index at or after this row's start, then every step.
-        for (int64_t x = (step - (y * W) % step) % step; x < W; x += step) {
-            const uint16_t* s = row.data() + x * ch;
-            float* d = histProxy_.data() + k * ch;
-            for (int c = 0; c < ch; ++c) d[c] = s[c] / 65535.0f;
-            ++k;
-        }
-    }
-    histProxyN_ = k;
+    histProxy_ = sourceHistogramProxy(*snap);
+    histProxyN_ = static_cast<int64_t>(histProxy_.size() / ch);
     histProxyCh_ = ch;
-    // Histogram stages consume the same encoded working-sRGB samples as the
-    // render plan, never native-profile values mislabeled as sRGB.
-    ColorManager cm(info.icc, ch);
-    toWorkingEncoded(cm, histProxy_.data(), static_cast<int>(k), ch);
 }
 
 void MainWindow::binHistograms(const float* px, int64_t n, int ch,
@@ -1293,11 +1301,37 @@ json MainWindow::stackJson() const {
 
 void MainWindow::setPreviewLight(PreviewLight light, const QString& text,
                                  int progress) {
-    // Centered pill on the viewport, not a corner label.
+    if (light == PreviewLight::Amber) {
+        if (!previewElapsed_.isValid()) previewElapsed_.start();
+        diagnosticTimer_->start();
+    } else {
+        if (diagnosticTimer_->isActive() && previewElapsed_.isValid())
+            previewDurationMs_ = previewElapsed_.elapsed();
+        diagnosticTimer_->stop();
+    }
+    // Viewport status also feeds the single-line diagnostics footer.
     const StatusLight sl = light == PreviewLight::Green  ? StatusLight::Green
                            : light == PreviewLight::Amber ? StatusLight::Amber
                                                           : StatusLight::Red;
     viewport_->setStatus(statusColor(sl), text, progress);
+    refreshDiagnosticLine();
+}
+
+void MainWindow::refreshDiagnosticLine() {
+    QString text;
+    const auto view = viewport_->currentView();
+    if (doc_ && doc_->isLoaded() && view.valid()) {
+        text = QStringLiteral("Preview %1 × %2 · 1:%3")
+                   .arg(view.outW).arg(view.outH).arg(view.step);
+        const qint64 ms = diagnosticTimer_->isActive() && previewElapsed_.isValid()
+                              ? previewElapsed_.elapsed() : previewDurationMs_;
+        if (previewStatusText_.contains(QStringLiteral("cached")) && !diagnosticTimer_->isActive())
+            text += QStringLiteral(" · cached");
+        else if (ms >= 0)
+            text += QStringLiteral(" · %1 s").arg(ms / 1000.0, 0, 'f', 1);
+    }
+    renderStatus_->setText(text);
+    renderStatus_->setToolTip(text);
 }
 
 std::string MainWindow::prefixDumpFor(int lastIncl) const {
@@ -1744,6 +1778,7 @@ void MainWindow::addLayer(const std::string& type) {
 }
 
 void MainWindow::removeLayer() {
+    if (layerPanel_) layerPanel_->setResetAction(QString(), {});
     int row = selectedLayer_;
     if (row < 0 || row >= static_cast<int>(layers_.size())) return;
     layers_.erase(layers_.begin() + row);
@@ -1821,6 +1856,18 @@ void MainWindow::rebuildEditor() {
     // The panel header names the layer, so the model's own controls need no
     // section header of their own and sit at the top where the work happens.
     if (layerPanel_) layerPanel_->setTitle(prettyLayerName(l.type).toUpper());
+    if (layerPanel_) layerPanel_->setResetAction(
+        QStringLiteral("Reset %1 sliders").arg(prettyLayerName(l.type)), [this] {
+            // Keep stock, model options, routing and seed; reset the visible
+            // numeric controls to their own (possibly stock-dependent) defaults.
+            for (auto* control : editorHost_->findChildren<NumericControl*>()) {
+                if (!control->isEnabled()) continue;
+                control->setValue(control->spec().def);
+                control->valueLive(control->spec().def);
+            }
+            if (liveEditDebounce_) liveEditDebounce_->stop();
+            rebuildStack();
+        });
 
     // Capability table — the single source of truth that replaces the five
     // early returns this function used to have. Grouping mirrors what the
@@ -1860,7 +1907,7 @@ void MainWindow::rebuildEditor() {
         const ParameterSpec* found = findParameterSpec(model, key, variant);
         if (!found) {
             qWarning("no ParameterSpec for %s.%s[%s]", model, key, variant);
-            return;
+            return static_cast<NumericControl*>(nullptr);
         }
         ParameterSpec spec = *found;
         if (effectiveDefault) spec.def = *effectiveDefault;
@@ -1886,6 +1933,7 @@ void MainWindow::rebuildEditor() {
                     rebuildStack();
                 });
         form->addRow(label, control);
+        return control;
     };
 
     // Numeric row whose value lives outside l.params (a layer field or a
@@ -1942,6 +1990,7 @@ void MainWindow::rebuildEditor() {
                     l.params["stockProfile"] = s.toStdString();
                     // Let the profile drive its own defaults again.
                     l.params.erase("grainSize");
+                    l.params.erase("grainSizePx");
                     l.params.erase("colorSaturation");
                     l.params.erase("amplitude");
                     rebuildStack();
@@ -1949,11 +1998,50 @@ void MainWindow::rebuildEditor() {
                                        [this] { rebuildEditor(); });
                 });
         form->addRow(QStringLiteral("Stock"), stock);
-        addNumeric(QStringLiteral("ISO"), "filmGrain", "iso");
-        // Grain size / saturation / amplitude are stock-dependent: the shown
-        // default and the Reset target are the selected stock's values.
-        addNumeric(QStringLiteral("Grain size (µm)"), "filmGrain", "grainSize", "",
-                   floatAsDecimal(defs.grainSizeUm));
+        auto* isoControl = addNumeric(QStringLiteral("ISO"), "filmGrain", "iso");
+        // Match the engine's source-resolution pitch, including legacy ISO
+        // scaling and its 0.75-pixel floor. Merely opening a file/preset never
+        // rewrites its values; the first size edit stores an explicit px pitch.
+        const int64_t imageWidth = doc_ && doc_->isLoaded() ? doc_->info().width : 0;
+        auto pitchFor = [&l, imageWidth](float um) {
+            float pitch = um * static_cast<float>(imageWidth) / 36000.0f;
+            const float iso = l.params.value("iso", 400.0f);
+            pitch *= std::pow(std::max(iso, 25.0f) / 400.0f, 0.15f);
+            return std::max(pitch, 0.75f);
+        };
+        auto roundedPx = [](double value) { return std::round(value * 1000.0) / 1000.0; };
+        ParameterSpec pxSpec = *findParameterSpec("filmGrain", "grainSize");
+        pxSpec.key = "grainSizePx";
+        pxSpec.units = "px";
+        pxSpec.min = 0.75;
+        pxSpec.def = roundedPx(pitchFor(defs.grainSizeUm));
+        pxSpec.max = std::max(64.0, pxSpec.def);
+        pxSpec.engineMin = pxSpec.min;
+        pxSpec.engineMax = pxSpec.max;
+        const double explicitPx = l.params.value("grainSizePx", 0.0);
+        const double legacyPx = pitchFor(l.params.value("grainSize", defs.grainSizeUm));
+        auto* sizeControl = new NumericControl(pxSpec,
+            explicitPx > 0 ? explicitPx : roundedPx(legacyPx));
+        sizeControl->setObjectName(QStringLiteral("filmGrainSizePixels"));
+        sizeControl->setEnabled(imageWidth > 0 || explicitPx > 0);
+        if (!sizeControl->isEnabled())
+            sizeControl->setToolTip(QStringLiteral("Open an image to show its grain size in pixels"));
+        auto writeSize = [&l](double value) { l.params["grainSizePx"] = value; };
+        connect(sizeControl, &NumericControl::valueLive, this, [this, writeSize](double value) {
+            writeSize(value); queueLivePreview();
+        });
+        connect(sizeControl, &NumericControl::valueCommitted, this, [this, writeSize](double value) {
+            if (liveEditDebounce_) liveEditDebounce_->stop();
+            writeSize(value); rebuildStack();
+        });
+        auto refreshSize = [&l, sizeControl, pitchFor, roundedPx, defs](double) {
+            sizeControl->setDefaultValue(roundedPx(pitchFor(defs.grainSizeUm)));
+            if (l.params.value("grainSizePx", 0.0) <= 0)
+                sizeControl->setValue(roundedPx(pitchFor(l.params.value("grainSize", defs.grainSizeUm))));
+        };
+        connect(isoControl, &NumericControl::valueLive, sizeControl, refreshSize);
+        connect(isoControl, &NumericControl::valueCommitted, sizeControl, refreshSize);
+        form->addRow(QStringLiteral("Grain size (px)"), sizeControl);
         addNumeric(QStringLiteral("Color saturation"), "filmGrain", "colorSaturation", "",
                    floatAsDecimal(defs.colorSaturation));
         addNumeric(QStringLiteral("Amplitude"), "filmGrain", "amplitude", "",
@@ -2725,8 +2813,30 @@ void MainWindow::rebuildBaseEditor() {
             qWarning("no ParameterSpec for base.%s", key);
             return;
         }
-        auto* control = new NumericControl(*spec, get(key, spec->def));
-        auto commit = setp(key);
+        ParameterSpec displaySpec = *spec;
+        double displayed = get(key, spec->def);
+        const bool gamma = std::string_view(key) == "gamma";
+        const bool recovery = std::string_view(key) == "hdr.highlight";
+        if (gamma) {
+            // The display is a literal offset: engine gamma = 1 + offset.
+            // Keep stored multipliers untouched until the user actually edits.
+            displaySpec.min = -0.8; displaySpec.max = 2; displaySpec.def = 0;
+            displayed -= 1.0;
+            // Remove subtraction noise only, without changing the stored look.
+            displayed = std::round(displayed * 1e12) / 1e12;
+        } else if (recovery) {
+            // Positive engine values historically mean highlight recovery.
+            // Present brightness direction consistently: left darkens, right lifts.
+            displayed = -displayed;
+        }
+        auto* control = new NumericControl(displaySpec, displayed, nullptr, gamma);
+        control->setObjectName(QStringLiteral("base_") + QString::fromUtf8(key));
+        const auto store = setp(key);
+        auto commit = [store, gamma, recovery](double value) {
+            if (gamma) value += 1.0;
+            else if (recovery) value = -value;
+            store(value);
+        };
         connect(control, &NumericControl::valueLive, this,
                 [this, commit](double v) {
                     commit(v);
@@ -2745,7 +2855,26 @@ void MainWindow::rebuildBaseEditor() {
     // reshuffle within a column or across to the other; click to collapse).
     auto addPanel = [&](const QString& id, const QString& title) {
         auto* body = new QWidget;
-        homeOf(id)->addPanel(id, title, body);
+        auto* panel = homeOf(id)->addPanel(id, title, body);
+        panel->setResetAction(QStringLiteral("Reset %1").arg(title.toLower()), [this, id] {
+            // Defer rebuilding because the reset button belongs to this panel.
+            QTimer::singleShot(0, this, [this, id] {
+                if (id == "tone") {
+                    for (const char* key : {"gamma", "brightness", "contrast", "highlights", "shadows", "clarity"})
+                        baseJson_.erase(key);
+                } else if (id == "hdr") baseJson_.erase("hdr");
+                else if (id == "levels") baseJson_.erase("levels");
+                else if (id == "curve") {
+                    for (const char* key : {"curve", "curveLuma", "curveRed", "curveGreen", "curveBlue"})
+                        baseJson_.erase(key);
+                } else if (id == "color") {
+                    for (const char* key : {"whiteBalance", "saturation", "vibrancy"}) baseJson_.erase(key);
+                }
+                if (liveEditDebounce_) liveEditDebounce_->stop();
+                rebuildBaseEditor();
+                rebuildStack();
+            });
+        });
         return body;
     };
 
@@ -2794,7 +2923,7 @@ void MainWindow::rebuildBaseEditor() {
     }
     auto* toneBody = addPanel(QStringLiteral("tone"), QStringLiteral("TONE"));
     auto* tf = new QFormLayout(toneBody);
-    addBase(tf, QStringLiteral("Gamma"), "gamma");
+    addBase(tf, QStringLiteral("Gamma offset"), "gamma");
     addBase(tf, QStringLiteral("Brightness"), "brightness");
     addBase(tf, QStringLiteral("Contrast"), "contrast");
     addBase(tf, QStringLiteral("Highlights"), "highlights");
@@ -3071,6 +3200,8 @@ void MainWindow::startRender() {
     if (v == lastReqView_ && stackRev_ == lastReqStackRev_ &&
         epoch == lastReqEpoch_)
         return;
+    previewElapsed_.restart();
+    previewDurationMs_ = -1;
     lastReqView_ = v;
     lastReqStackRev_ = stackRev_;
     lastReqEpoch_ = epoch;
@@ -3137,6 +3268,7 @@ void MainWindow::startRender() {
     }
     const bool navRoughDraft = navRoughOuter;
     rendering_ = true;
+    setPreviewLight(PreviewLight::Amber, QStringLiteral("rendering preview…"), 0);
 
     auto doc = renderDoc();
     auto stack = renderStack();
@@ -3282,46 +3414,11 @@ void MainWindow::startAccurateRender(const Viewport::View& v, uint64_t gen,
             };
             // The exact path is the export executor itself. This preserves
             // plan stage IDs/checkpoints and performs whole-image solves once
-            // in native coordinates before the viewport is downsampled.
-            std::vector<float> exact = renderSnapshotRegion(
+            // in native coordinates. Each finished row is colour-converted
+            // and accumulated directly into the small viewport image.
+            out = renderSnapshotPreview(
                 snapshot, makeRenderPlan(*stack), *stack,
-                Rect64{v.x0, v.y0, fw, fh}, ro);
-
-            // renderSnapshotRegion returns source/output encoding, just like
-            // a decoded export. Convert those samples to display sRGB before
-            // attaching an sRGB QColorSpace in toQImage().
-            ColorManager displayCm(info.icc, ch);
-            toWorkingEncoded(displayCm, exact.data(),
-                             static_cast<int>(fw * fh), ch);
-
-            // Box-average each step x step block down to viewport pixels —
-            // exactly what the export looks like at this magnification.
-            for (int oy = 0; oy < outH; ++oy) {
-                int64_t sy0 = std::min<int64_t>(static_cast<int64_t>(oy) * step,
-                                                fh - 1);
-                int64_t syN = std::min<int64_t>(sy0 + step, fh);
-                float* orow = out.data() + static_cast<size_t>(oy) * outW * ch;
-                for (int ox = 0; ox < outW; ++ox) {
-                    int64_t sx0 = static_cast<int64_t>(ox) * step;
-                    int64_t sxN = std::min<int64_t>(sx0 + step, fw);
-                    if (sx0 >= fw) { // clamped edge: repeat last column
-                        sx0 = fw - 1;
-                        sxN = fw;
-                    }
-                    float inv = 1.0f / (static_cast<float>(syN - sy0) *
-                                        static_cast<float>(sxN - sx0));
-                    for (int c = 0; c < ch; ++c) {
-                        float acc = 0.0f;
-                        for (int64_t sy = sy0; sy < syN; ++sy) {
-                            const float* srow = exact.data() +
-                                static_cast<size_t>(sy) * fw * ch + c;
-                            for (int64_t sx = sx0; sx < sxN; ++sx)
-                                acc += srow[sx * ch];
-                        }
-                        orow[static_cast<size_t>(ox) * ch + c] = acc * inv;
-                    }
-                }
-            }
+                Rect64{v.x0, v.y0, fw, fh}, step, ro);
         } catch (const std::exception& e) {
             aborted = true;
             renderError = QString::fromUtf8(e.what());

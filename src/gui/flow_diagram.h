@@ -60,6 +60,7 @@ protected:
     void contextMenuEvent(QContextMenuEvent*) override;
 
 private:
+    double spineX() const;
     QRectF boxRect(size_t i) const;   // layer box of item i
     QRectF dotRect(size_t i) const;   // enable dot of item i
     QRectF delRect(size_t i) const;   // × remove control, right edge
